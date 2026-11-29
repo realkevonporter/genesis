@@ -241,16 +241,26 @@ fn hit_test(
         else {
             continue;
         };
-        let Some(adopted_location) = state.adopted_location(&adoption) else {
+        // The adopted window's BUFFER origin, not its geometry
+        // origin: `surface_under` takes a buffer-relative point, and
+        // the focus origin Smithay expects is the leaf surface's
+        // buffer origin in global space. Real Chromium's geometry is
+        // inset by its shadow margins (geometry.loc = (16,10)), so
+        // the geometry origin misroutes every pointer event 16 px
+        // left / 10 px up — the scrollbar (rightmost ~15 px of
+        // content) is unreachable, and every click lands 16 left /
+        // 10 up. `adopted_buffer_origin` is what the render path
+        // already uses (see `adopted_elements`).
+        let Some(adopted_buffer_origin) = state.adopted_buffer_origin(&adoption) else {
             continue;
         };
-        let window_point = location - adopted_location.to_f64();
+        let window_point = location - adopted_buffer_origin.to_f64();
         let (surface, surface_location) =
             chromium.surface_under(window_point, WindowSurfaceType::ALL)?;
         return Some((
             HitTarget::Window(chromium),
             surface,
-            adopted_location + surface_location,
+            adopted_buffer_origin + surface_location,
         ));
     }
     if let Some((window, window_location, surface, surface_location)) = space_hit {
