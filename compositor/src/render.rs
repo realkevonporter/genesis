@@ -394,21 +394,30 @@ where
 
 /// The built-in default cursor element (the 16x16 arrow from
 /// `cursor.rs`), positioned at the pointer location with hotspot
-/// (0, 0). Returns `None` when a client-set cursor surface exists
-/// (that one wins) or when the cursor is hidden — in both cases the
-/// caller draws nothing else. Only the standalone backend calls this;
-/// the nested backend leaves the cursor to the parent compositor.
+/// (0, 0). Returns `None` when the cursor is hidden, or when the
+/// caller already rendered a client-set cursor element this frame
+/// (`client_cursor_rendered`) — in both cases the caller draws
+/// nothing else. The fallback (Bug 1): when `cursor_element`
+/// returned `None` for a client-set surface — no committed buffer,
+/// or an import failure — the caller passes
+/// `client_cursor_rendered=false` and this draws the arrow instead
+/// of leaving the scene cursor-less. A set surface that yields no
+/// element must not suppress the arrow: what decides is whether a
+/// client cursor *rendered*, not whether a surface merely exists.
+/// Only the standalone backend calls this; the nested backend
+/// leaves the cursor to the parent compositor.
 /// Created with [`Kind::Cursor`], so the DRM compositor considers it
 /// for the hardware cursor plane when 16x16 fits the device's cursor
 /// size, and composites it by GL otherwise.
 pub fn default_cursor_element<R: Renderer + ImportAll + ImportMem>(
     state: &GenesisState,
     renderer: &mut R,
+    client_cursor_rendered: bool,
 ) -> Option<MemoryRenderBufferRenderElement<R>>
 where
     R::TextureId: Clone + Send + 'static,
 {
-    if state.cursor_surface.is_some() || state.cursor_hidden {
+    if !default_cursor_needed(state.cursor_hidden, client_cursor_rendered) {
         return None;
     }
     // The location is the pointer location in logical coordinates,
@@ -427,6 +436,21 @@ where
         Kind::Cursor,
     )
     .ok()
+}
+
+/// Whether the built-in default arrow belongs in the scene's element
+/// list: it is drawn whenever the cursor is not explicitly hidden and
+/// no client cursor element was rendered this frame. That covers
+/// both the no-client-cursor case and the Bug 1 fallback — a
+/// client-set cursor surface that yielded no element (no committed
+/// buffer, or an import failure) — while keeping the explicit-Hidden
+/// case cursor-less (e.g. a fullscreen video that hid the pointer).
+/// The old guard keyed on `cursor_surface.is_some()`, so a surface
+/// that failed to materialise blanked the pointer entirely; the
+/// renderable-or-not distinction, not the surface's mere existence,
+/// is what decides.
+fn default_cursor_needed(cursor_hidden: bool, client_cursor_rendered: bool) -> bool {
+    !cursor_hidden && !client_cursor_rendered
 }
 
 /// The output's refresh period, for presentation-time feedback.
@@ -498,5 +522,33 @@ pub fn send_presentation_feedback(state: &GenesisState) {
             },
             |_, _, &()| true,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_draws_default_when_client_cursor_surface_yields_no_element() {
+        // Bug 1: the focused client (Chromium over the adopted page)
+        // set a cursor surface, but `cursor_element` rendered nothing
+        // from it (no committed buffer / import failure). The default
+        // arrow must still be in the element list, or the pointer
+        // vanishes over the page.
+        assert!(default_cursor_needed(false, false));
+    }
+
+    #[test]
+    fn rendered_client_cursor_suppresses_default() {
+        assert!(!default_cursor_needed(false, true));
+    }
+
+    #[test]
+    fn explicit_hidden_never_draws_default() {
+        // A client that hid the cursor (e.g. fullscreen video) stays
+        // hidden even when no client cursor rendered.
+        assert!(!default_cursor_needed(true, false));
+        assert!(!default_cursor_needed(true, true));
     }
 }

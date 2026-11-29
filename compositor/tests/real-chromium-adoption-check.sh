@@ -45,6 +45,16 @@
 #       alive (bridge ping ok:true).
 #   R4  clean shutdown, no orphans (no chrome / test-client processes
 #       remain).
+#   R5  cursor over adopted content (Bug 1): move the pointer onto
+#       the page and assert the compositor names a cursor image for
+#       the Chromium focus (a `CURSOR IMAGE` marker, kind surface or
+#       named — never hidden). The nested backend leaves cursor
+#       drawing to the parent compositor, so no capture pixel can
+#       show Genesis's cursor element here; the DRM scene's fallback
+#       (default arrow when a client cursor surface yields no
+#       element) is covered by the Rust unit test in render.rs, and
+#       this case proves the trigger side + the marker on real
+#       Chromium. The GF65 is the pixel proof of the rendered arrow.
 #
 # The Chromium window's own frame: with --no-sandbox Chromium shows
 # an infobar (white, ~35 px tall) between its titlebar and the page,
@@ -241,6 +251,7 @@ wait_count() {
 [ -x "$COMPOSITOR_BIN" ] || fail "compositor binary not found: $COMPOSITOR_BIN (run cargo build first)"
 command -v Xvfb >/dev/null || fail "Xvfb not found"
 command -v weston >/dev/null || fail "weston not found"
+command -v xdotool >/dev/null || fail "xdotool not found"
 command -v python3 >/dev/null || fail "python3 not found"
 command -v gcc >/dev/null || fail "gcc not found"
 command -v wayland-scanner >/dev/null || fail "wayland-scanner not found"
@@ -962,6 +973,49 @@ else
     ledger_fail "R2" "see failures above"
 fi
 
+# --- R5: cursor over the adopted content ---------------------------------------
+# Bug 1: over the adopted page the pointer focus is Chromium, so
+# Chromium alone owns the cursor image — and a client cursor surface
+# that yielded no element used to blank the pointer entirely (no
+# fallback to the default arrow). Move the pointer onto the page and
+# assert the compositor records a cursor image for the Chromium
+# focus, and that the latest transition is not Hidden. The nested
+# backend draws no cursor of its own (the parent compositor does),
+# so this case asserts the marker + focus, not capture pixels; the
+# fallback itself is the Rust unit test in render.rs, and the GF65
+# is the pixel proof of the rendered arrow.
+R5_OK=1
+CURSOR_X=$((ORIGIN_X + 300)); CURSOR_Y=$((ORIGIN_Y + 300))
+CURSOR_MARKERS_BEFORE="$(grep -c "CURSOR IMAGE" "$COMPOSITOR_LOG" 2>/dev/null || true)"
+xdotool mousemove "$CURSOR_X" "$CURSOR_Y" \
+    || { R5_OK=0; echo "real-chromium-adoption-check: R5: xdotool mousemove to ($CURSOR_X,$CURSOR_Y) failed" >&2; }
+sleep 2
+CURSOR_MARKERS_AFTER="$(grep -c "CURSOR IMAGE" "$COMPOSITOR_LOG" 2>/dev/null || true)"
+[ "${CURSOR_MARKERS_AFTER:-0}" -gt "${CURSOR_MARKERS_BEFORE:-0}" ] 2>/dev/null \
+    || { R5_OK=0; echo "real-chromium-adoption-check: R5: no new CURSOR IMAGE marker after moving over the page (before=$CURSOR_MARKERS_BEFORE after=$CURSOR_MARKERS_AFTER)" >&2; }
+grep -q "POINTER FOCUS surface=$CHROMIUM_SURFACE" "$COMPOSITOR_LOG" \
+    || { R5_OK=0; echo "real-chromium-adoption-check: R5: pointer focus is not the Chromium surface after moving over the page" >&2; }
+CURSOR_LAST="$(grep "CURSOR IMAGE" "$COMPOSITOR_LOG" 2>/dev/null | tail -1)"
+[ -n "$CURSOR_LAST" ] \
+    || { R5_OK=0; echo "real-chromium-adoption-check: R5: no CURSOR IMAGE marker in the compositor log" >&2; }
+echo "$CURSOR_LAST" | grep -q "kind=hidden" \
+    && { R5_OK=0; echo "real-chromium-adoption-check: R5: latest cursor image is hidden over the page: $CURSOR_LAST" >&2; }
+echo "$CURSOR_LAST" | grep -q "focus=$CHROMIUM_SURFACE" \
+    || { R5_OK=0; echo "real-chromium-adoption-check: R5: latest cursor image is not for the Chromium focus: $CURSOR_LAST" >&2; }
+echo "real-chromium-adoption-check: R5: latest cursor image: $CURSOR_LAST"
+if capture_png; then
+    pngcheck "$CAPTURE_PNG" pixel-near "$CURSOR_X" "$CURSOR_Y" $PAGE_R $PAGE_G $PAGE_B $PAGE_TOL \
+        || { R5_OK=0; echo "real-chromium-adoption-check: R5: pixel under the pointer is not the page colour after the move" >&2; }
+else
+    R5_OK=0
+    echo "real-chromium-adoption-check: R5: capture after the pointer move failed" >&2
+fi
+if [ "$R5_OK" = 1 ]; then
+    ledger_pass "R5 cursor over adopted content: pointer focus is Chromium, latest CURSOR IMAGE is not hidden ($CURSOR_LAST)"
+else
+    ledger_fail "R5" "see failures above"
+fi
+
 # --- R3: Chromium death empties the content area -------------------------------
 R3_OK=1
 kill -TERM "$CHROMIUM_PID" 2>/dev/null || R3_OK=0
@@ -1032,4 +1086,4 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "real-chromium-adoption-check: FAIL — $FAIL_COUNT case(s) failed" >&2
     exit 1
 fi
-echo "real-chromium-adoption-check: PASS — real Chromium adopted into the Browser rect (pixels inside, clipped, no second window), resized via compositor configure, death empties the content area"
+echo "real-chromium-adoption-check: PASS — real Chromium adopted into the Browser rect (pixels inside, clipped, no second window), resized via compositor configure, cursor image named over the adopted page, death empties the content area"
