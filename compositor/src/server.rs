@@ -890,7 +890,13 @@ impl SeatHandler for GenesisState {
         // built-in default arrow for it (every named shape renders as
         // the same arrow; there is no cursor theme system, see
         // `cursor.rs`). Hidden clears both: nothing is drawn at all.
-        match image {
+        //
+        // Observability (Bug 1): the trigger for a vanishing cursor
+        // was unknowable on-device because this function logged
+        // nothing — so one marker is emitted per transition, naming
+        // the focused surface (the client that owns this cursor
+        // image), so the GF65 log can say Surface / Named / Hidden.
+        let kind = match image {
             CursorImageStatus::Surface(surface) => {
                 let hotspot = with_states(&surface, |states| {
                     states
@@ -903,18 +909,31 @@ impl SeatHandler for GenesisState {
                 self.cursor_surface = Some((surface, hotspot));
                 self.cursor_named = None;
                 self.cursor_hidden = false;
+                format!("surface hotspot={},{}", hotspot.x, hotspot.y)
             }
             CursorImageStatus::Named(icon) => {
                 self.cursor_surface = None;
                 self.cursor_named = Some(icon);
                 self.cursor_hidden = false;
+                format!("named icon={icon:?}")
             }
             CursorImageStatus::Hidden => {
                 self.cursor_surface = None;
                 self.cursor_named = None;
                 self.cursor_hidden = true;
+                "hidden".to_string()
             }
-        }
+        };
+        let focus = self
+            .pointer_focus_id
+            .map(|id| id.to_string())
+            .or_else(|| {
+                self.pointer_focus_layer
+                    .clone()
+                    .map(|namespace| format!("layer={namespace}"))
+            })
+            .unwrap_or_else(|| "(none)".to_string());
+        marker!("CURSOR IMAGE kind={kind} focus={focus}");
         self.needs_redraw = true;
     }
 }

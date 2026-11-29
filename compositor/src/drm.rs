@@ -622,9 +622,19 @@ where
             .into_iter()
             .map(E::from),
     );
-    if let Some(cursor) = cursor_element(state, renderer, scale) {
+    // The cursor, last so it is topmost. The client-set surface wins
+    // when it rendered; when it did not — no surface set, or a set
+    // surface that yielded no element (Bug 1: a client cursor surface
+    // with no committed buffer, which used to blank the pointer
+    // because the default arrow was suppressed whenever a surface
+    // merely existed) — the built-in arrow is the fallback, so the
+    // scene is never cursor-less except when the focused client
+    // explicitly hid the cursor.
+    let client_cursor = cursor_element(state, renderer, scale);
+    let client_cursor_rendered = client_cursor.is_some();
+    if let Some(cursor) = client_cursor {
         elements.push(E::from(cursor));
-    } else if let Some(cursor) = default_cursor_element(state, renderer) {
+    } else if let Some(cursor) = default_cursor_element(state, renderer, client_cursor_rendered) {
         elements.push(E::from(cursor));
     }
     Ok(elements)
@@ -732,8 +742,9 @@ fn run_capture_drm<R, T, E>(
 /// CRTC and presented on the next page-flip (vsync); the cursor
 /// element, appended last and marked `Kind::Cursor`, is what the
 /// compositor considers for the hardware cursor plane — the
-/// client-set surface when there is one, the built-in default arrow
-/// otherwise (see `render::default_cursor_element`). Elements are
+/// client-set surface when it rendered, the built-in default arrow
+/// otherwise, including when a client-set surface yielded no element
+/// (see `render::default_cursor_element`). Elements are
 /// wrapped in a `DrmRenderElements` enum because the default arrow is a
 /// memory-backed element, not a surface element. The element list is
 /// collected by the caller (`render_drm` arm) so the GLES path can use
