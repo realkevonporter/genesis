@@ -55,6 +55,29 @@
 #       element) is covered by the Rust unit test in render.rs, and
 #       this case proves the trigger side + the marker on real
 #       Chromium. The GF65 is the pixel proof of the rendered arrow.
+#   R6  pointer accuracy: the probe page draws an 11x11 green marker
+#       centred on the last mousemove's client coordinates; moving
+#       the pointer (xdotool) to a known output point over the page
+#       must put the marker's centre on that point within 1 px.
+#       The aim adds the calibration shift measured before R6 (the
+#       nested harness delivers X coordinates to the compositor
+#       offset by Weston's server-side decoration titlebar); the
+#       target and the assertion stay in compositor coordinates, so
+#       the calibration cannot hide a compositor offset.
+#       This is the Bug 3 regression case: the adopted hit-test used
+#       the geometry origin where Smithay requires the buffer origin,
+#       so Chromium received every pointer event 16 px left / 10 px
+#       up (pre-fix the marker lands 16 left / 10 up).
+#   R7  scrollbar drag: press the vertical scrollbar thumb (rightmost
+#       ~15 px of the content) and drag it down; the page must scroll,
+#       proven by the probe page's fixed scroll indicator turning blue
+#       once scrollY passes 100. Pre-fix the press lands 16 px left
+#       of the thumb, on the page, and starts a text selection
+#       instead — the page never scrolls. The thumb's position is
+#       MEASURED from the capture (the longest thumb-grey run in the
+#       track column): Chromium's classic scrollbar has arrow buttons
+#       at both ends of the track, so the thumb does not start at the
+#       track top.
 #
 # The Chromium window's own frame: with --no-sandbox Chromium shows
 # an infobar (white, ~35 px tall) between its titlebar and the page,
@@ -71,7 +94,12 @@
 # output origin, and the rect is that origin + (0,152). The page is a
 # local file with a solid #E02020 background — a colour nothing else
 # in the scene uses (Browser chrome #404040, Browser content
-# #182818, desktop clear ~(13,13,20)).
+# #182818, desktop clear ~(13,13,20)). The page is 3000 px tall, so
+# it has a real vertical scrollbar (R7), and it carries two probes
+# (R6/R7): an 11x11 green marker (#00E000) centred on the last
+# mousemove's client coordinates, and a fixed 24 px strip at the top
+# of the viewport that turns blue (#2020E0) once the page has
+# scrolled past 100 px. Both colours are unique in the scene.
 #
 # What this check does NOT prove: the dmabuf path (the spike proves
 # it; under this nested backend Chromium may render through SHM or
@@ -136,6 +164,12 @@ OUT_W=1280; OUT_H=800
 # The page's solid colour, and the scene's other known colours.
 PAGE_R=224; PAGE_G=32; PAGE_B=32
 PAGE_TOL=6
+# R6/R7 probe colours (see the page below): the pointer marker green
+# and the scrolled-indicator blue — colours nothing else uses.
+PROBE_R=0; PROBE_G=224; PROBE_B=0
+PROBE_TOL=6
+SCROLL_R=32; SCROLL_G=32; SCROLL_B=224
+SCROLL_TOL=6
 CHROME_GRAY_R=64; CHROME_GRAY_G=64; CHROME_GRAY_B=64
 CONTENT_R=24; CONTENT_G=40; CONTENT_B=24
 CLEAR_R=13; CLEAR_G=13; CLEAR_B=20
@@ -584,6 +618,32 @@ def main():
         else:
             print(f"count={count} bbox={minx},{miny},{maxx},{maxy} outside={outside}")
         return 0
+    if cmd == "colruns":
+        # colruns <x> <r> <g> <b> <tol> <y0> <y1>: runs of pixels near
+        # the colour in column <x> between rows <y0> and <y1>
+        # (inclusive). Prints one "start-end" line per run, in order.
+        # (R7 uses it to find the scrollbar thumb: the longest grey
+        # run in the track column.)
+        x = int(sys.argv[3])
+        want = tuple(int(v) for v in sys.argv[4:7])
+        tol = int(sys.argv[7])
+        y0, y1 = int(sys.argv[8]), int(sys.argv[9])
+        runs = []
+        start = None
+        for y in range(y0, y1 + 1):
+            off = (y * width + x) * 4
+            if near(pixels[off:off + 4], want, tol):
+                if start is None:
+                    start = y
+            else:
+                if start is not None:
+                    runs.append((start, y - 1))
+                    start = None
+        if start is not None:
+            runs.append((start, y1))
+        for a, b in runs:
+            print(f"{a}-{b}")
+        return 0
     print(f"unknown command {cmd}", file=sys.stderr)
     return 1
 
@@ -711,9 +771,16 @@ BROWSER_SURFACE="$(grep -m1 "SURFACE CREATED.*pid=$BROWSER_PID" "$COMPOSITOR_LOG
 echo "real-chromium-adoption-check: browser pid=$BROWSER_PID session=$BROWSER_SESSION surface=$BROWSER_SURFACE"
 
 # --- Real Chromium -----------------------------------------------------------
-# The page: a local file, solid #E02020, no margins, no scrollbars.
+# The page: a local file, solid #E02020, no margins, 3000 px tall
+# (so it has a real vertical scrollbar), carrying the R6/R7 probes:
+# #probe is an 11x11 green marker centred on the last mousemove's
+# client coordinates (hidden until the first mousemove, so R0–R2 see
+# a plain red page), and #scrollind is a fixed 24 px strip at the
+# top of the viewport that turns blue once the page has scrolled
+# past 100 px. Both are pointer-events:none, so they never disturb
+# the input they measure.
 cat >"$WORK/page.html" <<'HTMLEOF'
-<!doctype html><html><head><meta charset="utf-8"><title>sevyn-red</title><style>html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#E02020}</style></head><body></body></html>
+<!doctype html><html><head><meta charset="utf-8"><title>sevyn-red</title><style>html,body{margin:0;padding:0;background:#E02020}body{height:3000px}#probe{position:fixed;left:-100px;top:-100px;width:11px;height:11px;background:#00E000;pointer-events:none;z-index:9999;display:none}#scrollind{position:fixed;left:0;top:0;width:100%;height:24px;background:transparent;pointer-events:none;z-index:9998}</style></head><body><div id="probe"></div><div id="scrollind"></div><script>var probe=document.getElementById('probe');var ind=document.getElementById('scrollind');document.addEventListener('mousemove',function(e){probe.style.display='block';probe.style.left=(e.clientX-5)+'px';probe.style.top=(e.clientY-5)+'px';});window.addEventListener('scroll',function(){if(window.scrollY>100){ind.style.background='#2020E0';}});</script></body></html>
 HTMLEOF
 WAYLAND_DISPLAY="$SOCKET_NAME" XDG_RUNTIME_DIR="$RUNTIME_DIR" "$CHROME" \
     --ozone-platform=wayland --no-sandbox --disable-dev-shm-usage \
@@ -973,6 +1040,18 @@ else
     ledger_fail "R2" "see failures above"
 fi
 
+# --- Pointer helpers (R6/R7) -------------------------------------------------
+# The nested backend: Weston forwards the X pointer to the
+# compositor's winit window as absolute pointer motion, so xdotool
+# moves the compositor's pointer 1:1 in output coordinates (the same
+# path adoption-check.sh drives its probes with).
+ptr_move() {
+    xdotool mousemove "$1" "$2"
+}
+# log_count <file> <pattern>: number of matching lines (0 when none).
+log_count() {
+    grep -c -- "$2" "$1" 2>/dev/null || true
+}
 # --- R5: cursor over the adopted content ---------------------------------------
 # Bug 1: over the adopted page the pointer focus is Chromium, so
 # Chromium alone owns the cursor image — and a client cursor surface
@@ -1014,6 +1093,231 @@ if [ "$R5_OK" = 1 ]; then
     ledger_pass "R5 cursor over adopted content: pointer focus is Chromium, latest CURSOR IMAGE is not hidden ($CURSOR_LAST)"
 else
     ledger_fail "R5" "see failures above"
+fi
+
+
+# log_last <file> <pattern>: the last matching line.
+log_last() {
+    grep -- "$2" "$1" 2>/dev/null | tail -1
+}
+
+# --- Pointer-shift calibration (R6/R7 aim) -----------------------------------
+# The nested harness does not deliver X pointer coordinates 1:1 to
+# the compositor: Weston's desktop shell draws a server-side
+# decoration titlebar (~32 px) on the compositor's window, so the
+# compositor's pointer sits that far above the xdotool point. (The
+# compositor's own hit-test never sees the difference: in the first
+# CI run of this check, the adopted hit-test ran for the pointer the
+# compositor actually had — (200,302) for an xdotool aim of
+# (200,334) — with the correct buffer origin and leaf (0,0).) The
+# shift is a property of the harness, not of the compositor under
+# test, so R6/R7 aim through it: measure it once here, from the
+# Browser stand-in's PTR ENTER log — the normal-window path, which
+# is independent of the adopted branch under test — and add it to
+# every xdotool aim. The assertions still compare against
+# compositor (output) coordinates from the captures, so the
+# calibration cannot hide a compositor offset: it only removes the
+# harness's. (It must not be measured from the R6 marker itself:
+# the marker reports the compositor's pointer, so calibrating from
+# it would calibrate away the very bug R6 exists to catch.)
+SHIFT_X=0; SHIFT_Y=0
+CAL_OK=1
+if capture_png; then
+    CAL_GRAY="$(pngcheck "$CAPTURE_PNG" bbox $CHROME_GRAY_R $CHROME_GRAY_G $CHROME_GRAY_B 0)"
+    CAL_BBOX="$(scan_bbox "$CAL_GRAY")"
+    CAL_OX="$(bbox_field "$CAL_BBOX" 1)"; CAL_OY="$(bbox_field "$CAL_BBOX" 2)"
+    if [ -z "$CAL_OX" ] || [ -z "$CAL_OY" ]; then
+        CAL_OK=0
+        echo "real-chromium-adoption-check: calibration: Browser chrome strip not found in the capture" >&2
+    fi
+else
+    CAL_OK=0
+    echo "real-chromium-adoption-check: calibration: capture failed" >&2
+fi
+if [ "$CAL_OK" = 1 ]; then
+    # A point in the Browser chrome strip (above the adopted rect),
+    # so the enter lands on the Browser surface itself.
+    CAL_CX=$((CAL_OX + 400)); CAL_CY=$((CAL_OY + 76))
+    ptr_move $((OUT_W - 20)) $((OUT_H - 20))
+    sleep 0.5
+    CAL_BEFORE="$(log_count "$BROWSER_LOG" "PTR ENTER")"
+    ptr_move "$CAL_CX" "$CAL_CY"
+    sleep 0.5
+    CAL_NOW="$(log_count "$BROWSER_LOG" "PTR ENTER")"
+    if [ "${CAL_NOW:-0}" -le "${CAL_BEFORE:-0}" ] 2>/dev/null; then
+        CAL_OK=0
+        echo "real-chromium-adoption-check: calibration: no PTR ENTER in the Browser log after moving to ($CAL_CX,$CAL_CY)" >&2
+    else
+        CAL_LAST="$(log_last "$BROWSER_LOG" "PTR ENTER")"
+        CAL_LX="$(echo "$CAL_LAST" | awk '{print $(NF-1)}')"
+        CAL_LY="$(echo "$CAL_LAST" | awk '{print $NF}')"
+        CAL_GX=$((CAL_OX + CAL_LX)); CAL_GY=$((CAL_OY + CAL_LY))
+        SHIFT_X=$((CAL_CX - CAL_GX)); SHIFT_Y=$((CAL_CY - CAL_GY))
+        echo "real-chromium-adoption-check: calibration: aimed ($CAL_CX,$CAL_CY), compositor pointer ($CAL_GX,$CAL_GY), shift=($SHIFT_X,$SHIFT_Y)"
+    fi
+fi
+
+# --- R6: pointer accuracy over the adopted content ---------------------------
+# The Bug 3 regression case: the adopted hit-test used the geometry
+# origin where Smithay requires the buffer origin, so Chromium
+# received every pointer event 16 px left / 10 px up of the real
+# point. The probe page draws an 11x11 green marker centred on the
+# last mousemove's client coordinates; moving the pointer to a known
+# output point over the page must put the marker's centre on that
+# point within 1 px. (Pre-fix the marker lands 16 left / 10 up.)
+# The marker is positioned from the page's own client coordinates,
+# so the assertion needs no assumption about Chrome's titlebar /
+# infobar / shadow layout: the marker belongs at the output point
+# the pointer was moved to. The xdotool aim adds the calibration
+# shift measured above; the target and the assertion stay in
+# compositor (output) coordinates. The marker's centre is read from its
+# top-left corner (+5): the compositor's cursor arrow extends
+# down-right from the pointer and can cover the marker's
+# bottom-right, but never its top-left.
+R6_OK=1
+if [ "$CAL_OK" != 1 ]; then
+    R6_OK=0
+    echo "real-chromium-adoption-check: R6: skipped — pointer-shift calibration failed" >&2
+fi
+R6_MINX=""; R6_MINY=""; R6_MAXX=""; R6_MAXY=""
+if capture_png; then
+    R6_SCAN="$(pngcheck "$CAPTURE_PNG" scan $PAGE_R $PAGE_G $PAGE_B $PAGE_TOL 0 0 $OUT_W $OUT_H)"
+    R6_BBOX="$(scan_bbox "$R6_SCAN")"
+    R6_MINX="$(bbox_field "$R6_BBOX" 1)"; R6_MINY="$(bbox_field "$R6_BBOX" 2)"
+    R6_MAXX="$(bbox_field "$R6_BBOX" 3)"; R6_MAXY="$(bbox_field "$R6_BBOX" 4)"
+    if [ -z "$R6_MINX" ] || [ -z "$R6_MINY" ] || [ -z "$R6_MAXX" ] || [ -z "$R6_MAXY" ]; then
+        R6_OK=0
+        echo "real-chromium-adoption-check: R6: no red page bbox in the capture" >&2
+    else
+        echo "real-chromium-adoption-check: R6: page bbox=$R6_BBOX"
+    fi
+else
+    R6_OK=0
+    echo "real-chromium-adoption-check: R6: capture before the pointer probe failed" >&2
+fi
+if [ "$R6_OK" = 1 ]; then
+    # A point well inside the page: clear of the scrollbar (right
+    # edge), the scroll-indicator strip (top 24 px of the viewport)
+    # and the window edges.
+    R6_TX=$((R6_MINX + 200)); R6_TY=$((R6_MINY + 100))
+    # From a neutral point first, so the move onto the target is a
+    # fresh enter + motion. The aim adds the calibration shift (the
+    # harness's X-to-compositor offset); the target itself stays in
+    # compositor (output) coordinates.
+    ptr_move $((OUT_W - 20)) $((OUT_H - 20))
+    sleep 0.5
+    ptr_move $((R6_TX + SHIFT_X)) $((R6_TY + SHIFT_Y))
+    sleep 2
+    if capture_png; then
+        R6_PROBE="$(pngcheck "$CAPTURE_PNG" scan $PROBE_R $PROBE_G $PROBE_B $PROBE_TOL 0 0 $OUT_W $OUT_H)"
+        R6_PROBE_BBOX="$(scan_bbox "$R6_PROBE")"
+        R6_PROBE_COUNT="$(scan_value "$R6_PROBE" count)"
+        echo "real-chromium-adoption-check: R6: probe count=$R6_PROBE_COUNT bbox=$R6_PROBE_BBOX target=($R6_TX,$R6_TY)"
+        if [ "${R6_PROBE_COUNT:-0}" -lt 30 ] 2>/dev/null; then
+            R6_OK=0
+            echo "real-chromium-adoption-check: R6: no green pointer marker in the capture (count=$R6_PROBE_COUNT, want >=30) — Chromium never got the mousemove" >&2
+        else
+            R6_PMINX="$(bbox_field "$R6_PROBE_BBOX" 1)"; R6_PMINY="$(bbox_field "$R6_PROBE_BBOX" 2)"
+            R6_CX=$((R6_PMINX + 5)); R6_CY=$((R6_PMINY + 5))
+            echo "real-chromium-adoption-check: R6: marker centre=($R6_CX,$R6_CY) target=($R6_TX,$R6_TY)"
+            { within_tol "$R6_CX" "$R6_TX" 1 && within_tol "$R6_CY" "$R6_TY" 1; } \
+                || { R6_OK=0; echo "real-chromium-adoption-check: R6: marker centre ($R6_CX,$R6_CY) is not the pointer target ($R6_TX,$R6_TY) ±1 — Chromium got the wrong pointer coordinates" >&2; }
+        fi
+    else
+        R6_OK=0
+        echo "real-chromium-adoption-check: R6: capture after the pointer move failed" >&2
+    fi
+fi
+if [ "$R6_OK" = 1 ]; then
+    ledger_pass "R6 pointer accuracy: marker centre ($R6_CX,$R6_CY) is the pointer target ($R6_TX,$R6_TY) ±1"
+else
+    ledger_fail "R6" "see failures above"
+fi
+
+# --- R7: scrollbar drag scrolls the page --------------------------------------
+# The Bug 3 symptom: the vertical scrollbar (rightmost ~15 px of the
+# content) was unreachable — pointing at it delivered a point 16 px
+# left of it, inside the page. Press the scrollbar thumb and drag it
+# down: the page must scroll, proven by the probe page's fixed scroll
+# indicator turning blue once scrollY passes 100. Pre-fix the press
+# lands on the page and starts a text selection instead, so the page
+# never scrolls and the indicator stays transparent.
+# The thumb geometry is derived from the R6 capture's red bbox (the
+# page viewport's box): the classic scrollbar track is the rightmost
+# 15 px of the viewport, so its centre is the red bbox's right edge
+# + 8. The thumb's vertical span is MEASURED from the capture — the
+# longest run of thumb-grey in the track column — because Chromium's
+# classic scrollbar has arrow buttons at both ends of the track, so
+# the thumb does not start at the track top.
+R7_OK=1
+if [ "$R6_OK" != 1 ]; then
+    R7_OK=0
+    echo "real-chromium-adoption-check: R7: skipped — R6 did not establish the page bbox" >&2
+fi
+if [ "$R7_OK" = 1 ]; then
+R7_PAGE_H=$((R6_MAXY - R6_MINY + 1))
+R7_TRACK_X=$((R6_MAXX + 8))
+R7_RUNS="$(pngcheck "$CAPTURE_PNG" colruns $R7_TRACK_X 139 139 139 8 $R6_MINY $R6_MAXY)"
+R7_THUMB_TOP=""; R7_THUMB_BOT=""; R7_BEST=0
+for R7_RUN in $R7_RUNS; do
+    R7_A="${R7_RUN%-*}"; R7_B="${R7_RUN#*-}"
+    R7_LEN=$((R7_B - R7_A + 1))
+    if [ "$R7_LEN" -gt "$R7_BEST" ]; then
+        R7_BEST="$R7_LEN"; R7_THUMB_TOP="$R7_A"; R7_THUMB_BOT="$R7_B"
+    fi
+done
+if [ -z "$R7_THUMB_TOP" ] || [ "$R7_BEST" -lt 10 ]; then
+    R7_OK=0
+    echo "real-chromium-adoption-check: R7: no scrollbar thumb found in the track column (runs: ${R7_RUNS:-none})" >&2
+fi
+fi
+if [ "$R7_OK" = 1 ]; then
+R7_THUMB_Y=$(((R7_THUMB_TOP + R7_THUMB_BOT) / 2))
+R7_DRAG=120
+echo "real-chromium-adoption-check: R7: page height=$R7_PAGE_H thumb=$R7_THUMB_TOP-$R7_THUMB_BOT centre=($R7_TRACK_X,$R7_THUMB_Y) drag=$R7_DRAG"
+fi
+# Preconditions (fail loudly, not silently): a classic scrollbar
+# track is visible at the viewport's right edge (the mid-track pixel
+# is not page-red — an overlay scrollbar would show red here and
+# this case could not run as designed), and the scroll indicator is
+# still transparent (its probe pixel is page-red) before the drag.
+if [ "$R7_OK" = 1 ]; then
+if pngcheck "$CAPTURE_PNG" pixel-near "$R7_TRACK_X" $((R6_MINY + R7_PAGE_H / 2)) $PAGE_R $PAGE_G $PAGE_B $PAGE_TOL; then
+    R7_OK=0
+    echo "real-chromium-adoption-check: R7: no classic scrollbar track at the viewport's right edge (pixel is page-red) — overlay scrollbars or no scrollbar" >&2
+fi
+fi
+if [ "$R7_OK" = 1 ]; then
+    pngcheck "$CAPTURE_PNG" pixel-near $((R6_MINX + 100)) $((R6_MINY + 12)) $PAGE_R $PAGE_G $PAGE_B $PAGE_TOL \
+        || { R7_OK=0; echo "real-chromium-adoption-check: R7: scroll indicator is not transparent before the drag (its pixel is not page-red)" >&2; }
+fi
+if [ "$R7_OK" = 1 ]; then
+    # The aim adds the calibration shift, as in R6; the thumb
+    # geometry itself stays in compositor (output) coordinates.
+    ptr_move $((R7_TRACK_X + SHIFT_X)) $((R7_THUMB_Y + SHIFT_Y))
+    sleep 0.5
+    xdotool mousedown 1
+    sleep 0.3
+    R7_I=1
+    while [ "$R7_I" -le 6 ]; do
+        ptr_move $((R7_TRACK_X + SHIFT_X)) $((R7_THUMB_Y + SHIFT_Y + R7_DRAG * R7_I / 6))
+        sleep 0.15
+        R7_I=$((R7_I + 1))
+    done
+    xdotool mouseup 1
+    sleep 2
+    if capture_png; then
+        pngcheck "$CAPTURE_PNG" pixel-near $((R6_MINX + 100)) $((R6_MINY + 12)) $SCROLL_R $SCROLL_G $SCROLL_B $SCROLL_TOL \
+            || { R7_OK=0; echo "real-chromium-adoption-check: R7: scroll indicator is not blue after the thumb drag — the page did not scroll (press missed the thumb)" >&2; }
+    else
+        R7_OK=0
+        echo "real-chromium-adoption-check: R7: capture after the thumb drag failed" >&2
+    fi
+fi
+if [ "$R7_OK" = 1 ]; then
+    ledger_pass "R7 scrollbar drag: thumb drag scrolled the page (scroll indicator blue)"
+else
+    ledger_fail "R7" "see failures above"
 fi
 
 # --- R3: Chromium death empties the content area -------------------------------
@@ -1086,4 +1390,4 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "real-chromium-adoption-check: FAIL — $FAIL_COUNT case(s) failed" >&2
     exit 1
 fi
-echo "real-chromium-adoption-check: PASS — real Chromium adopted into the Browser rect (pixels inside, clipped, no second window), resized via compositor configure, cursor image named over the adopted page, death empties the content area"
+echo "real-chromium-adoption-check: PASS — real Chromium adopted into the Browser rect (pixels inside, clipped, no second window), resized via compositor configure, cursor image named over the adopted page, pointer accurate within 1 px, scrollbar drag scrolls the page, death empties the content area"
