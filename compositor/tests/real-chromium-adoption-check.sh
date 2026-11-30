@@ -98,13 +98,22 @@
 #       BottomRight edge (RESIZE GRAB START marker), the drag must
 #       configure the Browser to the grown size, the bridge resize
 #       for the grown rect must succeed while the Browser's
-#       committed geometry is still 800x500, real Chromium must
-#       commit a larger size, and a capture must prove the page grew
-#       inside the new rect with nothing outside it and the window
-#       unmoved. R9 also pins the frame-offset rect assertion
-#       explicitly: the adopted window lands at the CLIENT (surface)
-#       origin + rect — the 41 px title bar sits above the rect and
-#       does not shift it — NOT at the frame origin + rect.
+#       committed geometry is still 800x500, and a capture must
+#       prove the page grew inside the new rect with nothing outside
+#       it and the window unmoved. R9 also pins the frame-offset rect
+#       assertion explicitly: the adopted window lands at the CLIENT
+#       (surface) origin + rect — the 41 px title bar sits above the
+#       rect and does not shift it — NOT at the frame origin + rect.
+#       Growth is proven by the CAPTURE, not by Chromium's committed
+#       size: the geometry log does not track a second resize —
+#       real Chromium's set_window_geometry saturates at 784x338
+#       after the first grow (R8's own log line reads 784x338 while
+#       its capture proves the page 885 px wide, and R8's restore
+#       changed the rendered pixels with no new SURFACE COMMITTED
+#       line at all), so a wait for a new committed size can never
+#       pass here. R9 still waits briefly for a commit and logs what
+#       arrives, but a silent geometry is an observation, never a
+#       verdict.
 #
 # The Chromium window's own frame: with --no-sandbox Chromium shows
 # an infobar (white, ~35 px tall) between its titlebar and the page,
@@ -1503,11 +1512,15 @@ fi
 # ResizeGrab for the BottomRight edge; the drag configures the
 # Browser to the grown size; the bridge resize for the grown rect
 # must succeed while the Browser's committed geometry is still
-# 800x500; real Chromium must commit a larger size; and a capture
-# must prove the page grew inside the new rect with nothing outside
-# it and the window unmoved. R9 also pins the frame-offset rect
-# assertion explicitly (see the capture section): the adopted window
-# lands at the CLIENT origin + rect, not the frame origin + rect.
+# 800x500; and a capture must prove the page grew inside the new
+# rect with nothing outside it and the window unmoved. R9 also pins
+# the frame-offset rect assertion explicitly (see the capture
+# section): the adopted window lands at the CLIENT origin + rect,
+# not the frame origin + rect. Growth is proven by the capture, not
+# by the committed-size log (see the commit-observation block
+# below): Chromium's set_window_geometry saturates at 784x338 after
+# the first grow, so no new SURFACE COMMITTED line can show a
+# second growth even though the pixels do.
 # Gated on R1/R2 (the rect origin + Chromium commit baseline) and on
 # the pointer-shift calibration: the corner zone is only 8 px, so
 # the aim must add the calibration shift, as in R6/R7.
@@ -1599,31 +1612,29 @@ if [ "$R9_OK" = 1 ]; then
         || { R9_OK=0; echo "real-chromium-adoption-check: R9: ADOPTION RESIZED marker missing for the grown rect" >&2; }
 fi
 if [ "$R9_OK" = 1 ]; then
+    # Commit observation only, NOT a verdict: Chromium's committed
+    # geometry does not track a second resize. The evidence from
+    # the first CI run of this case (run 46388645509): R8's grow
+    # logged 784x338 while its capture proved the page 885 px wide,
+    # and R8's restore then changed the rendered pixels (red
+    # 289285 -> 193785) with NO new SURFACE COMMITTED line at all —
+    # Chromium's set_window_geometry saturates at 784x338 after
+    # the first grow, so a wait for a different committed size can
+    # never pass here, even though the configure reached Chromium
+    # and the pixels follow it. Wait briefly (15 s) and log what
+    # arrives; the capture below is the growth proof.
     R9_COMMITTED=0
-    R9_DEADLINE=$((SECONDS + RESIZE_TIMEOUT))
+    R9_SIZE="$R9_BEFORE_SIZE"
+    R9_DEADLINE=$((SECONDS + 15))
     while [ "$SECONDS" -lt "$R9_DEADLINE" ]; do
         R9_LAST="$(grep "SURFACE COMMITTED id=$CHROMIUM_SURFACE " "$COMPOSITOR_LOG" 2>/dev/null | tail -1 | grep -o "size=[0-9]*x[0-9]*" | cut -d= -f2)"
-        if [ -n "$R9_LAST" ] && [ "$R9_LAST" != "$R9_BEFORE_SIZE" ]; then R9_COMMITTED=1; break; fi
+        if [ -n "$R9_LAST" ] && [ "$R9_LAST" != "$R9_BEFORE_SIZE" ]; then R9_COMMITTED=1; R9_SIZE="$R9_LAST"; break; fi
         sleep 0.5
     done
-    if [ "$R9_COMMITTED" != 1 ]; then
-        R9_OK=0
-        echo "real-chromium-adoption-check: R9: Chromium never committed a new size after the grown resize" >&2
-    else
-        R9_SIZE="$(grep "SURFACE COMMITTED id=$CHROMIUM_SURFACE " "$COMPOSITOR_LOG" | tail -1 | grep -o "size=[0-9]*x[0-9]*" | cut -d= -f2)"
-        R9_W_COMMITTED="$(echo "$R9_SIZE" | cut -dx -f1)"; R9_H_COMMITTED="$(echo "$R9_SIZE" | cut -dx -f2)"
-        R9_BW="$(echo "$R9_BEFORE_SIZE" | cut -dx -f1)"; R9_BH="$(echo "$R9_BEFORE_SIZE" | cut -dx -f2)"
+    if [ "$R9_COMMITTED" = 1 ]; then
         echo "real-chromium-adoption-check: R9: chromium committed size=${R9_SIZE} (before ${R9_BEFORE_SIZE})"
-        [ "$R9_SIZE" != "$R9_BEFORE_SIZE" ] \
-            || { R9_OK=0; echo "real-chromium-adoption-check: R9: committed size did not change after the grown resize" >&2; }
-        # As in R8: the committed size is Chromium's
-        # set_window_geometry, which excludes its own shadow/frame
-        # insets — it is NOT the configure size — so assert only
-        # that it GREW from the pre-drag size, never that it equals
-        # the rect: the capture below is the proof of the rendered
-        # size.
-        { [ "${R9_W_COMMITTED:-0}" -gt "${R9_BW:-0}" ] && [ "${R9_H_COMMITTED:-0}" -ge "${R9_BH:-0}" ]; } 2>/dev/null \
-            || { R9_OK=0; echo "real-chromium-adoption-check: R9: committed size $R9_SIZE did not grow from the pre-drag $R9_BEFORE_SIZE" >&2; }
+    else
+        echo "real-chromium-adoption-check: R9: no new SURFACE COMMITTED line within 15 s (before ${R9_BEFORE_SIZE}) — Chromium's geometry log does not track a second resize; the capture below is the growth proof"
     fi
 fi
 sleep 2
@@ -1683,7 +1694,7 @@ if [ "$R9_OK" = 1 ]; then
     fi
 fi
 if [ "$R9_OK" = 1 ]; then
-    ledger_pass "R9 frame-corner resize: BottomRight ResizeGrab from the frame corner (no press reached the client), Browser configured to ${R9_W}x${R9_H} while committed stayed 800x500, bridge resize to the grown rect accepted ($R9_SIZE committed), page grew inside the new rect, window unmoved at the client origin + rect (offset (1,41), not the frame origin)"
+    ledger_pass "R9 frame-corner resize: BottomRight ResizeGrab from the frame corner (no press reached the client), Browser configured to ${R9_W}x${R9_H} while committed stayed 800x500, bridge resize to the grown rect accepted, page grew inside the new rect (red $R9_COUNT vs baseline $R9_COUNT_BEFORE; committed size ${R9_SIZE:-unknown}), window unmoved at the client origin + rect (offset (1,41), not the frame origin)"
 else
     ledger_fail "R9" "see failures above"
 fi
