@@ -864,11 +864,14 @@ impl GenesisState {
     /// Manager `set_maximized` / `unset_maximized`: set the
     /// xdg-toplevel Maximized state and send a configure (with the
     /// work-area size while maximized, so the client resizes to fill
-    /// the area below the top bar). Maximizing moves the window to the
-    /// work-area origin, saving its location; unmaximizing restores it
-    /// once neither Maximized nor Fullscreen remains. Maximizing a
-    /// minimized window restores it first — a maximized window is
-    /// visible by definition, so the two states are contradictory.
+    /// the area below the top bar — unless the window is fullscreen,
+    /// in which case the configure keeps the output size: arming
+    /// maximized underneath fullscreen must not shrink the window).
+    /// Maximizing moves the window to the work-area origin, saving
+    /// its location; unmaximizing restores it once neither Maximized
+    /// nor Fullscreen remains. Maximizing a minimized window restores
+    /// it first — a maximized window is visible by definition, so the
+    /// two states are contradictory.
     pub fn manager_set_maximized(&mut self, surface_id: u64, maximized: bool) {
         self.ensure_entry_for_record(surface_id);
         if maximized && self.is_minimized(surface_id) {
@@ -893,7 +896,16 @@ impl GenesisState {
         toplevel.with_pending_state(|pending| {
             if maximized {
                 pending.states.set(ToplevelState::Maximized);
-                pending.size = Some(self.work_area().size);
+                // Arming maximized underneath a fullscreen window
+                // must not shrink it: while Fullscreen is set the
+                // configure keeps the output size (no visible
+                // change); the work-area size applies once
+                // fullscreen exits (see manager_set_fullscreen).
+                pending.size = if pending.states.contains(ToplevelState::Fullscreen) {
+                    Some(self.output_size)
+                } else {
+                    Some(self.work_area().size)
+                };
             } else {
                 pending.states.unset(ToplevelState::Maximized);
                 pending.size = None;
@@ -911,7 +923,10 @@ impl GenesisState {
     /// hint and is ignored — Genesis has exactly one output. The
     /// window moves to (0, 0) while fullscreen, like maximize.
     /// Entering fullscreen on a minimized window restores it first,
-    /// like maximize.
+    /// like maximize. Exiting fullscreen onto a still-maximized
+    /// window lands maximized: the configure carries the work-area
+    /// size and the window moves to the work-area origin (a sizeless
+    /// configure would leave the client at fullscreen geometry).
     pub fn manager_set_fullscreen(&mut self, surface_id: u64, fullscreen: bool) {
         self.ensure_entry_for_record(surface_id);
         if fullscreen && self.is_minimized(surface_id) {
@@ -939,7 +954,17 @@ impl GenesisState {
                 pending.size = Some(self.output_size);
             } else {
                 pending.states.unset(ToplevelState::Fullscreen);
-                pending.size = None;
+                // Exiting fullscreen onto a still-maximized window
+                // must land maximized: the configure carries the
+                // work-area size (a sizeless configure would leave
+                // the client at fullscreen geometry). A windowed
+                // exit keeps the sizeless configure — the client
+                // restores its own size.
+                pending.size = if pending.states.contains(ToplevelState::Maximized) {
+                    Some(self.work_area().size)
+                } else {
+                    None
+                };
             }
         });
         toplevel.send_configure();
@@ -953,8 +978,14 @@ impl GenesisState {
     /// work-area origin for maximize (below the top bar), to (0, 0)
     /// for fullscreen (the top bar hides with it, which is correct:
     /// the bar is part of the shell's Background layer surface,
-    /// underneath windows). On leaving one, restore the saved location
-    /// only when neither Maximized nor Fullscreen remains.
+    /// underneath windows). Arming maximized underneath a fullscreen
+    /// window moves nothing — the window stays fullscreen until
+    /// fullscreen exits. On leaving one, restore the saved location
+    /// only when neither Maximized nor Fullscreen remains; when
+    /// Maximized remains, move the window to the work-area origin
+    /// instead (it lands maximized, below the top bar). The saved
+    /// location is kept in that case for the later unmaximize
+    /// restore.
     fn move_for_expanded_state(
         &mut self,
         surface_id: u64,
@@ -971,10 +1002,22 @@ impl GenesisState {
             }
             // Maximized fills the work area (below the top bar);
             // fullscreen covers the whole output (the top bar hides
-            // with it).
+            // with it). Arming maximized underneath a fullscreen
+            // window moves nothing: the window stays fullscreen
+            // (at the output size — see manager_set_maximized)
+            // until fullscreen exits.
             if fullscreen {
                 self.space.map_element(window.clone(), (0, 0), false);
-            } else {
+            } else if !self
+                .registry
+                .get(surface_id)
+                .map(|record| {
+                    record.toplevel.with_pending_state(|pending| {
+                        pending.states.contains(ToplevelState::Fullscreen)
+                    })
+                })
+                .unwrap_or(false)
+            {
                 self.space
                     .map_element(window.clone(), self.work_area().loc, false);
             }
@@ -1003,6 +1046,13 @@ impl GenesisState {
                 if let Some(location) = location {
                     self.space.map_element(window.clone(), location, false);
                 }
+            } else if maximized && !fullscreen && !self.is_minimized(surface_id) {
+                // Leaving fullscreen onto a still-maximized window:
+                // it lands maximized, at the work-area origin
+                // (below the top bar). The saved location stays
+                // put for the later unmaximize restore.
+                self.space
+                    .map_element(window.clone(), self.work_area().loc, false);
             }
         }
         self.needs_redraw = true;
