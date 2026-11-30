@@ -631,7 +631,20 @@ wait_client_gone() {
 # where the 400x100 stand-in windows land (count 3 -> y 144-244,
 # count 4 -> y 192-292): without it the sweep never enters the paste
 # or lock window, which sit between the y=100 and y=300 rows.
-GRID_X="20 100 300 500 700 900 1100"
+# The x=70 column covers the copy window's left strip. The copy
+# window cascades into the slot the adopted Chromium vacated
+# (adoption unmaps Chromium from the Space, so at A9 only the
+# Browser is placed: copy is count 1 -> (48,48), paste count 2 ->
+# (96,96)). The copy's visible content is its left strip
+# (x 48-96, the paste window covers everything right of x=96) and
+# the 7 px of its top strip the paste title bar leaves uncovered
+# (y 48-55). With server-side frames (G1) the left strip's
+# enterable width is only 41 px — the frame's 8 px left-edge hit
+# zone swallows x=48-55 — and the paste window's frame covers the
+# point the sweep used to enter through (x=100, y=68 lands in the
+# paste title bar), so without this column the sweep never enters
+# the copy client at all, in either Weston mode.
+GRID_X="20 70 100 300 500 700 900 1100"
 GRID_Y="20 100 200 300 450 600"
 # sweep_find <log-basename>: move through the grid until the client's
 # log gains a PTR ENTER line; echo "<out-x> <out-y> <local-x> <local-y>".
@@ -1635,16 +1648,23 @@ else
                 A11_OK=0
             fi
             # Routing unchanged after the attempt, either way. Probe
-            # the LEFT edge of the rect (20,300 -> local 20,148), not
+            # the LEFT edge of the rect (20,320 -> local 20,168), not
             # the content centre: the throwaway M1 window (cascade
             # (96,96), 800x300) sits above the adopted surface and
             # covers the content centre, so a centre probe would hit
             # the M1 window, not the adopted surface. The left edge
-            # is left of every cascaded window (min cascade x is 48)
-            # and still proves the rect-relative routing.
+            # is left of every other cascaded window (the next window
+            # cascades at x=48) and still proves the rect-relative routing.
+            # The probe sits at local y=320, not 300: the pointer-lock
+            # window (A10) cascades to (48,48), the same slot the
+            # Browser takes when Chromium commits first, and its
+            # frame's bottom edge then covers local y=300 exactly
+            # (Genesis y=348 is the lock frame's bottom zone), so a
+            # probe there hits the lock frame, not the adopted surface.
+            # Local y=320 is below the lock frame in either layout.
             if [ "$A11_OK" = 1 ]; then
                 probe_enter_neutral
-                probe_enter "$CHROMIUM_LOG_NAME" $((BROWSER_OX + 20)) $((BROWSER_OY + 300)) 20 148 >/dev/null \
+                probe_enter "$CHROMIUM_LOG_NAME" $((BROWSER_OX + 20)) $((BROWSER_OY + 320)) 20 168 >/dev/null \
                     || { record A11 FAIL "after the manager activate attempt, the rect's left edge no longer hits the adopted surface"; A11_OK=0; }
             fi
         fi

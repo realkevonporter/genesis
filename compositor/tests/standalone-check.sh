@@ -477,10 +477,12 @@ RSS_MB="$(awk "BEGIN {printf \"%.1f\", $RSS_KIB / 1024}")"
 echo "standalone-check: memory: steady-state RSS ${RSS_MB} MB (${RSS_KIB} KiB, budget 200 MB)"
 
 # Milestone 3 + 7 — input. Windows cascade 48 px (place_window): Shell
-# at (0,0), app at (48,48), each 800x300. Shell-only point (20,20);
-# app-only point: the x-strip past the Shell's right edge when the
-# output is wide enough, else the y-strip below the Shell's bottom.
-SHELL_X=20; SHELL_Y=20
+# at (1,41) (its frame sits at (0,0)), app at (48,48), each 800x300.
+# Shell-only point (20,60) — inside the Shell's client area, left of
+# the app window and below the Shell's title bar; app-only point: the
+# x-strip past the Shell's right edge when the output is wide enough,
+# else the y-strip below the Shell's bottom.
+SHELL_X=20; SHELL_Y=60
 if [ "$OUT_W" -gt 848 ]; then APP_X=824; APP_Y=150;
 elif [ "$OUT_H" -gt 348 ]; then APP_X=400; APP_Y=324;
 else fail "output ${OUT_W}x${OUT_H} too small to distinguish the two windows"; fi

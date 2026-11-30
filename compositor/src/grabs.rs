@@ -18,6 +18,11 @@
 //! window stays focused while it is dragged) and end on the left
 //! button release. Geometry changes set `needs_redraw`: both
 //! backends render only when that flag is set.
+//!
+//! The compositor also starts the same grabs itself, from a frame
+//! press (see `input.rs` — title bar → move, edge/corner → resize);
+//! both paths funnel through `start_move_grab` / `start_resize_grab`
+//! below.
 
 use smithay::{
     backend::input::ButtonState,
@@ -235,6 +240,13 @@ pub struct ResizeGrab {
     edges: ResizeEdge,
     start_data: GrabStartData<GenesisState>,
     start_geometry: Rectangle<i32, Logical>,
+    /// The window's space element location at grab start. The
+    /// left/top edges move the origin with the size, so the origin
+    /// must anchor here — `start_geometry.loc` is window-local
+    /// (usually (0, 0)), not the space location, and anchoring on it
+    /// teleports a window that is not at the origin (the host never
+    /// used the left/top edges, so this never manifested there).
+    start_location: Point<i32, Logical>,
 }
 
 impl ResizeGrab {
@@ -243,6 +255,7 @@ impl ResizeGrab {
         toplevel: ToplevelSurface,
         edges: ResizeEdge,
         start_data: GrabStartData<GenesisState>,
+        start_location: Point<i32, Logical>,
     ) -> Self {
         let start_geometry = window.geometry();
         Self {
@@ -251,6 +264,7 @@ impl ResizeGrab {
             edges,
             start_data,
             start_geometry,
+            start_location,
         }
     }
 }
@@ -302,24 +316,26 @@ impl PointerGrab<GenesisState> for ResizeGrab {
         w = w.clamp(MIN_RESIZE_W, output.w);
         h = h.clamp(MIN_RESIZE_H, output.h);
         // Left/top edges move the origin with the size, so the
-        // opposite edge stays put.
-        let mut x = start.loc.x;
-        let mut y = start.loc.y;
+        // opposite edge stays put. The origin anchors on the space
+        // element location at grab start (see `start_location`),
+        // not on the window-local geometry loc.
+        let mut x = self.start_location.x;
+        let mut y = self.start_location.y;
         if matches!(
             self.edges,
             ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
         ) {
-            x = (start.loc.x + (start.size.w - w)).max(0);
+            x = (self.start_location.x + (start.size.w - w)).max(0);
         }
         if matches!(
             self.edges,
             ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight
         ) {
-            y = (start.loc.y + (start.size.h - h)).max(0);
+            y = (self.start_location.y + (start.size.h - h)).max(0);
         }
         let new_size = Size::from((w, h));
         let new_loc = Point::from((x, y));
-        if new_size != start.size || new_loc != start.loc {
+        if new_size != start.size || new_loc != self.start_location {
             self.toplevel.with_pending_state(|state| {
                 state.size = Some(new_size);
             });
@@ -464,7 +480,8 @@ pub fn grab_start_data(
 }
 
 /// Start an interactive move grab on `pointer`, keeping the current
-/// focus. Used by `xdg_shell.rs` `move_request`.
+/// focus. Used by `xdg_shell.rs` `move_request` and by `input.rs`
+/// frame title-bar presses.
 pub fn start_move_grab(data: &mut GenesisState, window: Window, serial: smithay::utils::Serial) {
     let Some(start_location) = data.space.element_location(&window) else {
         return;
@@ -481,7 +498,8 @@ pub fn start_move_grab(data: &mut GenesisState, window: Window, serial: smithay:
 }
 
 /// Start an interactive resize grab on `pointer`, keeping the
-/// current focus. Used by `xdg_shell.rs` `resize_request`.
+/// current focus. Used by `xdg_shell.rs` `resize_request` and by
+/// `input.rs` frame edge/corner presses.
 pub fn start_resize_grab(
     data: &mut GenesisState,
     window: Window,
@@ -489,12 +507,15 @@ pub fn start_resize_grab(
     edges: ResizeEdge,
     serial: smithay::utils::Serial,
 ) {
+    let Some(start_location) = data.space.element_location(&window) else {
+        return;
+    };
     let pointer = data.pointer.clone();
     let start_data = grab_start_data(&pointer);
     marker!("RESIZE GRAB START window={:?} edges={:?}", window, edges);
     pointer.set_grab(
         data,
-        ResizeGrab::new(window, toplevel, edges, start_data),
+        ResizeGrab::new(window, toplevel, edges, start_data, start_location),
         serial,
         Focus::Keep,
     );

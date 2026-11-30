@@ -38,7 +38,7 @@ use smithay::{
         protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_surface::WlSurface},
         Client, DisplayHandle, Resource,
     },
-    utils::{Logical, Physical, Point, Serial, Size, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Serial, Size, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{with_states, CompositorClientState, CompositorHandler, CompositorState},
@@ -251,6 +251,17 @@ pub struct GenesisState {
 
     /// Serials handed to clients for input/focus events.
     serial_counter: u32,
+    /// The named cursor shape the frame zone under the pointer selects
+    /// (see `input.rs`): a resize shape over an edge/corner, `None`
+    /// elsewhere (the client cursor rules apply there). G1 only
+    /// *selects* the shape name — rendering named shapes is G5's
+    /// piece, and this field is what it reads.
+    pub frame_cursor_shape: Option<CursorIcon>,
+    /// The last title-bar press (window id, time ms), for
+    /// double-click detection (see `input.rs`): a second title-bar
+    /// press on the same window within `TITLE_BAR_DOUBLE_CLICK_MS`
+    /// is a double-click.
+    pub last_title_press: Option<(u64, u32)>,
     /// Last pointer location in output (logical) coordinates.
     pub pointer_location: Point<f64, Logical>,
     /// Surface id under the pointer, if any.
@@ -454,6 +465,8 @@ impl GenesisState {
             pointer_location: (0.0, 0.0).into(),
             pointer_focus_id: None,
             pointer_focus_layer: None,
+            frame_cursor_shape: None,
+            last_title_press: None,
             keyboard_focus_id: None,
             needs_redraw: true,
             frames_presented: 0,
@@ -508,18 +521,46 @@ impl GenesisState {
         }
     }
 
-    /// Compositor-owned placement: cascade new windows down-right from
-    /// (0, 0), clamped inside the output. Clients never position
+    /// Compositor-owned placement: cascade new windows down-right,
+    /// clamped inside the output. Clients never position
     /// themselves — see the module docs.
+    ///
+    /// The on-screen footprint is the *frame*, not the client: the
+    /// clamp accounts for the frame insets (see
+    /// [`frame_size_for_client`]) or cascaded windows hang off the
+    /// output edge by the frame. The first window lands with its
+    /// frame at (0, 0) (client at (1, 41)); later windows cascade
+    /// from there — (48, 48), (96, 96), … — as before.
     pub fn place_window(&mut self, window: &Window) {
         const CASCADE_STEP: i32 = 48;
         let count = self.space.elements().count() as i32;
         let geometry = window.geometry();
-        let max_x = (self.output_size.w - geometry.size.w).max(0);
-        let max_y = (self.output_size.h - geometry.size.h).max(0);
-        let x = (count * CASCADE_STEP).min(max_x);
-        let y = (count * CASCADE_STEP).min(max_y);
+        let frame_size = frame_size_for_client(geometry.size);
+        let min_x = FRAME_BORDER_WIDTH;
+        let min_y = FRAME_TOP_INSET;
+        let max_x = (self.output_size.w - frame_size.w + FRAME_BORDER_WIDTH).max(min_x);
+        let max_y = (self.output_size.h - frame_size.h + FRAME_TOP_INSET).max(min_y);
+        let x = (count * CASCADE_STEP).clamp(min_x, max_x);
+        let y = (count * CASCADE_STEP).clamp(min_y, max_y);
         self.space.map_element(window.clone(), (x, y), false);
+    }
+
+    /// The frame rect for a mapped window: the client rect expanded
+    /// by the frame insets (see [`frame_rect_for_client`]). `None`
+    /// when the window is not in the space.
+    pub fn frame_rect(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
+        let location = self.space.element_location(window)?;
+        Some(frame_rect_for_client(Rectangle::new(
+            location,
+            window.geometry().size,
+        )))
+    }
+
+    /// The frame zone at a point for a mapped window (see
+    /// [`frame_zone_for_rect`]). `None` when the window is not in
+    /// the space or the point is outside its frame rect.
+    pub fn frame_zone(&self, window: &Window, location: Point<f64, Logical>) -> Option<FrameZone> {
+        frame_zone_for_rect(self.frame_rect(window)?, location)
     }
 
     /// Give keyboard focus to a window (or clear it), updating the
@@ -762,6 +803,122 @@ impl GenesisState {
             );
         }
     }
+}
+
+/// Frame geometry (SCOPE.md §0): the frame is a per-window frame
+/// state computed from the client geometry, not a second window —
+/// frame rect = client rect expanded by the insets; the space
+/// element location stays the *client surface* location and the
+/// frame is drawn around it; hit-test consults the frame rect
+/// before the surface hit; grabs configure *client* sizes and the
+/// frame follows.
+///
+/// The model assumes `Window::geometry().loc` is (0, 0) for framed
+/// toplevels (true for every SevynOS client — only adopted Chromium
+/// carries a shadow-margin geometry offset, and adopted windows are
+/// not in the `Space`, so they are never framed; see G6).
+///
+/// Title-bar height (manifest §3, token `window.titleBarHeight`).
+pub(crate) const FRAME_TITLE_BAR_HEIGHT: i32 = 40;
+/// Visible border ring width — D5(a): a 1px edge ring.
+pub(crate) const FRAME_BORDER_WIDTH: i32 = 1;
+/// Resize hit-zone width (manifest token `window.resizeEdge`): the
+/// outer 8px band of the frame rect is the edge/corner zone. The
+/// visible ring is only 1px, so most of the hit zone is invisible
+/// (the pointer still grabs it) — it extends 7px into the client
+/// area on the sides and bottom, as the host's old 8px strips did.
+pub(crate) const FRAME_HIT_EDGE: i32 = 8;
+/// Width of the window-button zone at the right end of the title
+/// bar (manifest token `window.controlZoneWidth`). G3 owns the exact
+/// button rects; G1 only classifies the zone.
+pub(crate) const FRAME_CONTROL_ZONE_WIDTH: i32 = 100;
+/// Top inset: title bar + top border.
+pub(crate) const FRAME_TOP_INSET: i32 = FRAME_TITLE_BAR_HEIGHT + FRAME_BORDER_WIDTH;
+
+/// Which part of a window frame a point is in, computed from the
+/// frame rect (see [`frame_zone_for_rect`]). `Content` is the client
+/// area itself — the surface hit-test resolves it, not the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameZone {
+    TitleBar,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Button,
+    Content,
+}
+
+/// The frame size for a client size: the client size expanded by the
+/// frame insets (top = title bar + top border, sides/bottom =
+/// border width).
+pub(crate) fn frame_size_for_client(client: Size<i32, Logical>) -> Size<i32, Logical> {
+    Size::from((
+        client.w + 2 * FRAME_BORDER_WIDTH,
+        client.h + FRAME_TOP_INSET + FRAME_BORDER_WIDTH,
+    ))
+}
+
+/// The frame rect for a client rect: the client rect expanded by the
+/// frame insets.
+pub(crate) fn frame_rect_for_client(client: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    Rectangle::new(
+        Point::from((
+            client.loc.x - FRAME_BORDER_WIDTH,
+            client.loc.y - FRAME_TOP_INSET,
+        )),
+        frame_size_for_client(client.size),
+    )
+}
+
+/// The frame zone at a point, or `None` when the point is outside
+/// the frame rect. Corners win over edges (the 8px corner square is
+/// both a top/bottom and a left/right edge); the button zone is the
+/// rightmost 100px of the title-bar band below the top edge zone;
+/// the rest of the title-bar band is the title bar; the rest of the
+/// client area is content. Pure function, unit-tested below.
+pub(crate) fn frame_zone_for_rect(
+    frame: Rectangle<i32, Logical>,
+    location: Point<f64, Logical>,
+) -> Option<FrameZone> {
+    let x = location.x - frame.loc.x as f64;
+    let y = location.y - frame.loc.y as f64;
+    let w = frame.size.w as f64;
+    let h = frame.size.h as f64;
+    if x < 0.0 || x >= w || y < 0.0 || y >= h {
+        return None;
+    }
+    let edge = FRAME_HIT_EDGE as f64;
+    let left = x < edge;
+    let right = x >= w - edge;
+    let top = y < edge;
+    let bottom = y >= h - edge;
+    let zone = match (top, bottom, left, right) {
+        (true, _, true, _) => FrameZone::TopLeft,
+        (true, _, _, true) => FrameZone::TopRight,
+        (_, true, true, _) => FrameZone::BottomLeft,
+        (_, true, _, true) => FrameZone::BottomRight,
+        (true, _, _, _) => FrameZone::Top,
+        (_, true, _, _) => FrameZone::Bottom,
+        (_, _, true, _) => FrameZone::Left,
+        (_, _, _, true) => FrameZone::Right,
+        _ => {
+            if y < FRAME_TOP_INSET as f64 {
+                if x >= w - FRAME_CONTROL_ZONE_WIDTH as f64 {
+                    FrameZone::Button
+                } else {
+                    FrameZone::TitleBar
+                }
+            } else {
+                FrameZone::Content
+            }
+        }
+    };
+    Some(zone)
 }
 
 impl BufferHandler for GenesisState {
@@ -1103,3 +1260,85 @@ delegate_xdg_activation!(GenesisState);
 delegate_idle_inhibit!(GenesisState);
 delegate_idle_notify!(GenesisState);
 delegate_cursor_shape!(GenesisState);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame() -> Rectangle<i32, Logical> {
+        // An 800x300 client at (1, 41): the first cascaded window's
+        // frame is (0, 0, 802, 342).
+        frame_rect_for_client(Rectangle::new(Point::from((1, 41)), Size::from((800, 300))))
+    }
+
+    #[test]
+    fn frame_rect_expands_client_by_insets() {
+        let rect = frame();
+        assert_eq!(rect.loc, Point::from((0, 0)));
+        assert_eq!(rect.size, Size::from((802, 342)));
+        assert_eq!(
+            frame_size_for_client(Size::from((800, 300))),
+            Size::from((802, 342))
+        );
+    }
+
+    #[test]
+    fn frame_zone_title_bar_edges_corners() {
+        let rect = frame();
+        let zone = |x: f64, y: f64| frame_zone_for_rect(rect, Point::from((x, y)));
+        // Title bar: the band below the top edge zone.
+        assert_eq!(zone(401.0, 20.0), Some(FrameZone::TitleBar));
+        assert_eq!(zone(401.0, 8.0), Some(FrameZone::TitleBar));
+        assert_eq!(zone(401.0, 40.0), Some(FrameZone::TitleBar));
+        // Edges: the outer 8px band.
+        assert_eq!(zone(401.0, 4.0), Some(FrameZone::Top));
+        assert_eq!(zone(401.0, 338.0), Some(FrameZone::Bottom));
+        assert_eq!(zone(4.0, 200.0), Some(FrameZone::Left));
+        assert_eq!(zone(798.0, 200.0), Some(FrameZone::Right));
+        // Corners win over edges.
+        assert_eq!(zone(4.0, 4.0), Some(FrameZone::TopLeft));
+        assert_eq!(zone(798.0, 4.0), Some(FrameZone::TopRight));
+        assert_eq!(zone(4.0, 338.0), Some(FrameZone::BottomLeft));
+        assert_eq!(zone(798.0, 338.0), Some(FrameZone::BottomRight));
+    }
+
+    #[test]
+    fn frame_zone_button_zone_is_right_end_of_title_bar() {
+        let rect = frame();
+        let zone = |x: f64, y: f64| frame_zone_for_rect(rect, Point::from((x, y)));
+        // The rightmost 100px of the title-bar band (below the top
+        // edge zone, left of the right edge zone).
+        assert_eq!(zone(750.0, 20.0), Some(FrameZone::Button));
+        assert_eq!(zone(702.0, 20.0), Some(FrameZone::Button));
+        assert_eq!(zone(701.0, 20.0), Some(FrameZone::TitleBar));
+        // The button zone does not extend below the title bar, nor
+        // into the top edge zone (the top edge wins there).
+        assert_eq!(zone(750.0, 100.0), Some(FrameZone::Content));
+        assert_eq!(zone(750.0, 4.0), Some(FrameZone::Top));
+    }
+
+    #[test]
+    fn frame_zone_content_and_client_edge_band() {
+        let rect = frame();
+        let zone = |x: f64, y: f64| frame_zone_for_rect(rect, Point::from((x, y)));
+        // Content: the client area below the title bar.
+        assert_eq!(zone(401.0, 200.0), Some(FrameZone::Content));
+        assert_eq!(zone(401.0, 41.0), Some(FrameZone::Content));
+        // The 8px hit zone extends 7px into the client area on the
+        // sides and bottom (the visible ring is only 1px).
+        assert_eq!(zone(7.0, 200.0), Some(FrameZone::Left));
+        assert_eq!(zone(8.0, 200.0), Some(FrameZone::Content));
+        assert_eq!(zone(401.0, 335.0), Some(FrameZone::Bottom));
+        assert_eq!(zone(401.0, 333.0), Some(FrameZone::Content));
+    }
+
+    #[test]
+    fn frame_zone_outside_rect_is_none() {
+        let rect = frame();
+        let zone = |x: f64, y: f64| frame_zone_for_rect(rect, Point::from((x, y)));
+        assert_eq!(zone(-1.0, 20.0), None);
+        assert_eq!(zone(802.0, 20.0), None);
+        assert_eq!(zone(401.0, -1.0), None);
+        assert_eq!(zone(401.0, 342.0), None);
+    }
+}
