@@ -118,6 +118,7 @@ use smithay::{
 
 use crate::{
     diag,
+    frame::FrameButton,
     grabs::{start_move_grab, start_resize_grab},
     marker,
     server::{FrameZone, GenesisState},
@@ -385,6 +386,24 @@ fn focus_target(state: &GenesisState, window: &Window) -> (Window, Option<Window
     }
 }
 
+/// Whether a title-bar press is a double-click: the previous
+/// title-bar press was on the same window and within
+/// [`TITLE_BAR_DOUBLE_CLICK_MS`]. Pure function, unit-tested below.
+/// The window is compared by registry id; a press with no registry
+/// record (`None`) is never a double-click.
+fn is_title_bar_double_click(
+    last_title_press: Option<(u64, u32)>,
+    window_id: Option<u64>,
+    time: u32,
+) -> bool {
+    let Some(id) = window_id else {
+        return false;
+    };
+    last_title_press.is_some_and(|(last_id, last_time)| {
+        last_id == id && time.wrapping_sub(last_time) < TITLE_BAR_DOUBLE_CLICK_MS
+    })
+}
+
 /// The named cursor shape a frame zone selects, if any. Only the
 /// resize zones select a shape — the title bar keeps the default
 /// arrow and content keeps the client cursor rules. G1 only *selects*
@@ -579,12 +598,12 @@ pub fn pointer_button(
             // A press on the frame never reaches a client: the
             // window still raises + focuses (click-to-focus), then
             // the zone decides the grab. The title bar moves (a
-            // double-click is detected here; G3 toggles fullscreen
-            // for it); edges/corners resize, all eight; buttons are
-            // swallowed — G3 wires their actions. The press itself
-            // is not forwarded below: falling through to
-            // `pointer.button` routes it to the just-set grab (or
-            // to no focus when no grab started).
+            // double-click toggles fullscreen, G3); edges/corners
+            // resize, all eight; buttons fire their manager action
+            // on press (G3). The press itself is not forwarded
+            // below: falling through to `pointer.button` routes it
+            // to the just-set grab (or to no focus when no grab
+            // started).
             Some(Hit::Frame(window, zone)) => {
                 let (raise, adopted) = focus_target(state, &window);
                 state.space.raise_element(&raise, true);
@@ -600,18 +619,17 @@ pub fn pointer_button(
                             .iter()
                             .find(|record| record.window == window)
                             .map(|record| record.id);
-                        let double_click = window_id.is_some_and(|id| {
-                            state.last_title_press.is_some_and(|(last_id, last_time)| {
-                                last_id == id
-                                    && time.wrapping_sub(last_time) < TITLE_BAR_DOUBLE_CLICK_MS
-                            })
-                        });
+                        let double_click =
+                            is_title_bar_double_click(state.last_title_press, window_id, time);
                         if double_click {
                             state.last_title_press = None;
                             if let Some(id) = window_id {
                                 marker!("FRAME DOUBLE CLICK id={id}");
+                                // G3: toggle fullscreen for this
+                                // window — the #219 swap, now
+                                // compositor-side (▢ is maximize).
+                                state.manager_toggle_fullscreen(id);
                             }
-                            // G3: toggle fullscreen for this window.
                         } else {
                             state.last_title_press = window_id.map(|id| (id, time));
                             start_move_grab(state, window, serial);
@@ -633,8 +651,17 @@ pub fn pointer_button(
                     }
                     // G2: the press arms this button's pressed fill
                     // (see `frame.rs` `frame_specs`); the release
-                    // clears it at the top of this function. The
-                    // button is still swallowed — G3 wires the action.
+                    // clears it at the top of this function. G3: the
+                    // press also fires the button's action, via the
+                    // manager path — minimize minimizes, ▢ toggles
+                    // ONLY the maximized bit in every state (arming
+                    // maximized underneath fullscreen), close asks
+                    // the client to close. The action fires on
+                    // press, like the host's old RN buttons
+                    // (`onPress`): a press-drag-off still triggers.
+                    // The button is swallowed either way — the press
+                    // never reaches a client (no grab starts, and
+                    // the fall-through below routes to no focus).
                     FrameZone::Button => {
                         let target = state
                             .registry
@@ -648,6 +675,11 @@ pub fn pointer_button(
                             {
                                 state.frame_button_pressed = Some((id, button));
                                 state.needs_redraw = true;
+                                match button {
+                                    FrameButton::Minimize => state.manager_set_minimized(id, true),
+                                    FrameButton::Maximize => state.manager_toggle_maximized(id),
+                                    FrameButton::Close => state.manager_close(id),
+                                }
                             }
                         }
                     }
@@ -1053,6 +1085,27 @@ mod tests {
         let size = Size::from((1920, 1080));
         let point = physical_to_logical(Point::from((0.0, 0.0)), size, Transform::_180, 1);
         assert_eq!((point.x as i32, point.y as i32), (1920, 1080));
+    }
+
+    #[test]
+    fn title_bar_double_click_window() {
+        // Same window, inside the 500ms window: a double-click.
+        assert!(is_title_bar_double_click(Some((3, 1000)), Some(3), 1499));
+        // Exactly 500ms later: not a double-click (strictly less).
+        assert!(!is_title_bar_double_click(Some((3, 1000)), Some(3), 1500));
+        // A different window: not a double-click.
+        assert!(!is_title_bar_double_click(Some((3, 1000)), Some(4), 1100));
+        // No previous press: not a double-click.
+        assert!(!is_title_bar_double_click(None, Some(3), 1100));
+        // No registry record for the window: never a double-click.
+        assert!(!is_title_bar_double_click(Some((3, 1000)), None, 1100));
+        // Millisecond timestamps wrap: a 100ms gap across the wrap
+        // is still a double-click.
+        assert!(is_title_bar_double_click(
+            Some((3, u32::MAX - 50)),
+            Some(3),
+            49
+        ));
     }
 
     #[test]
