@@ -299,8 +299,12 @@ wait_for "$CLIENT_HARDCODED_LOG" "M1CLIENT READY" "client READY"
 assert_marker "SEVYN CLIENT CONNECTED pid="
 assert_marker "SEVYN SURFACE CREATED id=1 session=runtime:"
 assert_marker "SEVYN SESSION ASSOCIATED session=runtime:"
-assert_marker "SEVYN SURFACE METADATA id=1 app_id=sevyn.m1.test title=sevyn-m1-test"
-assert_marker "SEVYN SURFACE COMMITTED id=1 size=800x300"
+# The metadata + committed markers lag the client's READY by a
+# compositor dispatch + reconcile cycle — wait for them like the
+# presentation feedback below, instead of grepping immediately
+# (on a loaded runner the immediate grep loses the race).
+wait_for "$COMPOSITOR_LOG" "SEVYN SURFACE METADATA id=1 app_id=sevyn.m1.test title=sevyn-m1-test" "surface 1 metadata"
+wait_for "$COMPOSITOR_LOG" "SEVYN SURFACE COMMITTED id=1 size=800x300" "surface 1 commit"
 assert_marker "SEVYN FOCUS KEYBOARD surface=1"
 # Presentation-time feedback reaches the client (Stage 3): the client
 # asked for feedback on its first commit and got a `presented` event.
@@ -454,17 +458,20 @@ SEVYN_CLIENT_LOG="$M1_LOG2" WAYLAND_DISPLAY=sevyn-nested-test "$WORK/sevyn-test-
 echo $! >"$WORK/client2.pid"
 wait_for "$M1_LOG2" "M1CLIENT READY" "client 2 READY"
 assert_marker "SEVYN SURFACE CREATED id=2 session=runtime:"
-assert_marker "SEVYN SURFACE COMMITTED id=2 size=800x300"
+wait_for "$COMPOSITOR_LOG" "SEVYN SURFACE COMMITTED id=2 size=800x300" "surface 2 commit"
 # Window 3 runs under its own app_id so the manager client (which
 # matches the FIRST toplevel with an app_id) can address it alone —
 # windows 1 and 2 share sevyn.m1.test. Its frame color is unchanged
-# (both ids fall back to the neutral frame color).
-SEVYN_CLIENT_APP_ID="sevyn.m1.frame" SEVYN_CLIENT_LOG="$M1_LOG3" WAYLAND_DISPLAY=sevyn-nested-test "$WORK/sevyn-test-client" >"$WORK/m1-client3.stdout.log" 2>&1 &
+# (both ids fall back to the neutral frame color). G4: it also reads
+# SEVYN_TEST_CLIENT_REMAP_TRIGGER — the harness arms the flag file
+# to make this client destroy + recreate its toplevel in-process
+# (the host remap simulation) and asserts the manager state survives.
+SEVYN_CLIENT_APP_ID="sevyn.m1.frame" SEVYN_CLIENT_LOG="$M1_LOG3" SEVYN_TEST_CLIENT_REMAP_TRIGGER="$WORK/remap-trigger" WAYLAND_DISPLAY=sevyn-nested-test "$WORK/sevyn-test-client" >"$WORK/m1-client3.stdout.log" 2>&1 &
 echo $! >"$WORK/client3.pid"
 wait_for "$M1_LOG3" "M1CLIENT READY" "client 3 READY"
 assert_marker "SEVYN SURFACE CREATED id=3 session=runtime:"
-assert_marker "SEVYN SURFACE COMMITTED id=3 size=800x300"
-assert_marker "SEVYN SURFACE METADATA id=3 app_id=sevyn.m1.frame title=sevyn-m1-test"
+wait_for "$COMPOSITOR_LOG" "SEVYN SURFACE COMMITTED id=3 size=800x300" "surface 3 commit"
+wait_for "$COMPOSITOR_LOG" "SEVYN SURFACE METADATA id=3 app_id=sevyn.m1.frame title=sevyn-m1-test" "surface 3 metadata"
 
 frame_origin() {
     # frame_origin <log> <id> <x> <y>: <x>,<y> are X coords over the
@@ -543,6 +550,60 @@ manager_action() {
         "$WORK/sevyn-test-client-manager" --manager >"$log.stdout" 2>&1
     grep -q "MANAGER DONE" "$log" \
         || fail "manager $action on $app_id never finished (see $log)"
+}
+
+# manager_list <app_id>: run the --manager client with no action
+# (list only) and fail unless it finished. The log lands at
+# $WORK/manager-list.log — the MANAGER TOPLEVEL lines there carry
+# the state the manager client sees for each toplevel.
+manager_list() {
+    local app_id="$1"
+    local log="$WORK/manager-list.log"
+    WAYLAND_DISPLAY=sevyn-nested-test SEVYN_MANAGER_LOG="$log" \
+        SEVYN_MANAGER_TARGET_APP_ID="$app_id" \
+        "$WORK/sevyn-test-client-manager" --manager >"$log.stdout" 2>&1
+    grep -q "MANAGER DONE" "$log" \
+        || fail "manager list on $app_id never finished (see $log)"
+}
+
+# remap_window3: arm client 3's remap trigger and wait for the
+# remap to land. CUR_ID is the surface id before the remap;
+# NEW_ID is set to the new surface id afterwards. Asserts the
+# session survived: the new SURFACE CREATED carries the same
+# session as the old surface's, and the old manager entry closed.
+# The new surface's content-size commit is asserted by the caller:
+# a mapped restore commits it right away, but a minimized restore
+# stays unmapped and `commit()` only runs `on_commit()` for mapped
+# windows, so its geometry refreshes only once it is mapped again
+# (the size self-heals on unminimize). The waits are
+# count-based, not pattern-based: the markers already exist from
+# any earlier remap, so a plain wait_for would pass instantly.
+remap_window3() {
+    local old_session new_session restores_before remaps_before
+    old_session="$(grep -o "SURFACE CREATED id=$CUR_ID session=[^ ]*" "$COMPOSITOR_LOG" | head -1 | cut -d= -f3)"
+    [ -n "$old_session" ] \
+        || fail "could not read the session of surface $CUR_ID from the compositor log"
+    restores_before="$(grep -c "MANAGER RESTORE id=" "$COMPOSITOR_LOG" || true)"
+    remaps_before="$(grep -c "M1CLIENT REMAPPED" "$M1_LOG3" || true)"
+    touch "$WORK/remap-trigger"
+    deadline=$((SECONDS + TIMEOUT))
+    while [ "$(grep -c "M1CLIENT REMAPPED" "$M1_LOG3" || true)" -le "$remaps_before" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
+    [ "$(grep -c "M1CLIENT REMAPPED" "$M1_LOG3" || true)" -gt "$remaps_before" ] \
+        || fail "timed out waiting for client 3 remap"
+    deadline=$((SECONDS + TIMEOUT))
+    while [ "$(grep -c "MANAGER RESTORE id=" "$COMPOSITOR_LOG" || true)" -le "$restores_before" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
+    [ "$(grep -c "MANAGER RESTORE id=" "$COMPOSITOR_LOG" || true)" -gt "$restores_before" ] \
+        || fail "timed out waiting for manager restore after remap"
+    NEW_ID="$(grep "MANAGER RESTORE id=" "$COMPOSITOR_LOG" | tail -1 | grep -o "id=[0-9]*" | cut -d= -f2)"
+    [ -n "$NEW_ID" ] && [ "$NEW_ID" != "$CUR_ID" ] \
+        || fail "remap produced no new surface id (restore line: $(grep "MANAGER RESTORE id=" "$COMPOSITOR_LOG" | tail -1))"
+    grep -q "MANAGER TOPLEVEL CLOSED id=$CUR_ID" "$COMPOSITOR_LOG" \
+        || fail "old manager entry id=$CUR_ID never closed after remap"
+    new_session="$(grep -o "SURFACE CREATED id=$NEW_ID session=[^ ]*" "$COMPOSITOR_LOG" | head -1 | cut -d= -f3)"
+    [ "$new_session" = "$old_session" ] \
+        || fail "remapped surface id=$NEW_ID has session $new_session, want $old_session (session did not survive remap)"
+    echo "nested-check: remap — surface $CUR_ID -> $NEW_ID, session $old_session survived"
+    CUR_ID="$NEW_ID"
 }
 
 # Derive the origin once: the third window must be at the cascade
@@ -651,13 +712,16 @@ echo "nested-check: frame resize — top-left corner shrank the window to 770x28
 # never reaches the client and starts no grab. The button centre is
 # frame-local (747,21): the maximize rect is (733,7,28,28) in an
 # 802-wide frame (see frame.rs `button_rects`).
-# The maximized window lands at the work-area origin (0,0) — the
+# (G4) The maximized configure carries the CONTENT size: the work
+# area minus the frame insets (1280x800 - (2,42) = 1278x758 — the
 # nested check has no exclusive zone, so the work area IS the
-# output — and the configure carries the output size (1280x800).
-# Restore goes through the manager client: after maximizing, the
-# frame sits above the output (title bar y<0), so the ▢ button
-# cannot be clicked to restore — the manager's unset_maximized is
-# the restore path there (the same manager function ▢ calls).
+# output). The frame lands at the work-area origin (0,0), so the
+# client origin is (1,41). Restore goes through the manager client:
+# after maximizing, the frame sits above the output (title bar y<0),
+# so the ▢ button cannot be clicked to restore — the manager's
+# unset_maximized is the restore path there (the same manager
+# function ▢ calls) — and the restore configure carries the saved
+# content size (800x300), not a sizeless configure.
 MAX_X=$((FRAME_OX + 747)); MAX_Y=$((FRAME_OY - 21))
 GRABS_BEFORE="$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)"
 RGRABS_BEFORE="$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)"
@@ -669,8 +733,8 @@ sleep 0.5
 grep -q "MANAGER MAXIMIZE id=3 maximized=true" "$COMPOSITOR_LOG" \
     || fail "▢ press did not maximize (no MANAGER MAXIMIZE maximized=true)"
 CONFIGURED="$(last_configure "$M1_LOG3")"
-[ "$CONFIGURED" = "1280x800" ] \
-    || fail "▢ maximize configured $CONFIGURED, want 1280x800"
+[ "$CONFIGURED" = "1278x758" ] \
+    || fail "▢ maximize configured $CONFIGURED, want 1278x758 (work area minus frame insets)"
 [ "$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)" = "$GRABS_BEFORE" ] \
     || fail "▢ press started a move grab"
 [ "$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)" = "$RGRABS_BEFORE" ] \
@@ -678,16 +742,19 @@ CONFIGURED="$(last_configure "$M1_LOG3")"
 [ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
     || fail "▢ press reached the client (PTR BUTTON count changed)"
 frame_origin "$M1_LOG3" 3 400 250
-[ "$FRAME_OX" = 0 ] && [ "$FRAME_OY" = 0 ] \
-    || fail "window origin after ▢ maximize is ($FRAME_OX,$FRAME_OY), want (0,0)"
-echo "nested-check: frame button — ▢ maximized the window (0,0) at 1280x800, press never reached the client"
+[ "$FRAME_OX" = 1 ] && [ "$FRAME_OY" = 41 ] \
+    || fail "window origin after ▢ maximize is ($FRAME_OX,$FRAME_OY), want (1,41) (frame at (0,0))"
+echo "nested-check: frame button — ▢ maximized the window, frame (0,0) at 1278x758 content, press never reached the client"
 manager_action "sevyn.m1.frame" "unmaximize"
 grep -q "MANAGER MAXIMIZE id=3 maximized=false" "$COMPOSITOR_LOG" \
     || fail "manager unmaximize did not restore (no MANAGER MAXIMIZE maximized=false)"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "800x300" ] \
+    || fail "manager unmaximize configured $CONFIGURED, want 800x300 (saved content size)"
 frame_origin "$M1_LOG3" 3 400 250
 [ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
     || fail "window origin after manager unmaximize is ($FRAME_OX,$FRAME_OY), want (176,196)"
-echo "nested-check: frame button — manager unmaximize restored the window (176,196)"
+echo "nested-check: frame button — manager unmaximize restored the window (176,196) at 800x300"
 
 # 6. (G3) The minimize button unmaps the window via the manager
 # path; the press never reaches the client and starts no grab. The
@@ -735,6 +802,9 @@ echo "nested-check: frame button — manager unminimize restored the window (176
 # toggle code (it reads the Fullscreen bit) and is proven
 # end-to-end by the SevynOS genesis-check §1i matrix, where the
 # host title bar stays on screen in fullscreen.
+# (G4) Fullscreen configures the full output size (1280x800) with
+# NO frame — fullscreen is a mode, not a maximize — and the
+# unfullscreen configure restores the saved content size (800x300).
 TITLE_X=$((FRAME_OX + 400)); TITLE_Y=$((FRAME_OY - 21))
 GRABS_BEFORE="$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)"
 BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
@@ -762,12 +832,150 @@ echo "nested-check: frame double-click — toggled fullscreen (0,0) at 1280x800,
 manager_action "sevyn.m1.frame" "unfullscreen"
 grep -q "MANAGER FULLSCREEN id=3 fullscreen=false" "$COMPOSITOR_LOG" \
     || fail "manager unfullscreen did not restore (no MANAGER FULLSCREEN fullscreen=false)"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "800x300" ] \
+    || fail "manager unfullscreen configured $CONFIGURED, want 800x300 (saved content size)"
 frame_origin "$M1_LOG3" 3 400 250
 [ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
     || fail "window origin after manager unfullscreen is ($FRAME_OX,$FRAME_OY), want (176,196)"
-echo "nested-check: frame double-click — manager unfullscreen restored the window (176,196)"
+echo "nested-check: frame double-click — manager unfullscreen restored the window (176,196) at 800x300"
 
-# 8. (G3) The close button asks the client to close via the manager
+# 8. (G4) Maximized state survives a host remap: the client
+# destroys its toplevel and recreates it in-process (same pid, so
+# the same session), and the compositor restores maximized onto the
+# new surface — the configure carries the maximized content size
+# again and the frame lands at the work-area origin. The manager
+# list proves the manager client sees the restored state too.
+# Unmaximize then restores the saved content size + location,
+# proving the retained saved size/location also survived.
+CUR_ID=3
+manager_action "sevyn.m1.frame" "maximize"
+grep -q "MANAGER MAXIMIZE id=$CUR_ID maximized=true" "$COMPOSITOR_LOG" \
+    || fail "manager maximize did not maximize (no MANAGER MAXIMIZE id=$CUR_ID maximized=true)"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "1278x758" ] \
+    || fail "manager maximize configured $CONFIGURED, want 1278x758"
+frame_origin "$M1_LOG3" "$CUR_ID" 400 250
+[ "$FRAME_OX" = 1 ] && [ "$FRAME_OY" = 41 ] \
+    || fail "window origin after manager maximize is ($FRAME_OX,$FRAME_OY), want (1,41)"
+remap_window3
+grep -q "MANAGER RESTORE id=$CUR_ID maximized=true fullscreen=false minimized=false" "$COMPOSITOR_LOG" \
+    || fail "remap did not restore maximized (no MANAGER RESTORE id=$CUR_ID maximized=true fullscreen=false minimized=false)"
+wait_for "$COMPOSITOR_LOG" "SURFACE COMMITTED id=$CUR_ID size=800x300" "remapped maximized surface commit"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "1278x758" ] \
+    || fail "remapped maximized window configured $CONFIGURED, want 1278x758"
+frame_origin "$M1_LOG3" "$CUR_ID" 400 250
+[ "$FRAME_OX" = 1 ] && [ "$FRAME_OY" = 41 ] \
+    || fail "window origin after maximized remap is ($FRAME_OX,$FRAME_OY), want (1,41)"
+manager_list "sevyn.m1.frame"
+grep -q "MANAGER TOPLEVEL app_id=sevyn.m1.frame title=sevyn-m1-test state=maximized,activated" "$WORK/manager-list.log" \
+    || fail "manager list after maximized remap shows no maximized state (see $WORK/manager-list.log)"
+manager_action "sevyn.m1.frame" "unmaximize"
+grep -q "MANAGER MAXIMIZE id=$CUR_ID maximized=false" "$COMPOSITOR_LOG" \
+    || fail "manager unmaximize after remap did not restore (no MANAGER MAXIMIZE id=$CUR_ID maximized=false)"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "800x300" ] \
+    || fail "unmaximize after remap configured $CONFIGURED, want 800x300 (saved content size)"
+frame_origin "$M1_LOG3" "$CUR_ID" 400 250
+[ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
+    || fail "window origin after unmaximize post-remap is ($FRAME_OX,$FRAME_OY), want (176,196)"
+echo "nested-check: G4 remap — maximized state survived remap (surface $CUR_ID), unmaximize restored (176,196) at 800x300"
+
+# 9. (G4) Fullscreen state survives a host remap: same shape as
+# test 8, but the restored configure is the full output size
+# (1280x800 — fullscreen has no frame) at (0,0), and unfullscreen
+# restores the saved content size + location.
+manager_action "sevyn.m1.frame" "fullscreen"
+grep -q "MANAGER FULLSCREEN id=$CUR_ID fullscreen=true" "$COMPOSITOR_LOG" \
+    || fail "manager fullscreen did not fullscreen (no MANAGER FULLSCREEN id=$CUR_ID fullscreen=true)"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "1280x800" ] \
+    || fail "manager fullscreen configured $CONFIGURED, want 1280x800"
+frame_origin "$M1_LOG3" "$CUR_ID" 400 250
+[ "$FRAME_OX" = 0 ] && [ "$FRAME_OY" = 0 ] \
+    || fail "window origin after manager fullscreen is ($FRAME_OX,$FRAME_OY), want (0,0)"
+remap_window3
+grep -q "MANAGER RESTORE id=$CUR_ID maximized=false fullscreen=true minimized=false" "$COMPOSITOR_LOG" \
+    || fail "remap did not restore fullscreen (no MANAGER RESTORE id=$CUR_ID maximized=false fullscreen=true minimized=false)"
+wait_for "$COMPOSITOR_LOG" "SURFACE COMMITTED id=$CUR_ID size=800x300" "remapped fullscreen surface commit"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "1280x800" ] \
+    || fail "remapped fullscreen window configured $CONFIGURED, want 1280x800"
+frame_origin "$M1_LOG3" "$CUR_ID" 400 250
+[ "$FRAME_OX" = 0 ] && [ "$FRAME_OY" = 0 ] \
+    || fail "window origin after fullscreen remap is ($FRAME_OX,$FRAME_OY), want (0,0)"
+manager_list "sevyn.m1.frame"
+grep -q "MANAGER TOPLEVEL app_id=sevyn.m1.frame title=sevyn-m1-test state=activated,fullscreen" "$WORK/manager-list.log" \
+    || fail "manager list after fullscreen remap shows no fullscreen state (see $WORK/manager-list.log)"
+manager_action "sevyn.m1.frame" "unfullscreen"
+grep -q "MANAGER FULLSCREEN id=$CUR_ID fullscreen=false" "$COMPOSITOR_LOG" \
+    || fail "manager unfullscreen after remap did not restore (no MANAGER FULLSCREEN id=$CUR_ID fullscreen=false)"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "800x300" ] \
+    || fail "unfullscreen after remap configured $CONFIGURED, want 800x300 (saved content size)"
+frame_origin "$M1_LOG3" "$CUR_ID" 400 250
+[ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
+    || fail "window origin after unfullscreen post-remap is ($FRAME_OX,$FRAME_OY), want (176,196)"
+echo "nested-check: G4 remap — fullscreen state survived remap (surface $CUR_ID), unfullscreen restored (176,196) at 800x300"
+
+# 10. (G4) Minimized state survives a host remap: the remapped
+# surface is announced minimized and stays unmapped — the pointer
+# over its old location hits window 2 — and unminimize restores it
+# at its saved location.
+manager_action "sevyn.m1.frame" "minimize"
+grep -q "MANAGER MINIMIZE id=$CUR_ID minimized=true" "$COMPOSITOR_LOG" \
+    || fail "manager minimize did not minimize (no MANAGER MINIMIZE id=$CUR_ID minimized=true)"
+frame_origin "$M1_LOG2" 2 400 250
+[ "$FRAME_OX" = 48 ] && [ "$FRAME_OY" = 48 ] \
+    || fail "pointer over the minimized window did not hit window 2 at (48,48), got ($FRAME_OX,$FRAME_OY)"
+remap_window3
+grep -q "MANAGER RESTORE id=$CUR_ID maximized=false fullscreen=false minimized=true" "$COMPOSITOR_LOG" \
+    || fail "remap did not restore minimized (no MANAGER RESTORE id=$CUR_ID maximized=false fullscreen=false minimized=true)"
+manager_list "sevyn.m1.frame"
+grep -q "MANAGER TOPLEVEL app_id=sevyn.m1.frame title=sevyn-m1-test state=minimized" "$WORK/manager-list.log" \
+    || fail "manager list after minimized remap shows no minimized state (see $WORK/manager-list.log)"
+frame_origin "$M1_LOG2" 2 400 250
+[ "$FRAME_OX" = 48 ] && [ "$FRAME_OY" = 48 ] \
+    || fail "remapped minimized window is mapped (pointer hit window 3, not window 2 at (48,48))"
+manager_action "sevyn.m1.frame" "unminimize"
+grep -q "MANAGER MINIMIZE id=$CUR_ID minimized=false" "$COMPOSITOR_LOG" \
+    || fail "manager unminimize after remap did not restore (no MANAGER MINIMIZE id=$CUR_ID minimized=false)"
+# The minimized restore stayed unmapped, so its geometry only
+# refreshed once mapped again: the unminimize configure makes the
+# client commit, and only then does the new surface's content size
+# land in the log.
+wait_for "$COMPOSITOR_LOG" "SURFACE COMMITTED id=$CUR_ID size=800x300" "remapped minimized surface commit after unminimize"
+frame_origin "$M1_LOG3" "$CUR_ID" 400 250
+[ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
+    || fail "window origin after unminimize post-remap is ($FRAME_OX,$FRAME_OY), want (176,196)"
+echo "nested-check: G4 remap — minimized state survived remap (surface $CUR_ID), unminimize restored (176,196)"
+
+# 11. (G4) Unmaximizing a minimized window retargets its restore
+# location: maximize, minimize, unmaximize while minimized, then
+# unminimize — the window must land at its pre-maximize location
+# (176,196), not the expanded position it was minimized from.
+manager_action "sevyn.m1.frame" "maximize"
+grep -q "MANAGER MAXIMIZE id=$CUR_ID maximized=true" "$COMPOSITOR_LOG" \
+    || fail "manager maximize did not maximize (no MANAGER MAXIMIZE id=$CUR_ID maximized=true)"
+manager_action "sevyn.m1.frame" "minimize"
+grep -q "MANAGER MINIMIZE id=$CUR_ID minimized=true" "$COMPOSITOR_LOG" \
+    || fail "manager minimize did not minimize (no MANAGER MINIMIZE id=$CUR_ID minimized=true)"
+manager_action "sevyn.m1.frame" "unmaximize"
+grep -q "MANAGER MAXIMIZE id=$CUR_ID maximized=false" "$COMPOSITOR_LOG" \
+    || fail "manager unmaximize while minimized did not unmaximize (no MANAGER MAXIMIZE id=$CUR_ID maximized=false)"
+manager_action "sevyn.m1.frame" "unminimize"
+grep -q "MANAGER MINIMIZE id=$CUR_ID minimized=false" "$COMPOSITOR_LOG" \
+    || fail "manager unminimize did not restore (no MANAGER MINIMIZE id=$CUR_ID minimized=false)"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "800x300" ] \
+    || fail "unminimize after unmaximize-while-minimized configured $CONFIGURED, want 800x300"
+frame_origin "$M1_LOG3" "$CUR_ID" 400 250
+[ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
+    || fail "window origin after unmaximize-while-minimized is ($FRAME_OX,$FRAME_OY), want (176,196)"
+echo "nested-check: G4 — unmaximize while minimized retargeted the restore to (176,196) at 800x300"
+
+# 12. (G3) The close button asks the client to close via the manager
 # path (xdg_toplevel_close); the press never reaches the client as
 # input and starts no grab. The button centre is frame-local
 # (775,21): the close rect is (761,7,28,28). This is last: the
@@ -780,8 +988,8 @@ xdotool mousemove $((CLOSE_X + OFF_X)) $((CLOSE_Y + OFF_Y))
 sleep 0.3
 xdotool click 1
 sleep 0.5
-grep -q "MANAGER CLOSE id=3 ok=true" "$COMPOSITOR_LOG" \
-    || fail "close press did not close (no MANAGER CLOSE id=3 ok=true)"
+grep -q "MANAGER CLOSE id=$CUR_ID ok=true" "$COMPOSITOR_LOG" \
+    || fail "close press did not close (no MANAGER CLOSE id=$CUR_ID ok=true)"
 [ "$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)" = "$GRABS_BEFORE" ] \
     || fail "close press started a move grab"
 [ "$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)" = "$RGRABS_BEFORE" ] \
@@ -794,7 +1002,7 @@ while kill -0 "$(cat "$WORK/client3.pid")" 2>/dev/null && [ "$SECONDS" -lt "$dea
     sleep 0.2
 done
 kill -0 "$(cat "$WORK/client3.pid")" 2>/dev/null && fail "client 3 did not exit after close-button press"
-echo "nested-check: PASS — frame hit-test + grabs proven (move, left/top/corner resize, double-click fullscreen, button swallow, cursor shapes) and frame buttons proven (▢ maximize, minimize, double-click fullscreen, close — no button press reached the client)"
+echo "nested-check: PASS — frame hit-test + grabs proven (move, left/top/corner resize, double-click fullscreen, button swallow, cursor shapes) and frame buttons proven (▢ maximize, minimize, double-click fullscreen, close — no button press reached the client) and G4 manager sizes + remap proven (maximized 1278x758 content with frame at (0,0), fullscreen 1280x800 frameless, restores at 800x300, maximized/fullscreen/minimized survive remap)"
 
 # The frame target windows are done; remove them so the bridge-close
 # and shutdown sections see only the first window, as before.
