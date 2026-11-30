@@ -17,6 +17,7 @@
 //!   focuses. The Shell's own focus policy arrives with the Shell.
 //! * **No `wlr_*` / C core.** Smithay 0.7 only, Rust end to end.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use calloop::EventLoop;
@@ -77,6 +78,7 @@ use crate::{
     cursor::build_default_cursor_buffer,
     drm::DrmRenderer,
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
+    frame::{CachedFrameBuffer, FrameButton},
     marker, output as output_mod,
     runtime_bridge::{self, SessionId},
     surface_registry::SurfaceRegistry,
@@ -248,6 +250,19 @@ pub struct GenesisState {
     /// Set when the rounded-corner program failed to compile: the
     /// compositor keeps rendering square and never retries.
     pub rounded_program_failed: bool,
+    /// The rasterized frame buffers (see `frame.rs`), one per framed
+    /// window, keyed by registry id. Rebuilt only when the frame's
+    /// key (size / color / active / hover / pressed / scale) changes;
+    /// pruned when the window goes away. The Pixman fallback never
+    /// uses them and renders square.
+    pub frame_buffers: HashMap<u64, CachedFrameBuffer>,
+    /// The frame button the pointer is currently pressing, as
+    /// (registry id, button) — set by `input.rs` `pointer_button`
+    /// on a press over a frame button, cleared on release (see
+    /// `frame.rs` `frame_specs`). Smithay's `PointerHandle` exposes
+    /// no pressed-button query, so the press has to be tracked here
+    /// for the frame's pressed fill to render.
+    pub frame_button_pressed: Option<(u64, FrameButton)>,
 
     /// Serials handed to clients for input/focus events.
     serial_counter: u32,
@@ -461,6 +476,8 @@ impl GenesisState {
             default_cursor: build_default_cursor_buffer(),
             rounded_program: None,
             rounded_program_failed: false,
+            frame_buffers: HashMap::new(),
+            frame_button_pressed: None,
             serial_counter: 1,
             pointer_location: (0.0, 0.0).into(),
             pointer_focus_id: None,

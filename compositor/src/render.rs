@@ -28,7 +28,9 @@ use smithay::{
     },
 };
 
-use crate::{cursor::CURSOR_SIZE, rounded::RoundedCornersElement, server::GenesisState};
+use crate::{
+    cursor::CURSOR_SIZE, frame::FrameElement, rounded::RoundedCornersElement, server::GenesisState,
+};
 
 // The render-element type for the standalone (DRM) backend: the
 // scene's surface elements plus the built-in default cursor, which is
@@ -75,6 +77,10 @@ smithay::backend::renderer::element::render_elements! {
     /// shader (polish surface (b)). Only normal-state windows; see
     /// `drm.rs::collect_drm_elements_gles`.
     Rounded=RoundedCornersElement,
+    /// A toplevel window's frame (G2): title bar, 1px ring, rounded
+    /// outer corners, button glyphs. Only framed windows; see
+    /// `frame::insert_frame_elements`.
+    Frame=FrameElement,
 }
 
 // The render-element type for the nested (winit) backend: the scene's
@@ -96,6 +102,10 @@ smithay::backend::renderer::element::render_elements! {
     /// shader (polish surface (b)). Only normal-state windows; see
     /// `backend.rs::collect_nested_elements`.
     Rounded=RoundedCornersElement,
+    /// A toplevel window's frame (G2): title bar, 1px ring, rounded
+    /// outer corners, button glyphs. Only framed windows; see
+    /// `frame::insert_frame_elements`.
+    Frame=FrameElement,
 }
 
 /// The clipped render elements for every live adoption, one entry per

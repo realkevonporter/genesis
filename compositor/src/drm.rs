@@ -659,7 +659,7 @@ where
 /// same shape as the nested backend's (`backend.rs`): only Wrapped
 /// roots are replaced, in place, so stacking order is preserved.
 fn collect_drm_elements_gles(
-    state: &GenesisState,
+    state: &mut GenesisState,
     renderer: &mut GlesRenderer,
 ) -> Result<Vec<DrmGlesRenderElements>, Box<dyn std::error::Error>> {
     let mut elements = collect_drm_scene(state, renderer)?;
@@ -691,6 +691,9 @@ fn collect_drm_elements_gles(
                 .collect();
         }
     }
+    // G2: frame elements, same insertion as the nested backend.
+    let scale = state.output_scale;
+    elements = crate::frame::insert_frame_elements(state, renderer, elements, scale);
     Ok(elements)
 }
 
