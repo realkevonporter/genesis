@@ -331,7 +331,7 @@ not shipped):
 | `xdg_activation_v1` v1                 | `wayland::xdg_activation::XdgActivationState` (`XdgActivationHandler`)                                                   | `request_activation` raises the surface's window and gives it keyboard focus, exactly like a pointer press (click-to-focus). Tokens are accepted as-is — there is no Shell focus policy yet to refuse one.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `zwp_idle_inhibit_manager_v1` v1       | `wayland::idle_inhibit::IdleInhibitManagerState` (`IdleInhibitHandler`)                                                  | Inhibitors hold the display on (see "Idle / DPMS" below); `IDLE INHIBIT` / `IDLE UNINHIBIT` markers carry the held count.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `ext_idle_notifier_v1` v2              | `wayland::idle_notify::IdleNotifierState` (`IdleNotifierHandler`)                                                        | Clients get `idled` / `resumed` on their own timeouts; every input event feeds `notify_activity`. The notifier's timers run on a dedicated calloop loop owned by the state (see `idle.rs` — neither backend's loop can supply a `LoopHandle<'static, GenesisState>`).                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `wp_cursor_shape_manager_v1` v2        | `wayland::cursor_shape::CursorShapeManagerState`                                                                         | A client-requested shape clears the client-set cursor surface and is recorded; the built-in default arrow is drawn for it (see "Cursor" below). The tablet half of the protocol needs `TabletSeatHandler`, which is implemented as an empty no-op — Genesis advertises **no** tablet global and has no tablet hardware story.                                                                                                                                                                                                                                                                                                                                                                      |
+| `wp_cursor_shape_manager_v1` v2        | `wayland::cursor_shape::CursorShapeManagerState`                                                                         | A client-requested shape clears the client-set cursor surface and is recorded; the theme's shape for it is drawn (see "Cursor" below). The tablet half of the protocol needs `TabletSeatHandler`, which is implemented as an empty no-op — Genesis advertises **no** tablet global and has no tablet hardware story.                                                                                                                                                                                                                                                                                                                                                                               |
 | `ext_session_lock_manager_v1` v1       | `wayland::session_lock::SessionLockManagerState` (`SessionLockHandler`, lock-screen P1)                                  | A lock client asks to lock; the compositor confirms with `locked` only after a cleared frame was presented (`confirm_pending_lock`, `SEVYN LOCK` / `LOCK CONFIRMED` markers). While locked only lock surfaces render and receive input (toplevel activation refused, `MANAGER ACTIVATE IGNORED ... locked`), capture refuses with S3 (`session lock active`), and killing the lock client leaves the session locked — a re-lock is refused with `finished` (fail-closed, `LOCK IGNORED already-locked`). The bridge `lock-status` op reports the state. Proven by `compositor/tests/session-lock-check.sh` (L1–L5). The lock-screen UI itself is a Shell feature; Genesis never sees the passcode. |
 
 **Not added (Stage 4 / follow-ups, per the plan — left out
@@ -349,17 +349,46 @@ and composites it by GL otherwise:
 
 - **Client-set cursor surface** (`wl_pointer.set_cursor`): rendered
   at the pointer location minus the hotspot, as before.
-- **No client cursor:** the built-in default arrow is drawn
-  (`src/cursor.rs`): a 16x16 bitmap, white fill with a 1 px black
-  outline, hotspot (0, 0) — the tip. It is built once at startup
-  into a `MemoryRenderBuffer` and re-used every frame. There is **no
-  cursor theme system**: every named shape a client requests via
-  `cursor-shape` renders as this same arrow (recorded in the state,
-  not varied by). A hidden cursor (`CursorImageStatus::Hidden`) draws
-  nothing at all, not even the arrow.
+- **No client cursor:** the themed shape for the effective cursor
+  shape is drawn (`src/cursor.rs`, `src/render.rs`
+  `default_cursor_element`): the frame zone's resize shape wins
+  over a client-requested named shape (`cursor-shape`), and the
+  themed arrow is the fallback for either. Each shape renders at
+  its native size and hotspot — 24x24 with a per-shape hotspot in
+  the Adwaita theme (the arrow's tip is (3, 1); the I-beam, the
+  crosshair and the resize arrows are centred) — positioned at the
+  pointer location minus the hotspot, so a centre-hotspot shape
+  points where it should instead of floating ~11 px off. A hidden
+  cursor (`CursorImageStatus::Hidden`) draws nothing at all, not
+  even the arrow.
+
+The theme is `Adwaita`, loaded once at startup from
+`/usr/share/icons` (staged into the Genesis image by SevynOS PR
+#226; `XCURSOR_THEME`, `XCURSOR_PATH` and `XCURSOR_SIZE`
+override the name, the search path and the nominal 24 px frame
+size). The loader is a minimal XCursor parser in `src/cursor.rs`
+(no new dependency); animated files (`wait`, `progress`) render
+their first frame only. Theme inheritance (`index.theme`
+`Inherits=`) is not followed — Adwaita ships every shape G5
+needs. When the theme (or a single shape file) is missing, the
+built-in 16x16 white arrow from `src/cursor.rs` is the fallback:
+a 16x16 bitmap, white fill with a 1 px black outline, hotspot
+(0, 0) — the tip — built once at startup into a
+`MemoryRenderBuffer` and re-used every frame.
+
+The shape is selected every frame from the state, not from the
+last `cursor_image` call: `cursor_image` does not fire on motion
+between frame zones, so a selection made there would leave the
+previous zone's arrow on screen until the pointer re-entered a
+surface. Observability: one `CURSOR THEME name=… shapes=N
+source=theme|fallback` marker at startup, and one `CURSOR SHAPE
+shape=… source=theme|fallback` marker per named-cursor transition
+(which also fires on pointer-focus loss, so moving onto a resize
+zone yields the zone's shape there).
 
 In nested mode the parent compositor draws the cursor and Genesis
-draws none of this.
+draws none of this — so no nested check can prove the pixels; the
+GF65 is the pixel proof, as with fps.
 
 ### Idle / DPMS
 
@@ -523,8 +552,9 @@ it. See `compositor/RECOVERY.md`.
   the first frame is rendered explicitly before the loop starts (empty
   desktop), so startup timing is measured against a real present.
 - **Layer-surface input routing** is a follow-up with the Shell
-  migration (see "Protocols" above); **cursor-shape** renders every
-  named shape as the one built-in arrow; **the DPMS timeout** has no
+  migration (see "Protocols" above); **cursor-shape** renders the
+  theme's shape for the requested name (Adwaita), falling back to
+  the built-in arrow when the theme is absent; **the DPMS timeout** has no
   Settings UI yet (fixed 5 minutes).
 
 ## Stage 4 — foreign-toplevel manager + list (manager track)

@@ -77,7 +77,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::server::{
 
 use crate::{
     adoption::Adoption,
-    cursor::build_default_cursor_buffer,
+    cursor::{build_default_cursor_buffer, effective_shape, CursorTheme},
     drm::DrmRenderer,
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
     frame::{CachedFrameBuffer, FrameButton},
@@ -233,22 +233,34 @@ pub struct GenesisState {
     /// at the pointer location (hardware cursor plane when it fits, GL
     /// compositing otherwise). `None` means no client cursor: named
     /// cursors (`cursor-shape`) carry no buffer, and hidden means hidden
-    /// — in the named case the built-in default arrow is drawn instead
-    /// (see `cursor_named` / `default_cursor` below).
+    /// — in the named case the theme's shape for it is drawn instead
+    /// (see `cursor_named` / `cursor_theme` / `default_cursor` below).
     pub cursor_surface: Option<(WlSurface, Point<i32, Logical>)>,
     /// The named cursor shape last requested via `cursor-shape`, if
-    /// any (`CursorImageStatus::Named`). Every named shape renders as
-    /// the same built-in arrow — there is no cursor theme system (see
-    /// `cursor.rs`); this is recorded so the choice is visible, not
-    /// so the renderer can vary by it.
+    /// any (`CursorImageStatus::Named`). G5 renders the theme's
+    /// shape for it (see `cursor.rs` and `render.rs`,
+    /// `default_cursor_element`): the frame zone's shape wins over
+    /// this one when the pointer is over a resize zone, and the
+    /// themed arrow is the fallback when the theme did not load
+    /// the shape. Recorded so the choice is visible, and so the
+    /// renderer can vary by it.
     pub cursor_named: Option<CursorIcon>,
     /// True when the client hid the cursor (`CursorImageStatus::Hidden`):
     /// no cursor element at all is drawn, not even the default arrow.
     pub cursor_hidden: bool,
-    /// The built-in default arrow (16x16, see `cursor.rs`), built once
-    /// at startup. Drawn by the standalone backend whenever there is
-    /// no client-set cursor surface and the cursor is not hidden, so
-    /// the pointer is never invisible.
+    /// The cursor theme loaded at startup (G5, see `cursor.rs`):
+    /// `Adwaita` from `/usr/share/icons` when it is there, empty
+    /// when it is not. The render path reads the effective shape's
+    /// buffer, hotspot and size from here every frame.
+    pub cursor_theme: CursorTheme,
+    /// The default arrow, built once at startup. The themed arrow
+    /// (24x24, hotspot (3, 1)) when the theme loaded it, else the
+    /// built-in 16x16 white arrow (see `cursor.rs`). Drawn by the
+    /// standalone backend whenever there is no client-set cursor
+    /// surface and the cursor is not hidden — and, via
+    /// `resolve_themed_cursor`, only when the theme has no shape for
+    /// the effective cursor shape at all — so the pointer is never
+    /// invisible.
     pub default_cursor: MemoryRenderBuffer,
     /// The rounded-corner texture program (see `rounded.rs`), compiled
     /// lazily on the first GLES frame and shared by the nested and DRM
@@ -455,6 +467,30 @@ impl GenesisState {
         let mut space = Space::default();
         space.map_output(&output, (0, 0));
 
+        // G5: load the cursor theme once, at startup, for both
+        // backends. The themed arrow becomes the default cursor
+        // buffer when it loaded; the built-in arrow stays the
+        // fallback. One marker names the outcome, so the log (and
+        // the nested check) can tell whether the theme was there —
+        // CI runners may or may not have Adwaita installed.
+        let cursor_theme = CursorTheme::load();
+        let default_cursor = cursor_theme
+            .buffer_for(CursorIcon::Default)
+            .map(|themed| themed.buffer.clone())
+            .unwrap_or_else(build_default_cursor_buffer);
+        if cursor_theme.loaded_shapes() > 0 {
+            marker!(
+                "CURSOR THEME name={} shapes={} source=theme",
+                cursor_theme.name,
+                cursor_theme.loaded_shapes()
+            );
+        } else {
+            marker!(
+                "CURSOR THEME name={} shapes=0 source=fallback",
+                cursor_theme.name
+            );
+        }
+
         Self {
             dh: dh.clone(),
             compositor_state,
@@ -493,7 +529,8 @@ impl GenesisState {
             cursor_surface: None,
             cursor_named: None,
             cursor_hidden: false,
-            default_cursor: build_default_cursor_buffer(),
+            cursor_theme,
+            default_cursor,
             rounded_program: None,
             rounded_program_failed: false,
             frame_buffers: HashMap::new(),
@@ -1120,9 +1157,8 @@ impl SeatHandler for GenesisState {
         // surface cursor is stored with its hotspot; a named cursor
         // (`cursor-shape`) carries no buffer, so it clears the surface
         // and is recorded — the standalone backend then draws the
-        // built-in default arrow for it (every named shape renders as
-        // the same arrow; there is no cursor theme system, see
-        // `cursor.rs`). Hidden clears both: nothing is drawn at all.
+        // theme's shape for it (see `cursor.rs`, `render.rs`). Hidden
+        // clears both: nothing is drawn at all.
         //
         // Observability (Bug 1): the trigger for a vanishing cursor
         // was unknowable on-device because this function logged
@@ -1168,6 +1204,29 @@ impl SeatHandler for GenesisState {
             .or_else(|| self.pointer_focus_lock.then_some("lock".to_string()))
             .unwrap_or_else(|| "(none)".to_string());
         marker!("CURSOR IMAGE kind={kind} focus={focus}");
+        // G5: name the effective shape and its source, so the log
+        // says which themed shape (if any) the render path draws
+        // for this transition. Only when no client surface is drawn
+        // — a surface cursor wins over any named shape, so naming a
+        // shape for it would lie. This also fires on pointer-focus
+        // loss (Smithay calls `cursor_image(Named(Default))` there),
+        // and `frame_cursor_shape` is already the zone's shape by
+        // then (`input.rs` sets it before `pointer.motion`), so
+        // moving onto a resize zone yields
+        // `CURSOR SHAPE shape=<resize>` here. It does NOT fire on
+        // motion between frame zones (focus stays `None`), so the
+        // render path re-selects the shape every frame instead of
+        // trusting this marker.
+        if !self.cursor_hidden && self.cursor_surface.is_none() {
+            if let Some(shape) = effective_shape(self.frame_cursor_shape, self.cursor_named) {
+                let source = if self.cursor_theme.buffer_for(shape).is_some() {
+                    "theme"
+                } else {
+                    "fallback"
+                };
+                marker!("CURSOR SHAPE shape={shape:?} source={source}");
+            }
+        }
         self.needs_redraw = true;
     }
 }
