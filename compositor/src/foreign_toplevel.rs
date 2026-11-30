@@ -973,6 +973,55 @@ impl GenesisState {
         marker!("MANAGER FULLSCREEN id={surface_id} fullscreen={fullscreen}");
     }
 
+    /// Whether the toplevel currently carries the Maximized state
+    /// (pending state — the state the next configure will carry).
+    /// Unknown surface ids read as not maximized.
+    pub fn manager_is_maximized(&self, surface_id: u64) -> bool {
+        self.registry
+            .get(surface_id)
+            .map(|record| {
+                record
+                    .toplevel
+                    .with_pending_state(|pending| pending.states.contains(ToplevelState::Maximized))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether the toplevel currently carries the Fullscreen state
+    /// (pending state). Unknown surface ids read as not fullscreen.
+    pub fn manager_is_fullscreen(&self, surface_id: u64) -> bool {
+        self.registry
+            .get(surface_id)
+            .map(|record| {
+                record.toplevel.with_pending_state(|pending| {
+                    pending.states.contains(ToplevelState::Fullscreen)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// G3: the ▢ frame button toggles ONLY the maximized bit, in
+    /// every state (Kevon's ruling, #219's swap design): while
+    /// fullscreen it arms/disarms maximized underneath (no visible
+    /// change — see `manager_set_maximized`); on fullscreen exit
+    /// the window lands maximized if armed. The title-bar
+    /// double-click is the fullscreen toggle instead.
+    pub fn manager_toggle_maximized(&mut self, surface_id: u64) {
+        let maximized = self.manager_is_maximized(surface_id);
+        self.manager_set_maximized(surface_id, !maximized);
+    }
+
+    /// G3: the title-bar double-click toggles ONLY the fullscreen
+    /// bit, in every state — the mirror of
+    /// [`manager_toggle_maximized`]: while maximized it enters /
+    /// exits fullscreen and returns to maximized, since the
+    /// maximized bit is remembered underneath (see
+    /// `manager_set_fullscreen`).
+    pub fn manager_toggle_fullscreen(&mut self, surface_id: u64) {
+        let fullscreen = self.manager_is_fullscreen(surface_id);
+        self.manager_set_fullscreen(surface_id, !fullscreen);
+    }
+
     /// Shared maximize/fullscreen placement: on entering either
     /// state, save the window's location (once) and move it — to the
     /// work-area origin for maximize (below the top bar), to (0, 0)

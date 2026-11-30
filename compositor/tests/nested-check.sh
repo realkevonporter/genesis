@@ -32,6 +32,15 @@
 #      it (all via compositor configures), a title-bar double-click
 #      is detected without a second move grab, a button-zone press
 #      starts no grab, and no frame press reaches the client.
+#  10. (frame buttons, G3) the three frame buttons work via the
+#      manager path — ▢ maximizes (and arms maximized underneath
+#      fullscreen), minimize unmaps, close asks the client to close
+#      — and a title-bar double-click toggles fullscreen; no button
+#      or double-click press reaches the client. Restore/exit after
+#      an action goes through the manager client: a maximized or
+#      fullscreen window's frame sits above the output, so its
+#      buttons cannot be clicked to restore it (see the manager
+#      client build note above).
 #
 # What this check proves: function, not fps. The GF65 is the fps proof
 # (COMPOSITOR_PLAN.md, "60 fps bar, GF65 is the proof"); QEMU and this
@@ -94,6 +103,8 @@ fail() {
     cat "$WORK/m1-client2.log" >&2 || true
     echo "nested-check: --- frame client 3 log ---" >&2
     cat "$WORK/m1-client3.log" >&2 || true
+    echo "nested-check: --- manager client logs ---" >&2
+    cat "$WORK"/manager-*.log >&2 || true
     exit 1
 }
 
@@ -192,6 +203,44 @@ gcc -DHAVE_WLR_LAYER_SHELL -o "$WORK/sevyn-test-client-layer" "$CLIENT_SRC" \
     "$WORK/wlr-layer-shell-unstable-v1-protocol.c" \
     -I"$WORK" $(pkg-config --cflags --libs wayland-client) \
     || fail "layer test client build failed"
+
+# --- Build the manager client (G3: frame-button restore/exit) -----------
+# wlr-foreign-toplevel-management-unstable-v1.xml + ext-foreign-
+# toplevel-list-v1.xml ship in the wayland-protocols-wlr /
+# wayland-protocols crates (the system wayland-protocols package
+# does not carry them). A third binary keeps the plain build
+# untouched: the --manager mode is compiled in only with
+# -DHAVE_WLR_FOREIGN_TOPLEVEL. The G3 frame tests use it to restore
+# windows whose buttons are unreachable after the action: a
+# maximized/fullscreen window's frame sits above the output (its
+# title bar at y<0), so ▢-restore and double-click-exit cannot be
+# clicked — the manager's unset_maximized / unset_fullscreen /
+# unset_minimized are the restore path there (the same manager
+# functions the buttons call).
+MANAGER_XML="/usr/share/wayland-protocols/unstable/wlr-foreign-toplevel-management-unstable-v1.xml"
+LIST_XML="/usr/share/wayland-protocols/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml"
+if [ ! -f "$MANAGER_XML" ]; then
+    MANAGER_XML="$(ls ~/.cargo/registry/src/*/wayland-protocols-wlr-*/wlr-protocols/unstable/wlr-foreign-toplevel-management-unstable-v1.xml 2>/dev/null | head -1)"
+fi
+if [ ! -f "$LIST_XML" ]; then
+    LIST_XML="$(ls ~/.cargo/registry/src/*/wayland-protocols-*/protocols/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml 2>/dev/null | head -1)"
+fi
+[ -n "$MANAGER_XML" ] && [ -f "$MANAGER_XML" ] || fail "wlr-foreign-toplevel-management-unstable-v1.xml not found"
+[ -n "$LIST_XML" ] && [ -f "$LIST_XML" ] || fail "ext-foreign-toplevel-list-v1.xml not found"
+wayland-scanner client-header "$MANAGER_XML" "$WORK/wlr-foreign-toplevel-management-unstable-v1-client-protocol.h" \
+    || fail "wayland-scanner manager client-header failed"
+wayland-scanner private-code "$MANAGER_XML" "$WORK/wlr-foreign-toplevel-management-unstable-v1-protocol.c" \
+    || fail "wayland-scanner manager private-code failed"
+wayland-scanner client-header "$LIST_XML" "$WORK/ext-foreign-toplevel-list-v1-client-protocol.h" \
+    || fail "wayland-scanner list client-header failed"
+wayland-scanner private-code "$LIST_XML" "$WORK/ext-foreign-toplevel-list-v1-protocol.c" \
+    || fail "wayland-scanner list private-code failed"
+gcc -DHAVE_WLR_FOREIGN_TOPLEVEL -o "$WORK/sevyn-test-client-manager" "$CLIENT_SRC" \
+    "$WORK/xdg-shell-protocol.c" "$WORK/presentation-time-protocol.c" \
+    "$WORK/wlr-foreign-toplevel-management-unstable-v1-protocol.c" \
+    "$WORK/ext-foreign-toplevel-list-v1-protocol.c" \
+    -I"$WORK" $(pkg-config --cflags --libs wayland-client) \
+    || fail "manager test client build failed"
 
 # --- Parent stack: Xvfb -> Weston (headless, x11 backend) -----------------
 export DISPLAY=":$DISPLAY_NUMBER"
@@ -382,11 +431,16 @@ echo $! >"$WORK/client2.pid"
 wait_for "$M1_LOG2" "M1CLIENT READY" "client 2 READY"
 assert_marker "SEVYN SURFACE CREATED id=2 session=runtime:"
 assert_marker "SEVYN SURFACE COMMITTED id=2 size=800x300"
-SEVYN_CLIENT_LOG="$M1_LOG3" WAYLAND_DISPLAY=sevyn-nested-test "$WORK/sevyn-test-client" >"$WORK/m1-client3.stdout.log" 2>&1 &
+# Window 3 runs under its own app_id so the manager client (which
+# matches the FIRST toplevel with an app_id) can address it alone —
+# windows 1 and 2 share sevyn.m1.test. Its frame color is unchanged
+# (both ids fall back to the neutral frame color).
+SEVYN_CLIENT_APP_ID="sevyn.m1.frame" SEVYN_CLIENT_LOG="$M1_LOG3" WAYLAND_DISPLAY=sevyn-nested-test "$WORK/sevyn-test-client" >"$WORK/m1-client3.stdout.log" 2>&1 &
 echo $! >"$WORK/client3.pid"
 wait_for "$M1_LOG3" "M1CLIENT READY" "client 3 READY"
 assert_marker "SEVYN SURFACE CREATED id=3 session=runtime:"
 assert_marker "SEVYN SURFACE COMMITTED id=3 size=800x300"
+assert_marker "SEVYN SURFACE METADATA id=3 app_id=sevyn.m1.frame title=sevyn-m1-test"
 
 frame_origin() {
     # frame_origin <log> <id> <x> <y>: <x>,<y> are X coords over the
@@ -450,6 +504,22 @@ last_configure() {
 }
 
 client_buttons() { grep -c "PTR BUTTON" "$1" || true; }
+
+# manager_action <app_id> <action>: run the --manager client once
+# against the nested compositor (it lists, acts, waits 1.5s, exits)
+# and fail unless it finished. The log lands at
+# $WORK/manager-<action>.log. The manager matches the FIRST toplevel
+# with the app_id, so G3's target (window 3) runs under its own
+# app_id (sevyn.m1.frame, set at spawn below).
+manager_action() {
+    local app_id="$1" action="$2"
+    local log="$WORK/manager-$action.log"
+    WAYLAND_DISPLAY=sevyn-nested-test SEVYN_MANAGER_LOG="$log" \
+        SEVYN_MANAGER_TARGET_APP_ID="$app_id" SEVYN_MANAGER_ACTION="$action" \
+        "$WORK/sevyn-test-client-manager" --manager >"$log.stdout" 2>&1
+    grep -q "MANAGER DONE" "$log" \
+        || fail "manager $action on $app_id never finished (see $log)"
+}
 
 # Derive the origin once: the third window must be at the cascade
 # origin (96,96) — its frame sits at (95, 55).
@@ -546,8 +616,94 @@ frame_origin "$M1_LOG3" 3 400 250
     || fail "window origin after top-left resize is ($FRAME_OX,$FRAME_OY), want (176,196)"
 echo "nested-check: frame resize — top-left corner shrank the window to 770x280, origin (176,196)"
 
-# 5. Title-bar double-click is detected (and does not start a second
-# move grab, nor move the window, nor reach the client).
+# 5. (G3) The ▢ button maximizes via the manager path; the press
+# never reaches the client and starts no grab. The button centre is
+# frame-local (747,21): the maximize rect is (733,7,28,28) in an
+# 802-wide frame (see frame.rs `button_rects`).
+# The maximized window lands at the work-area origin (0,0) — the
+# nested check has no exclusive zone, so the work area IS the
+# output — and the configure carries the output size (1280x800).
+# Restore goes through the manager client: after maximizing, the
+# frame sits above the output (title bar y<0), so the ▢ button
+# cannot be clicked to restore — the manager's unset_maximized is
+# the restore path there (the same manager function ▢ calls).
+MAX_X=$((FRAME_OX + 747)); MAX_Y=$((FRAME_OY - 21))
+GRABS_BEFORE="$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)"
+RGRABS_BEFORE="$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)"
+BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
+xdotool mousemove $((MAX_X + OFF_X)) $((MAX_Y + OFF_Y))
+sleep 0.3
+xdotool click 1
+sleep 0.5
+grep -q "MANAGER MAXIMIZE id=3 maximized=true" "$COMPOSITOR_LOG" \
+    || fail "▢ press did not maximize (no MANAGER MAXIMIZE maximized=true)"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "1280x800" ] \
+    || fail "▢ maximize configured $CONFIGURED, want 1280x800"
+[ "$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)" = "$GRABS_BEFORE" ] \
+    || fail "▢ press started a move grab"
+[ "$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)" = "$RGRABS_BEFORE" ] \
+    || fail "▢ press started a resize grab"
+[ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
+    || fail "▢ press reached the client (PTR BUTTON count changed)"
+frame_origin "$M1_LOG3" 3 400 250
+[ "$FRAME_OX" = 0 ] && [ "$FRAME_OY" = 0 ] \
+    || fail "window origin after ▢ maximize is ($FRAME_OX,$FRAME_OY), want (0,0)"
+echo "nested-check: frame button — ▢ maximized the window (0,0) at 1280x800, press never reached the client"
+manager_action "sevyn.m1.frame" "unmaximize"
+grep -q "MANAGER MAXIMIZE id=3 maximized=false" "$COMPOSITOR_LOG" \
+    || fail "manager unmaximize did not restore (no MANAGER MAXIMIZE maximized=false)"
+frame_origin "$M1_LOG3" 3 400 250
+[ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
+    || fail "window origin after manager unmaximize is ($FRAME_OX,$FRAME_OY), want (176,196)"
+echo "nested-check: frame button — manager unmaximize restored the window (176,196)"
+
+# 6. (G3) The minimize button unmaps the window via the manager
+# path; the press never reaches the client and starts no grab. The
+# button centre is frame-local (719,21): the minimize rect is
+# (705,7,28,28). While minimized the pointer over the old window
+# hits window 2 (client at (48,48)) instead — the positive proof
+# the window is unmapped. Restore goes through the manager client
+# (a minimized window has no buttons to click).
+MIN_X=$((FRAME_OX + 718)); MIN_Y=$((FRAME_OY - 21))
+GRABS_BEFORE="$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)"
+RGRABS_BEFORE="$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)"
+BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
+xdotool mousemove $((MIN_X + OFF_X)) $((MIN_Y + OFF_Y))
+sleep 0.3
+xdotool click 1
+sleep 0.5
+grep -q "MANAGER MINIMIZE id=3 minimized=true" "$COMPOSITOR_LOG" \
+    || fail "minimize press did not minimize (no MANAGER MINIMIZE minimized=true)"
+[ "$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)" = "$GRABS_BEFORE" ] \
+    || fail "minimize press started a move grab"
+[ "$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)" = "$RGRABS_BEFORE" ] \
+    || fail "minimize press started a resize grab"
+[ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
+    || fail "minimize press reached the client (PTR BUTTON count changed)"
+frame_origin "$M1_LOG2" 2 400 250
+[ "$FRAME_OX" = 48 ] && [ "$FRAME_OY" = 48 ] \
+    || fail "pointer over the minimized window did not hit window 2 at (48,48), got ($FRAME_OX,$FRAME_OY)"
+echo "nested-check: frame button — minimize unmapped the window (window 2 now hit at (48,48)), press never reached the client"
+manager_action "sevyn.m1.frame" "unminimize"
+grep -q "MANAGER MINIMIZE id=3 minimized=false" "$COMPOSITOR_LOG" \
+    || fail "manager unminimize did not restore (no MANAGER MINIMIZE minimized=false)"
+frame_origin "$M1_LOG3" 3 400 250
+[ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
+    || fail "window origin after manager unminimize is ($FRAME_OX,$FRAME_OY), want (176,196)"
+echo "nested-check: frame button — manager unminimize restored the window (176,196)"
+
+# 7. (G3) Title-bar double-click toggles fullscreen (the #219 swap,
+# now compositor-side): the first press starts the move grab, the
+# second — within 500ms — toggles fullscreen instead of starting a
+# second grab, and neither press reaches the client. The window
+# lands at (0,0) with the output-size configure (1280x800).
+# Exit goes through the manager client: in fullscreen the frame
+# sits above the output (title bar y<0), so there is no title bar
+# to double-click — the double-click OFF direction is the same
+# toggle code (it reads the Fullscreen bit) and is proven
+# end-to-end by the SevynOS genesis-check §1i matrix, where the
+# host title bar stays on screen in fullscreen.
 TITLE_X=$((FRAME_OX + 400)); TITLE_Y=$((FRAME_OY - 21))
 GRABS_BEFORE="$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)"
 BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
@@ -559,32 +715,55 @@ xdotool click 1
 sleep 0.5
 grep -q "FRAME DOUBLE CLICK id=3" "$COMPOSITOR_LOG" \
     || fail "title-bar double-click was not detected"
+grep -q "MANAGER FULLSCREEN id=3 fullscreen=true" "$COMPOSITOR_LOG" \
+    || fail "double-click did not toggle fullscreen (no MANAGER FULLSCREEN fullscreen=true)"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "1280x800" ] \
+    || fail "double-click fullscreen configured $CONFIGURED, want 1280x800"
 [ "$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)" = "$((GRABS_BEFORE + 1))" ] \
     || fail "double-click started a second move grab (want exactly one, from the first press)"
 [ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
     || fail "double-click presses reached the client (PTR BUTTON count changed)"
 frame_origin "$M1_LOG3" 3 400 250
+[ "$FRAME_OX" = 0 ] && [ "$FRAME_OY" = 0 ] \
+    || fail "window origin after double-click fullscreen is ($FRAME_OX,$FRAME_OY), want (0,0)"
+echo "nested-check: frame double-click — toggled fullscreen (0,0) at 1280x800, no second move grab, presses never reached the client"
+manager_action "sevyn.m1.frame" "unfullscreen"
+grep -q "MANAGER FULLSCREEN id=3 fullscreen=false" "$COMPOSITOR_LOG" \
+    || fail "manager unfullscreen did not restore (no MANAGER FULLSCREEN fullscreen=false)"
+frame_origin "$M1_LOG3" 3 400 250
 [ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
-    || fail "window moved during double-click: origin ($FRAME_OX,$FRAME_OY), want (176,196)"
-echo "nested-check: frame double-click — detected, no second move grab, window unmoved"
+    || fail "window origin after manager unfullscreen is ($FRAME_OX,$FRAME_OY), want (176,196)"
+echo "nested-check: frame double-click — manager unfullscreen restored the window (176,196)"
 
-# 6. A press on the window-button zone is swallowed: no grab, nothing
-# reaches the client. (G3 wires the button actions.)
-BUTTON_X=$((FRAME_OX + 747)); BUTTON_Y=$((FRAME_OY - 21))
+# 8. (G3) The close button asks the client to close via the manager
+# path (xdg_toplevel_close); the press never reaches the client as
+# input and starts no grab. The button centre is frame-local
+# (775,21): the close rect is (761,7,28,28). This is last: the
+# window is gone afterwards.
+CLOSE_X=$((FRAME_OX + 774)); CLOSE_Y=$((FRAME_OY - 21))
 GRABS_BEFORE="$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)"
 RGRABS_BEFORE="$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)"
 BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
-xdotool mousemove $((BUTTON_X + OFF_X)) $((BUTTON_Y + OFF_Y))
+xdotool mousemove $((CLOSE_X + OFF_X)) $((CLOSE_Y + OFF_Y))
 sleep 0.3
 xdotool click 1
 sleep 0.5
+grep -q "MANAGER CLOSE id=3 ok=true" "$COMPOSITOR_LOG" \
+    || fail "close press did not close (no MANAGER CLOSE id=3 ok=true)"
 [ "$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)" = "$GRABS_BEFORE" ] \
-    || fail "button-zone press started a move grab"
+    || fail "close press started a move grab"
 [ "$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)" = "$RGRABS_BEFORE" ] \
-    || fail "button-zone press started a resize grab"
+    || fail "close press started a resize grab"
 [ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
-    || fail "button-zone press reached the client (PTR BUTTON count changed)"
-echo "nested-check: PASS — frame hit-test + grabs proven (move, left/top/corner resize, double-click, button swallow, cursor shapes)"
+    || fail "close press reached the client (PTR BUTTON count changed)"
+wait_for "$M1_LOG3" "M1CLIENT toplevel close requested" "client 3 close request"
+deadline=$((SECONDS + TIMEOUT))
+while kill -0 "$(cat "$WORK/client3.pid")" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.2
+done
+kill -0 "$(cat "$WORK/client3.pid")" 2>/dev/null && fail "client 3 did not exit after close-button press"
+echo "nested-check: PASS — frame hit-test + grabs proven (move, left/top/corner resize, double-click fullscreen, button swallow, cursor shapes) and frame buttons proven (▢ maximize, minimize, double-click fullscreen, close — no button press reached the client)"
 
 # The frame target windows are done; remove them so the bridge-close
 # and shutdown sections see only the first window, as before.
