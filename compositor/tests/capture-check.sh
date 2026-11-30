@@ -9,7 +9,9 @@
 #   C1. capture writes a valid PNG with the compositor's ACTUAL pixels
 #       (the test client's known solid colours at known positions:
 #       subsurface A red at (100,100), B blue at (600,100), the empty
-#       desktop's clear colour at (1000,700));
+#       desktop's clear colour at (1000,700); D1(a): the frame title
+#       bar's icon at (13,11) and the rendered title text in the
+#       strip x 41..200);
 #   C2. a second capture overwrites the same single file (identical
 #       bytes for an unchanged scene; different bytes once the scene
 #       changes — the client is closed and the window is gone — and
@@ -184,11 +186,15 @@ capture() {
 }
 
 # --- PNG decoder ------------------------------------------------------------
-# pngcheck.py <path> info | pixel <x> <y> | pixel-near <x> <y> r g b tol
+# pngcheck.py <path> info | pixel <x> <y> | pixel-near <x> <y> r g b tol \
+#     | count-diff <x0> <y0> <x1> <y1> r g b tol
 # Stdlib only (zlib + struct): parses IHDR, concatenates IDAT,
 # decompresses, and undoes all five PNG filter types. Asserts bit
 # depth 8, colour type 6 (RGBA), non-interlaced — the shape the
-# compositor's `png`-crate encoder writes.
+# compositor's `png`-crate encoder writes. `count-diff` counts the
+# pixels in the half-open rect [x0,x1) x [y0,y1) that differ from the
+# given RGB by more than `tol` in any channel (title-text proof:
+# rendered glyphs differ from the frame fill).
 cat >"$WORK/pngcheck.py" <<'PYEOF'
 import struct
 import sys
@@ -275,6 +281,24 @@ def main():
         return 1
     if cmd == "info":
         print(f"{width} {height}")
+        return 0
+    if cmd == "count-diff":
+        x0, y0, x1, y1 = (int(v) for v in sys.argv[3:7])
+        want_r, want_g, want_b, tol = (int(v) for v in sys.argv[7:11])
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            print(
+                f"rect ({x0},{y0})-({x1},{y1}) outside {width}x{height}",
+                file=sys.stderr,
+            )
+            return 1
+        count = 0
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                off = (y * width + x) * 4
+                r, g, b = pixels[off:off + 3]
+                if max(abs(r - want_r), abs(g - want_g), abs(b - want_b)) > tol:
+                    count += 1
+        print(count)
         return 0
     x, y = int(sys.argv[3]), int(sys.argv[4])
     if not (0 <= x < width and 0 <= y < height):
@@ -368,8 +392,43 @@ deadline=$((SECONDS + TIMEOUT))
 while [ ! -S "$RUNTIME_DIR/wayland-1" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
 [ -S "$RUNTIME_DIR/wayland-1" ] || fail "weston socket never appeared (see $WESTON_LOG)"
 
+# --- Test icon (D1(a)) ------------------------------------------------------
+# A 20x20 PNG for the harness app id `m1.test`: magenta field, white
+# centre cross. The compositor reads it through SEVYN_ICON_DIR (the
+# test seam) — the same `title/<app-id>.png` layout as the image.
+ICON_DIR="$WORK/icons"
+mkdir -p "$ICON_DIR/title"
+python3 - "$ICON_DIR/title/m1.test.png" <<'PYEOF'
+import struct
+import sys
+import zlib
+
+
+def chunk(ctype, payload):
+    return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(
+        ">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF
+    )
+
+
+out, size = sys.argv[1], 20
+raw = b""
+for y in range(size):
+    row = b"\x00"
+    for x in range(size):
+        cross = x in (9, 10) or y in (9, 10)
+        row += b"\xff\xff\xff\xff" if cross else b"\xff\x00\xff\xff"
+    raw += row
+png = b"\x89PNG\r\n\x1a\n"
+png += chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+png += chunk(b"IDAT", zlib.compress(raw, 9))
+png += chunk(b"IEND", b"")
+with open(out, "wb") as f:
+    f.write(png)
+PYEOF
+[ -s "$ICON_DIR/title/m1.test.png" ] || fail "test icon not generated"
+
 # --- The nested compositor -------------------------------------------------
-WAYLAND_DISPLAY=wayland-1 "$COMPOSITOR_BIN" --socket sevyn-nested-test --size 1280x800 \
+SEVYN_ICON_DIR="$ICON_DIR" WAYLAND_DISPLAY=wayland-1 "$COMPOSITOR_BIN" --socket sevyn-nested-test --size 1280x800 \
     >"$COMPOSITOR_LOG" 2>"$COMPOSITOR_ERR" &
 echo $! >"$WORK/compositor.pid"
 COMPOSITOR_PID="$(cat "$WORK/compositor.pid")"
@@ -401,8 +460,30 @@ if [ -f "$CAPTURE_PNG" ]; then
         # (13, 13, 20) after 8-bit quantisation; ±2 covers rounding.
         pngcheck "$CAPTURE_PNG" pixel-near 1000 700 13 13 20 2 \
             || { C1_PIXELS_OK=0; echo "capture-check: C1: background pixel wrong" >&2; }
+        # D1(a): the frame title bar draws the icon + title. The
+        # frame sits at (0,0) (client at the cascade origin (1,41)):
+        # icon 20x20 at (13,11), title 16-bold from x=41. Icon
+        # corners magenta, centre white; the fill just left of the
+        # icon is the neutral frame colour (31,41,55).
+        pngcheck "$CAPTURE_PNG" pixel-near 13 11 255 0 255 0 \
+            || { C1_PIXELS_OK=0; echo "capture-check: C1: icon corner pixel wrong" >&2; }
+        pngcheck "$CAPTURE_PNG" pixel-near 23 21 255 255 255 0 \
+            || { C1_PIXELS_OK=0; echo "capture-check: C1: icon centre pixel wrong" >&2; }
+        pngcheck "$CAPTURE_PNG" pixel-near 32 30 255 0 255 0 \
+            || { C1_PIXELS_OK=0; echo "capture-check: C1: icon corner pixel wrong" >&2; }
+        pngcheck "$CAPTURE_PNG" pixel-near 12 20 31 41 55 0 \
+            || { C1_PIXELS_OK=0; echo "capture-check: C1: frame fill left of icon wrong" >&2; }
+        # Title text, pixel-proved (not just a log marker): pixels in
+        # the title strip that differ from the frame fill —
+        # "sevyn-m1-test" in 16-bold leaves hundreds.
+        TITLE_COUNT="$(pngcheck "$CAPTURE_PNG" count-diff 41 8 200 32 31 41 55 2)" || TITLE_COUNT=""
+        if [ -n "$TITLE_COUNT" ] && [ "$TITLE_COUNT" -ge 50 ]; then
+            echo "capture-check: C1: title text rendered ($TITLE_COUNT pixels differ in the title strip)" >&2
+        else
+            C1_PIXELS_OK=0; echo "capture-check: C1: title text missing (only ${TITLE_COUNT:-?} pixels differ in the title strip)" >&2
+        fi
         if [ "$C1_PIXELS_OK" = 1 ] && grep -q "CAPTURE OK width=1280 height=800 path=$CAPTURE_PNG" "$COMPOSITOR_LOG"; then
-            ledger_pass "C1 valid PNG with actual pixels (A red, B blue, desktop clear colour)"
+            ledger_pass "C1 valid PNG with actual pixels (A red, B blue, desktop clear colour, frame icon + title)"
         else
             ledger_fail "C1" "pixel values or CAPTURE OK marker wrong"
         fi

@@ -41,6 +41,9 @@ compositor/
 │   ├── backend.rs          # winit backend, main loop, bridge socket
 │   ├── drm.rs              # standalone backend: DRM/KMS + libseat + libinput (Stage 3)
 │   ├── render.rs           # shared scene rendering (space + popups + cursor)
+│   ├── frame.rs            # server-side frame element (title bar + icon + title)
+│   ├── text.rs             # frame title text (bundled DejaVuSans-Bold, fontdue)
+│   ├── icon.rs             # frame app icon (PNG file, monogram fallback)
 │   ├── cursor.rs           # the built-in default cursor arrow (Stage 3)
 │   ├── idle.rs             # idle policy + DPMS (Stage 3)
 │   ├── output.rs           # the one output
@@ -49,6 +52,10 @@ compositor/
 │   ├── surface_registry.rs # toplevel records (surface -> session)
 │   ├── runtime_bridge.rs   # versioned surface <-> session association
 │   └── logging.rs          # SEVYN milestone markers (stdout) + /tmp/genesis.log
+├── assets/
+│   └── fonts/
+│       ├── DejaVuSans-Bold.ttf  # bundled title font (Bitstream Vera license)
+│       └── LICENSE-DejaVu       # its license — keep with the font
 ├── tests/
 │   ├── test-client.c       # the M1 test client (one xdg_toplevel, two subsurfaces)
 │   └── nested-check.sh     # the Stage 2 nested check (CI + local)
@@ -68,6 +75,32 @@ implementation is the separate `backend_session_libseat` feature, and
 backend also depends on `calloop` directly with its `signals` feature
 (Smithay re-exports calloop 0.14 but does not enable `signals`); it is
 the same locked 0.14.5 crate Smithay uses.
+
+### Server-side frames
+
+Genesis draws the window frame (`src/frame.rs`, cached
+`MemoryRenderBuffer` per window, re-rastered only on change): a
+40 px title bar, 1 px border, 10 px corner radius, per-app frame
+colour, controls at the right end. The title bar carries the
+toplevel's title in 16 px bold (`src/text.rs`, fontdue on the
+bundled DejaVuSans-Bold — `compositor/assets/fonts/`, Bitstream
+Vera license in `LICENSE-DejaVu`; no system font is assumed, so the
+title renders in the nested CI environment too), `#FAFAFA` active
+and `#D1D5DB` inactive, truncated with "…" before the 100 px
+control zone; and a 20 px app icon at (13, 11) (`src/icon.rs`),
+loaded from `/usr/share/sevyn/shell/icons/title/<app-id>.png` —
+the `sevyn.` prefix stripped, the same app identity as the frame
+colour — decoded with the `png` crate and cached per app id. A
+missing, undecodable, or odd-format icon falls back to a monogram
+(the title's first letter, bold, centred in the 20 px slot); a
+missing font at startup is a loud `FRAME TEXT font=missing` marker,
+never a silent blank title. `SEVYN_ICON_DIR` overrides the icon
+root for tests (the `title/` subdir is still appended). Markers:
+`SEVYN FRAME TEXT font=DejaVuSans-Bold source=bundled` once at
+startup, and `SEVYN FRAME TITLE id=<n> title=<title> icon=file|monogram`
+on each title/icon change. Proven by `nested-check.sh` (both
+markers) and `capture-check.sh` C1 (icon pixels at the title-bar
+position and title-text pixels in the title strip, not just markers).
 
 ### Run it
 

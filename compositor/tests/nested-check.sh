@@ -281,6 +281,12 @@ COMPOSITOR_PID="$(cat "$WORK/compositor.pid")"
 wait_for "$COMPOSITOR_LOG" "SEVYN READY socket=sevyn-nested-test" "compositor READY"
 wait_for "$COMPOSITOR_LOG" "SEVYN FIRST FRAME PRESENTED" "first presented frame"
 
+# --- Frame title text + app icon (D1(a)) ----------------------------------
+# The compositor logs its bundled title font once at startup; the
+# marker must name source=bundled — a missing font is a loud failure,
+# never a silent blank title.
+assert_marker "SEVYN FRAME TEXT font=DejaVuSans-Bold source=bundled"
+
 # --- Cursor theme (G5) -------------------------------------------------------
 # The compositor logs its cursor theme once at startup; the source is
 # theme when Adwaita is installed on the runner, fallback when it is
@@ -313,6 +319,13 @@ assert_marker "SEVYN FOCUS KEYBOARD surface=1"
 # READY (Weston/swap pacing + llvmpipe), which is a harness race,
 # not a compositor failure — the feedback must still arrive.
 wait_for "$CLIENT_HARDCODED_LOG" "PRESENTATION presented" "presentation-time feedback"
+
+# --- Frame title + icon (D1(a)) -------------------------------------------
+# Window 1's frame was rastered into the presented frame above: its
+# title is "sevyn-m1-test" and there is no icon file in the nested
+# environment, so the icon falls back to the monogram — the marker
+# pins both the title flow and the explicit fallback.
+assert_marker "SEVYN FRAME TITLE id=1 title=sevyn-m1-test icon=monogram"
 
 # --- The layer client (window-raise fix) ------------------------------------
 # A fullscreen Background layer surface behind the toplevel: the

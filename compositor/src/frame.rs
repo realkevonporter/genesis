@@ -5,8 +5,8 @@
 //! bar in the window's app color, a 1px edge ring (D5(a), the dock's
 //! `#ffffff14` hairline), radius-10 outer corners, and the three
 //! window buttons (minimize —, maximize ▢, close ✕) as geometry at
-//! the right end. Title text + app icon are NOT here — that is the
-//! D1(a) follow-up piece (the title bar is fill + buttons for now).
+//! the right end, the 20px app icon, and the title in 16 bold
+//! (D1(a) — see below).
 //!
 //! How it is drawn. The frame is a [`MemoryRenderBuffer`] rasterized
 //! on the CPU once per frame state and cached on the state (see
@@ -22,6 +22,17 @@
 //! content. Below the client it shows exactly where the client does
 //! not — the title bar, the ring, and the corner gaps the client's
 //! own rounding leaves (see below).
+//!
+//! Title text + app icon (D1(a)). After the fill/buttons pass, a
+//! second pass composites the 20px app icon and the 16-bold title
+//! into the title bar: the icon comes from [`crate::icon`] (the
+//! image's `title/<app-id>.png`, or the monogram fallback), the title
+//! from [`crate::text`] (the bundled DejaVu Sans Bold, or the
+//! title-cased app id when the client set no title). The title dims
+//! to secondary on an inactive window, like the glyphs; the icon does
+//! not dim — it is the app mark, like the dock tile. The second pass
+//! runs only on cache-miss rebuilds, so the fast path below is
+//! untouched.
 //!
 //! Why the client keeps its rounding. The frame owns the outer
 //! radius, but the frame's 1px ring does NOT cover the client
@@ -46,9 +57,9 @@
 //!
 //! States. Active is the keyboard-focused window
 //! (`keyboard_focus_id`); inactive windows dim their button glyphs
-//! to secondary (manifest §3 — the title text dims with them in the
-//! D1(a) piece; the fill and the ring stay, so per-app header colors
-//! keep matching). Hover is derived at collect time from
+//! and title text to secondary (manifest §3; the fill and the ring
+//! stay, so per-app header colors keep matching). The icon does not
+//! dim (see above). Hover is derived at collect time from
 //! `pointer_location` — the topmost window whose frame zone is
 //! `Button` owns it — and pointer motion already requests a redraw
 //! every move, so hover fills track the pointer. Pressed is tracked
@@ -86,11 +97,13 @@ use smithay::{
 };
 
 use crate::{
+    icon::{Icon, IconSource, ICON_SIZE},
     rounded::CORNER_RADIUS_LOGICAL,
     server::{
         frame_zone_for_rect, FrameZone, GenesisState, FRAME_BORDER_WIDTH, FRAME_CONTROL_ZONE_WIDTH,
         FRAME_TITLE_BAR_HEIGHT,
     },
+    text::{FrameText, TitleDraw},
 };
 
 /// The neutral frame color for unknown app ids (manifest dark
@@ -126,6 +139,30 @@ pub const BUTTON_RIGHT_PAD: i32 = 12;
 const GLYPH_BOX: i32 = 12;
 /// Glyph stroke width, in logical pixels.
 const GLYPH_STROKE: i32 = 2;
+
+/// Title-bar content layout (D1(a), manifest §3): the 20px icon sits
+/// 12px in from the left border (mirroring the 12px right pad of the
+/// button row), the title starts 8px after the icon. The title must
+/// stop 8px before the 100px control zone.
+pub const TITLE_LEFT_PAD: i32 = 12;
+pub const TITLE_ICON_GAP: i32 = 8;
+pub const TITLE_RIGHT_GAP: i32 = 8;
+
+/// The icon rect for a frame (frame-relative, logical pixels): the
+/// 20px icon vertically centered in the 40px title bar.
+pub fn icon_rect() -> Rectangle<i32, Logical> {
+    Rectangle::new(
+        Point::from((
+            FRAME_BORDER_WIDTH + TITLE_LEFT_PAD,
+            FRAME_BORDER_WIDTH + (FRAME_TITLE_BAR_HEIGHT - ICON_SIZE) / 2,
+        )),
+        Size::from((ICON_SIZE, ICON_SIZE)),
+    )
+}
+
+/// The title's left edge (frame-relative, logical pixels): after the
+/// icon plus the gap.
+pub const TITLE_X: i32 = FRAME_BORDER_WIDTH + TITLE_LEFT_PAD + ICON_SIZE + TITLE_ICON_GAP;
 
 /// The three window buttons, left to right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -231,6 +268,12 @@ struct FrameKey {
     active: bool,
     hover: Option<FrameButton>,
     pressed: Option<FrameButton>,
+    /// The display title (see `FrameText::display_title`) — a title
+    /// change re-rasters the frame.
+    title: String,
+    /// The icon's pixel hash (`Icon::hash`) — a different icon (or a
+    /// file appearing where the monogram was) re-rasters the frame.
+    icon_hash: u64,
 }
 
 /// One window's rasterized frame buffer, cached on the state
@@ -254,6 +297,11 @@ struct FrameSpec {
     active: bool,
     hover: Option<FrameButton>,
     pressed: Option<FrameButton>,
+    /// The display title (`FrameText::display_title` of the record's
+    /// title + app id) — what the title bar shows.
+    title: String,
+    /// The registry app id — what selects the icon (see `icon.rs`).
+    app_id: String,
 }
 
 /// The frame specs for every framed window this frame: mapped
@@ -336,6 +384,8 @@ fn frame_specs(state: &GenesisState) -> Vec<FrameSpec> {
             active: state.keyboard_focus_id == Some(record.id),
             hover: button_hover,
             pressed: button_pressed,
+            title: FrameText::display_title(&record.title, &record.app_id),
+            app_id: record.app_id.clone(),
         });
     }
     specs
@@ -447,8 +497,10 @@ fn blend(fg: [u8; 3], a: f32, bg: [u8; 3]) -> [u8; 3] {
 /// the cursor's convention — see `cursor.rs`). The fill is the app
 /// color over the whole rounded rect; the ring blends along the
 /// outer 1-logical-px band; button hover/pressed fills and glyphs
-/// paint over the title bar.
-fn rasterize_frame(spec: &FrameSpec, scale: i32) -> Vec<u8> {
+/// paint over the title bar. A second pass then composites the 20px
+/// app icon and the 16-bold title into the title bar (D1(a)) — after
+/// the main loop, so the fast path above is untouched.
+fn rasterize_frame(spec: &FrameSpec, scale: i32, text: &FrameText, icon: &Icon) -> Vec<u8> {
     let w = spec.rect.size.w * scale;
     let h = spec.rect.size.h * scale;
     let mut pixels = vec![0u8; (w * h * 4).max(0) as usize];
@@ -549,7 +601,69 @@ fn rasterize_frame(spec: &FrameSpec, scale: i32) -> Vec<u8> {
             pixels[off + 3] = alpha;
         }
     }
+    // Second pass (D1(a)): the icon + title. The icon blits
+    // straight-alpha RGBA over the fill (nearest-neighbor from its
+    // native 20x20 to the scaled slot); the title draws in the glyph
+    // color — active textPrimary, inactive textSecondary (manifest
+    // §3) — truncated with "…" before the control zone.
+    blit_icon(&mut pixels, w, h, icon, scale);
+    if let Some(baseline) = text.baseline(scale) {
+        let max_title_w =
+            (spec.rect.size.w - FRAME_CONTROL_ZONE_WIDTH - TITLE_RIGHT_GAP - TITLE_X).max(0) as f32;
+        let title = text.truncate(&spec.title, max_title_w);
+        text.draw_title(
+            &mut pixels,
+            w,
+            h,
+            &title,
+            &TitleDraw {
+                origin_x: TITLE_X,
+                baseline,
+                scale,
+                color: glyph,
+            },
+        );
+    }
     pixels
+}
+
+/// Blit a normalized 20x20 straight-alpha RGBA icon into a frame
+/// buffer (`[B, G, R, A]` per pixel) at its title-bar rect, scaled
+/// to the output scale (nearest neighbor). Source-over blending;
+/// fully transparent source pixels leave the fill alone.
+fn blit_icon(pixels: &mut [u8], buf_w: i32, buf_h: i32, icon: &Icon, scale: i32) {
+    let rect = icon_rect();
+    let dst_size = ICON_SIZE * scale;
+    let dst_x0 = rect.loc.x * scale;
+    let dst_y0 = rect.loc.y * scale;
+    for dy in 0..dst_size {
+        let y = dst_y0 + dy;
+        if y < 0 || y >= buf_h {
+            continue;
+        }
+        let sy = dy * ICON_SIZE / dst_size;
+        for dx in 0..dst_size {
+            let x = dst_x0 + dx;
+            if x < 0 || x >= buf_w {
+                continue;
+            }
+            let sx = dx * ICON_SIZE / dst_size;
+            let src = ((sy * ICON_SIZE + sx) * 4) as usize;
+            let sa = icon.pixels[src + 3] as f32 / 255.0;
+            if sa <= 0.0 {
+                continue;
+            }
+            let off = ((y * buf_w + x) * 4) as usize;
+            // Icon pixels are RGBA; the buffer is [B, G, R, A] —
+            // blend as [R, G, B] triples and store back reversed.
+            let dst = [pixels[off + 2], pixels[off + 1], pixels[off]];
+            let src_rgb = [icon.pixels[src], icon.pixels[src + 1], icon.pixels[src + 2]];
+            let out = blend(src_rgb, sa, dst);
+            pixels[off] = out[2];
+            pixels[off + 1] = out[1];
+            pixels[off + 2] = out[0];
+        }
+    }
 }
 
 /// A window's frame element: a [`MemoryRenderBufferRenderElement`]
@@ -639,6 +753,12 @@ fn frame_element(
     spec: &FrameSpec,
     scale: i32,
 ) -> Option<FrameElement> {
+    // The icon is resolved per app id (cached on the state) and
+    // cloned — 1600 bytes — so no borrow of the state is held across
+    // the frame-buffer insert below.
+    let icon = state
+        .icon_cache
+        .icon_for(&spec.app_id, &spec.title, &state.frame_text);
     let key = FrameKey {
         size: (spec.rect.size.w, spec.rect.size.h),
         scale,
@@ -646,11 +766,36 @@ fn frame_element(
         active: spec.active,
         hover: spec.hover,
         pressed: spec.pressed,
+        title: spec.title.clone(),
+        icon_hash: icon.hash(),
     };
     let buffer = match state.frame_buffers.get(&spec.record_id) {
         Some(cached) if cached.key == key => cached.buffer.clone(),
         _ => {
-            let pixels = rasterize_frame(spec, scale);
+            // The title/icon the frame is (re-)rendering with: the
+            // nested check pins this marker (see `nested-check.sh`).
+            // It fires on the first raster and whenever the title or
+            // the icon source changes — hover/pressed rebuilds, whose
+            // keys differ only there, stay silent.
+            let changed = match state.frame_buffers.get(&spec.record_id) {
+                Some(cached) => {
+                    cached.key.title != key.title || cached.key.icon_hash != key.icon_hash
+                }
+                None => true,
+            };
+            if changed {
+                let source = match icon.source {
+                    IconSource::File => "file",
+                    IconSource::Monogram => "monogram",
+                };
+                crate::marker!(
+                    "FRAME TITLE id={} title={} icon={}",
+                    spec.record_id,
+                    spec.title,
+                    source
+                );
+            }
+            let pixels = rasterize_frame(spec, scale, &state.frame_text, &icon);
             let buffer = MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Argb8888,
@@ -744,7 +889,79 @@ mod tests {
             active: true,
             hover: None,
             pressed: None,
+            title: "Terminal".to_string(),
+            app_id: "terminal".to_string(),
         }
+    }
+
+    /// Rasterize a spec with the real bundled font and a fully
+    /// transparent icon (so the fill/glyph tests see no title-bar
+    /// overlay from the icon slot).
+    fn frame_pixels(spec: &FrameSpec, scale: i32) -> Vec<u8> {
+        let text = FrameText::load();
+        let icon = Icon {
+            pixels: vec![0; 20 * 20 * 4],
+            source: IconSource::Monogram,
+        };
+        rasterize_frame(spec, scale, &text, &icon)
+    }
+
+    /// A 20x20 magenta field with a white center pixel, as a test icon.
+    fn magenta_icon() -> Icon {
+        let mut pixels = vec![0u8; 20 * 20 * 4];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[255, 0, 255, 255]);
+        }
+        let center = (10 * 20 + 10) * 4;
+        pixels[center..center + 4].copy_from_slice(&[255, 255, 255, 255]);
+        Icon {
+            pixels,
+            source: IconSource::File,
+        }
+    }
+
+    /// Count pixels in a rect whose color differs from `rgb`
+    /// (per-channel tolerance 0 — exact match counts as same).
+    fn count_diff(
+        pixels: &[u8],
+        w: i32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        rgb: [u8; 3],
+    ) -> usize {
+        let mut count = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = pixel(pixels, w, x, y);
+                if px[0] != rgb[2] || px[1] != rgb[1] || px[2] != rgb[0] {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Count pixels in a rect exactly equal to `rgba` ([B, G, R, A]).
+    fn count_color(
+        pixels: &[u8],
+        w: i32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        rgba: [u8; 4],
+    ) -> usize {
+        let mut count = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if pixel(pixels, w, x, y) == rgba {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     fn pixel(pixels: &[u8], w: i32, x: i32, y: i32) -> [u8; 4] {
@@ -814,10 +1031,11 @@ mod tests {
     #[test]
     fn title_bar_fill_and_rounded_corners() {
         let spec = terminal_spec();
-        let pixels = rasterize_frame(&spec, 1);
+        let pixels = frame_pixels(&spec, 1);
         assert_eq!(pixels.len(), 802 * 342 * 4);
-        // Title bar, away from buttons and corners: Terminal's color.
-        assert_eq!(pixel(&pixels, 802, 100, 20), [0x27, 0x18, 0x11, 255]);
+        // Title bar, past the title text ("Terminal" ends ~x=111)
+        // and away from buttons and corners: Terminal's color.
+        assert_eq!(pixel(&pixels, 802, 200, 20), [0x27, 0x18, 0x11, 255]);
         // Content area: the fill is opaque there too (the client
         // surface draws over it).
         assert_eq!(pixel(&pixels, 802, 400, 200), [0x27, 0x18, 0x11, 255]);
@@ -836,7 +1054,7 @@ mod tests {
     #[test]
     fn edge_ring_blends_white_over_the_fill() {
         let spec = terminal_spec();
-        let pixels = rasterize_frame(&spec, 1);
+        let pixels = frame_pixels(&spec, 1);
         // Left edge, mid-height: white at 0x14 over #111827.
         // r = 255*20/255 + 17*235/255 = 36, g = 42, b = 56.
         assert_eq!(pixel(&pixels, 802, 0, 200), [56, 42, 36, 255]);
@@ -847,7 +1065,7 @@ mod tests {
     #[test]
     fn close_glyph_renders_white_when_active() {
         let spec = terminal_spec();
-        let pixels = rasterize_frame(&spec, 1);
+        let pixels = frame_pixels(&spec, 1);
         // The close button's centre (775, 21): both diagonals cross.
         // The active glyph is the manifest textPrimary #FAFAFA
         // (250, not pure white 255).
@@ -866,26 +1084,27 @@ mod tests {
     fn inactive_glyphs_dim_to_secondary() {
         let mut spec = terminal_spec();
         spec.active = false;
-        let pixels = rasterize_frame(&spec, 1);
+        let pixels = frame_pixels(&spec, 1);
         // Close glyph centre: #D1D5DB as [B, G, R, A].
         assert_eq!(pixel(&pixels, 802, 775, 21), [0xDB, 0xD5, 0xD1, 255]);
         // The fill itself stays the app color (the checks keep
-        // matching per-app header colors on inactive windows too).
-        assert_eq!(pixel(&pixels, 802, 100, 20), [0x27, 0x18, 0x11, 255]);
+        // matching per-app header colors on inactive windows too) —
+        // past the title text, which ends ~x=111.
+        assert_eq!(pixel(&pixels, 802, 200, 20), [0x27, 0x18, 0x11, 255]);
     }
 
     #[test]
     fn hover_and_pressed_fills() {
         let mut spec = terminal_spec();
         spec.hover = Some(FrameButton::Close);
-        let pixels = rasterize_frame(&spec, 1);
+        let pixels = frame_pixels(&spec, 1);
         // Inside the close button, off the glyph: hover fill #374151.
         assert_eq!(pixel(&pixels, 802, 770, 10), [0x51, 0x41, 0x37, 255]);
         // The other buttons stay title color.
         assert_eq!(pixel(&pixels, 802, 714, 10), [0x27, 0x18, 0x11, 255]);
         spec.hover = None;
         spec.pressed = Some(FrameButton::Close);
-        let pixels = rasterize_frame(&spec, 1);
+        let pixels = frame_pixels(&spec, 1);
         assert_eq!(pixel(&pixels, 802, 770, 10), [0x3D, 0x31, 0x29, 255]);
     }
 
@@ -902,5 +1121,92 @@ mod tests {
         for region in &regions {
             assert!(region.loc.x >= 10 || region.size.w == 802);
         }
+    }
+
+    #[test]
+    fn icon_rect_and_title_start_match_the_layout() {
+        assert_eq!(
+            icon_rect(),
+            Rectangle::new(Point::from((13, 11)), Size::from((20, 20)))
+        );
+        assert_eq!(TITLE_X, 41);
+    }
+
+    #[test]
+    fn title_text_renders_in_the_title_bar() {
+        let spec = terminal_spec();
+        let pixels = frame_pixels(&spec, 1);
+        // "Terminal" starts at x=41: the title region holds many
+        // glyph pixels (active #FAFAFA) over the Terminal fill.
+        let glyphs = count_color(&pixels, 802, 41, 8, 130, 33, [250, 250, 250, 255]);
+        assert!(glyphs > 50, "glyph pixels in title region: {glyphs}");
+        // Past the title the bar is plain fill again, up to the
+        // buttons (which start at x=705).
+        assert_eq!(pixel(&pixels, 802, 200, 20), [0x27, 0x18, 0x11, 255]);
+        // The title never reaches the button zone.
+        assert_eq!(
+            count_diff(&pixels, 802, 130, 8, 705, 33, [0x11, 0x18, 0x27]),
+            0
+        );
+    }
+
+    #[test]
+    fn inactive_title_dims_to_secondary() {
+        let mut spec = terminal_spec();
+        spec.active = false;
+        let pixels = frame_pixels(&spec, 1);
+        // The title glyphs dim to #D1D5DB and no active-white glyph
+        // pixel remains in the title region.
+        let dimmed = count_color(&pixels, 802, 41, 8, 130, 33, [0xDB, 0xD5, 0xD1, 255]);
+        assert!(dimmed > 50, "dimmed glyph pixels: {dimmed}");
+        assert_eq!(
+            count_color(&pixels, 802, 41, 8, 130, 33, [250, 250, 250, 255]),
+            0
+        );
+    }
+
+    #[test]
+    fn icon_blits_at_the_title_bar_left() {
+        let spec = terminal_spec();
+        let text = FrameText::load();
+        let pixels = rasterize_frame(&spec, 1, &text, &magenta_icon());
+        // The icon rect is x 13..33, y 11..31: magenta at its corners,
+        // white at its center, plain fill just outside it.
+        assert_eq!(pixel(&pixels, 802, 13, 11), [255, 0, 255, 255]);
+        assert_eq!(pixel(&pixels, 802, 32, 30), [255, 0, 255, 255]);
+        assert_eq!(pixel(&pixels, 802, 23, 21), [255, 255, 255, 255]);
+        assert_eq!(pixel(&pixels, 802, 12, 20), [0x27, 0x18, 0x11, 255]);
+        assert_eq!(pixel(&pixels, 802, 33, 20), [0x27, 0x18, 0x11, 255]);
+    }
+
+    #[test]
+    fn long_title_truncates_before_the_buttons() {
+        let mut spec = terminal_spec();
+        spec.title = "A very long window title that must not reach the buttons".to_string();
+        let pixels = frame_pixels(&spec, 1);
+        // Title pixels exist, but none at or past the control zone
+        // (x >= 702): the ellipsis cut holds.
+        let glyphs = count_diff(&pixels, 802, 41, 8, 694, 33, [0x11, 0x18, 0x27]);
+        assert!(glyphs > 100, "glyph pixels: {glyphs}");
+        // The gap between the truncated title (ends ≤ x=694) and the
+        // first button (x=705) is plain fill.
+        assert_eq!(
+            count_diff(&pixels, 802, 694, 8, 705, 33, [0x11, 0x18, 0x27]),
+            0
+        );
+    }
+
+    #[test]
+    fn title_and_icon_scale_with_output_scale() {
+        let spec = terminal_spec();
+        let text = FrameText::load();
+        let pixels = rasterize_frame(&spec, 2, &text, &magenta_icon());
+        assert_eq!(pixels.len(), 802 * 2 * 342 * 2 * 4);
+        // Icon rect doubles: x 26..66, y 22..62.
+        assert_eq!(pixel(&pixels, 802 * 2, 26, 22), [255, 0, 255, 255]);
+        assert_eq!(pixel(&pixels, 802 * 2, 46, 42), [255, 255, 255, 255]);
+        // Title glyphs render at 32px in the doubled title band.
+        let glyphs = count_color(&pixels, 802 * 2, 82, 16, 260, 66, [250, 250, 250, 255]);
+        assert!(glyphs > 50, "scaled glyph pixels: {glyphs}");
     }
 }
