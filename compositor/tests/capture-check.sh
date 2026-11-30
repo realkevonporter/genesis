@@ -377,7 +377,7 @@ wait_for "$COMPOSITOR_LOG" "SEVYN READY socket=sevyn-nested-test" "compositor RE
 wait_for "$COMPOSITOR_LOG" "SEVYN FIRST FRAME PRESENTED" "first presented frame"
 
 # --- The client -------------------------------------------------------------
-# The M1 window (800x300 at the cascade origin (0,0)): subsurface A
+# The M1 window (800x300 at the cascade origin (1,41)): subsurface A
 # (left half) is solid 0xFF402020, B (right half) solid 0xFF202040.
 rm -f "$CLIENT_HARDCODED_LOG"
 WAYLAND_DISPLAY=sevyn-nested-test "$WORK/sevyn-test-client" >"$CLIENT_LOG" 2>&1 &

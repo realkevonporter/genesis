@@ -27,6 +27,11 @@
 #      surface=layer=...), takes keyboard focus on click without raising
 #      anything, and never covers the toplevel above it (moving back
 #      re-enters the toplevel).
+#   9. (frame geometry, G1) the compositor frame hit-test + grabs: a
+#      title-bar drag moves the window, left/top/corner drags resize
+#      it (all via compositor configures), a title-bar double-click
+#      is detected without a second move grab, a button-zone press
+#      starts no grab, and no frame press reaches the client.
 #
 # What this check proves: function, not fps. The GF65 is the fps proof
 # (COMPOSITOR_PLAN.md, "60 fps bar, GF65 is the proof"); QEMU and this
@@ -85,13 +90,17 @@ fail() {
     cat "$CLIENT_HARDCODED_LOG" >&2 || true
     echo "nested-check: --- layer client log ---" >&2
     cat "$LAYER_HARDCODED_LOG" >&2 || true
+    echo "nested-check: --- frame client 2 log ---" >&2
+    cat "$WORK/m1-client2.log" >&2 || true
+    echo "nested-check: --- frame client 3 log ---" >&2
+    cat "$WORK/m1-client3.log" >&2 || true
     exit 1
 }
 
 cleanup() {
     # Kill by pid file where we have one; pkill patterns are kept exact
     # so the cleanup never matches this script's own command line.
-    for pid_file in "$WORK"/xvfb.pid "$WORK"/weston.pid "$WORK"/compositor.pid "$WORK"/client.pid "$WORK"/layer-client.pid; do
+    for pid_file in "$WORK"/xvfb.pid "$WORK"/weston.pid "$WORK"/compositor.pid "$WORK"/client.pid "$WORK"/layer-client.pid "$WORK"/client2.pid "$WORK"/client3.pid; do
         if [ -f "$pid_file" ]; then
             kill "$(cat "$pid_file")" 2>/dev/null || true
         fi
@@ -333,6 +342,252 @@ sleep 0.5
 grep -q "LAYER PTR LEAVE" "$LAYER_HARDCODED_LOG" \
     || fail "layer client never saw a pointer leave when moving back to the window"
 assert_marker "SEVYN POINTER FOCUS surface=1"
+
+# --- Frame geometry + hit-test + grabs (G1) ----------------------------------
+# Weston decorates the nested window (~32px title bar) OR maximizes it
+# under its top panel — the X->Genesis offset is 0 or 32 depending on
+# the run, and the top strip of the X display (y < ~45) never reaches
+# the nested compositor in the maximized case (measured: X y=40
+# produces no event, X y=50 does; the decorated case eats only y<32).
+# The frame tests therefore run against the THIRD cascaded window
+# (id=3, client origin (96,96)): its whole frame sits at Genesis
+# y >= 55, reachable in both Weston modes, and every drag endpoint
+# stays at X y >= 62 (offset 0) / >= 94 (offset 32). The first
+# window's title bar (Genesis y 0..41) is unreachable in the
+# maximized mode, so it is never used here. The top-edge and top-left
+# drags SHRINK (down/right) rather than grow: a grow would drive the
+# pointer up into the eaten strip in the maximized mode. The shrink
+# exercises the same ResizeGrab anchor code, and the origin
+# assertion still catches the old geometry-loc anchor bug (it would
+# land the window at (30,20) instead of (176,196)).
+# Every frame target is computed from window 3's client origin in
+# Genesis coords, re-derived before each test from a fresh POINTER
+# FOCUS (Genesis coords of the X point) + client PTR ENTER
+# (surface-local coords; subsurface B sits at +400x) after a neutral
+# move. Frame rect = client rect expanded by (1, 41, 1, 1): title bar
+# 40 + 1px top border, 1px sides/bottom. The M1 client ignores
+# compositor resizes (it logs the configure size but keeps 800x300),
+# so resizes are asserted on the configure the compositor sent, and
+# the origin is re-derived after each drag.
+
+# Two more M1 clients cascade to (48,48) and (96,96); window 3 is the
+# frame-test target. Each gets its own log via SEVYN_CLIENT_LOG.
+M1_LOG2="$WORK/m1-client2.log"
+M1_LOG3="$WORK/m1-client3.log"
+SEVYN_CLIENT_LOG="$M1_LOG2" WAYLAND_DISPLAY=sevyn-nested-test "$WORK/sevyn-test-client" >"$WORK/m1-client2.stdout.log" 2>&1 &
+echo $! >"$WORK/client2.pid"
+wait_for "$M1_LOG2" "M1CLIENT READY" "client 2 READY"
+assert_marker "SEVYN SURFACE CREATED id=2 session=runtime:"
+assert_marker "SEVYN SURFACE COMMITTED id=2 size=800x300"
+SEVYN_CLIENT_LOG="$M1_LOG3" WAYLAND_DISPLAY=sevyn-nested-test "$WORK/sevyn-test-client" >"$WORK/m1-client3.stdout.log" 2>&1 &
+echo $! >"$WORK/client3.pid"
+wait_for "$M1_LOG3" "M1CLIENT READY" "client 3 READY"
+assert_marker "SEVYN SURFACE CREATED id=3 session=runtime:"
+assert_marker "SEVYN SURFACE COMMITTED id=3 size=800x300"
+
+frame_origin() {
+    # frame_origin <log> <id> <x> <y>: <x>,<y> are X coords over the
+    # target window's client surface (surface id <id>, log <log>).
+    # Sets FRAME_OX/FRAME_OY (client origin, Genesis coords) and
+    # OFF_X/OFF_Y (X minus Genesis pointer offset). The sweep point
+    # must land in the target window's content in both Weston modes:
+    # X (400,250) is Genesis (400,250) or (400,218), both inside
+    # window 3's client through every test below, and window 3 is
+    # topmost so it wins the hit.
+    local log="$1" id="$2" cx="$3" cy="$4"
+    local enters_before focus_before enters_now focus_now focus enter name lx ly gx gy
+    enters_before="$(grep -c "PTR ENTER" "$log" || true)"
+    focus_before="$(grep -c "SEVYN POINTER FOCUS surface=$id " "$COMPOSITOR_LOG" || true)"
+    xdotool mousemove 1260 780
+    sleep 0.3
+    xdotool mousemove "$cx" "$cy"
+    sleep 0.5
+    enters_now="$(grep -c "PTR ENTER" "$log" || true)"
+    focus_now="$(grep -c "SEVYN POINTER FOCUS surface=$id " "$COMPOSITOR_LOG" || true)"
+    [ "$enters_now" -gt "$enters_before" ] \
+        || fail "frame_origin: no fresh PTR ENTER at $cx,$cy in $log (window $id may not be where expected)"
+    [ "$focus_now" -gt "$focus_before" ] \
+        || fail "frame_origin: no fresh POINTER FOCUS surface=$id at $cx,$cy"
+    focus="$(grep "SEVYN POINTER FOCUS surface=$id " "$COMPOSITOR_LOG" | tail -1)"
+    enter="$(grep "PTR ENTER" "$log" | tail -1)"
+    gx="$(echo "$focus" | grep -o "x=[-0-9]*" | cut -d= -f2)"
+    gy="$(echo "$focus" | grep -o "y=[-0-9]*" | cut -d= -f2)"
+    # PTR ENTER lines carry a "[ms] " prefix: "[1234] PTR ENTER A 100 200".
+    name="$(echo "$enter" | awk '{print $4}')"
+    lx="$(echo "$enter" | awk '{print $5}')"
+    ly="$(echo "$enter" | awk '{print $6}')"
+    [ "$name" = "B" ] && lx=$((lx + 400))
+    FRAME_OX=$((gx - lx)); FRAME_OY=$((gy - ly))
+    OFF_X=$((cx - gx)); OFF_Y=$((cy - gy))
+    echo "nested-check: frame origin=($FRAME_OX,$FRAME_OY) offset=($OFF_X,$OFF_Y)"
+}
+
+# frame_drag <x1> <y1> <x2> <y2>: hold button 1 and move from (x1,y1)
+# to (x2,y2) in X coords in 5 steps, then release.
+frame_drag() {
+    local x1="$1" y1="$2" x2="$3" y2="$4" i x y
+    xdotool mousemove "$x1" "$y1"
+    sleep 0.3
+    xdotool mousedown 1
+    sleep 0.2
+    for i in 1 2 3 4 5; do
+        x=$((x1 + (x2 - x1) * i / 5))
+        y=$((y1 + (y2 - y1) * i / 5))
+        xdotool mousemove "$x" "$y"
+        sleep 0.15
+    done
+    xdotool mouseup 1
+    sleep 0.5
+}
+
+# last_configure <log>: the last nonzero "M1CLIENT toplevel configure" size.
+last_configure() {
+    grep "M1CLIENT toplevel configure" "$1" | grep -v "size=0x0" | tail -1 \
+        | grep -o "size=[0-9]*x[0-9]*" | cut -d= -f2
+}
+
+client_buttons() { grep -c "PTR BUTTON" "$1" || true; }
+
+# Derive the origin once: the third window must be at the cascade
+# origin (96,96) — its frame sits at (95, 55).
+frame_origin "$M1_LOG3" 3 400 250
+[ "$FRAME_OX" = 96 ] && [ "$FRAME_OY" = 96 ] \
+    || fail "third window client origin is ($FRAME_OX,$FRAME_OY), want (96,96) (frame at (95,55))"
+
+# 1. Title-bar drag moves the window; the press never reaches the client.
+TITLE_X=$((FRAME_OX + 400)); TITLE_Y=$((FRAME_OY - 21))
+BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
+GRABS_BEFORE="$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)"
+frame_drag $((TITLE_X + OFF_X)) $((TITLE_Y + OFF_Y)) $((TITLE_X + 100 + OFF_X)) $((TITLE_Y + 50 + OFF_Y))
+grep -q "MOVE GRAB START" "$COMPOSITOR_LOG" || fail "title-bar press started no move grab"
+[ "$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)" = "$((GRABS_BEFORE + 1))" ] \
+    || fail "title-bar drag started more than one move grab"
+[ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
+    || fail "title-bar press reached the client (PTR BUTTON count changed)"
+frame_origin "$M1_LOG3" 3 400 250
+[ "$FRAME_OX" = 196 ] && [ "$FRAME_OY" = 146 ] \
+    || fail "window origin after title-bar drag is ($FRAME_OX,$FRAME_OY), want (196,146)"
+echo "nested-check: frame move — title-bar drag moved the window (196,146), press never reached the client"
+
+# 2. Left-edge drag resizes (width grows, origin moves left); the
+# hover selects the EwResize shape. The left edge is one the host
+# never had (right/bottom/bottom-right only).
+LEFT_X=$((FRAME_OX + 3)); LEFT_Y=$((FRAME_OY + 150))
+xdotool mousemove $((LEFT_X + OFF_X)) $((LEFT_Y + OFF_Y))
+sleep 0.3
+grep -q "FRAME CURSOR shape=EwResize" "$COMPOSITOR_LOG" \
+    || fail "left edge hover did not select EwResize"
+BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
+frame_drag $((LEFT_X + OFF_X)) $((LEFT_Y + OFF_Y)) $((LEFT_X - 50 + OFF_X)) $((LEFT_Y + OFF_Y))
+grep -q "RESIZE GRAB START .* edges=Left" "$COMPOSITOR_LOG" \
+    || fail "left-edge press started no Left resize grab"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "850x300" ] \
+    || fail "left-edge drag configured $CONFIGURED, want 850x300"
+[ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
+    || fail "left-edge press reached the client (PTR BUTTON count changed)"
+frame_origin "$M1_LOG3" 3 400 250
+[ "$FRAME_OX" = 146 ] && [ "$FRAME_OY" = 146 ] \
+    || fail "window origin after left-edge resize is ($FRAME_OX,$FRAME_OY), want (146,146)"
+echo "nested-check: frame resize — left edge grew the window to 850x300, origin (146,146)"
+
+# 3. Top-edge drag SHRINKS the window (height 300 -> 270, origin
+# moves down): the drag starts at frame-local y=7 (the bottom of the
+# 8px top-edge zone) and moves down 30. This still catches the old
+# ResizeGrab origin bug — anchoring on the window-local geometry
+# loc would land the window at y=30 instead of y=176.
+# The configure reads 800x270, not 850x270: the M1 client ignores
+# resizes, so this grab anchors its size on the last COMMITTED
+# 800x300 (standard Smithay semantics — the window size follows the
+# client's commits, not the pending configure). A real client acks
+# and commits the 850x300, and the next grab would start from 850.
+# The height and the origin are the assertions that matter here.
+TOP_X=$((FRAME_OX + 400)); TOP_Y=$((FRAME_OY - 34))
+xdotool mousemove $((TOP_X + OFF_X)) $((TOP_Y + OFF_Y))
+sleep 0.3
+grep -q "FRAME CURSOR shape=NsResize" "$COMPOSITOR_LOG" \
+    || fail "top edge hover did not select NsResize"
+BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
+frame_drag $((TOP_X + OFF_X)) $((TOP_Y + OFF_Y)) $((TOP_X + OFF_X)) $((TOP_Y + 30 + OFF_Y))
+grep -q "RESIZE GRAB START .* edges=Top" "$COMPOSITOR_LOG" \
+    || fail "top-edge press started no Top resize grab"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "800x270" ] \
+    || fail "top-edge drag configured $CONFIGURED, want 800x270"
+[ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
+    || fail "top-edge press reached the client (PTR BUTTON count changed)"
+frame_origin "$M1_LOG3" 3 400 250
+[ "$FRAME_OX" = 146 ] && [ "$FRAME_OY" = 176 ] \
+    || fail "window origin after top-edge resize is ($FRAME_OX,$FRAME_OY), want (146,176)"
+echo "nested-check: frame resize — top edge shrank the window to 800x270, origin (146,176)"
+
+# 4. Top-left corner drag shrinks both axes (770x280 from the
+# committed 800x300, origin (176,196)); the hover selects
+# NwseResize. Same committed-size anchoring as test 3 (see above).
+CORNER_X=$((FRAME_OX + 3)); CORNER_Y=$((FRAME_OY - 34))
+xdotool mousemove $((CORNER_X + OFF_X)) $((CORNER_Y + OFF_Y))
+sleep 0.3
+grep -q "FRAME CURSOR shape=NwseResize" "$COMPOSITOR_LOG" \
+    || fail "top-left corner hover did not select NwseResize"
+BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
+frame_drag $((CORNER_X + OFF_X)) $((CORNER_Y + OFF_Y)) $((CORNER_X + 30 + OFF_X)) $((CORNER_Y + 20 + OFF_Y))
+grep -q "RESIZE GRAB START .* edges=TopLeft" "$COMPOSITOR_LOG" \
+    || fail "top-left press started no TopLeft resize grab"
+CONFIGURED="$(last_configure "$M1_LOG3")"
+[ "$CONFIGURED" = "770x280" ] \
+    || fail "top-left drag configured $CONFIGURED, want 770x280"
+[ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
+    || fail "top-left press reached the client (PTR BUTTON count changed)"
+frame_origin "$M1_LOG3" 3 400 250
+[ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
+    || fail "window origin after top-left resize is ($FRAME_OX,$FRAME_OY), want (176,196)"
+echo "nested-check: frame resize — top-left corner shrank the window to 770x280, origin (176,196)"
+
+# 5. Title-bar double-click is detected (and does not start a second
+# move grab, nor move the window, nor reach the client).
+TITLE_X=$((FRAME_OX + 400)); TITLE_Y=$((FRAME_OY - 21))
+GRABS_BEFORE="$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)"
+BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
+xdotool mousemove $((TITLE_X + OFF_X)) $((TITLE_Y + OFF_Y))
+sleep 0.3
+xdotool click 1
+sleep 0.15
+xdotool click 1
+sleep 0.5
+grep -q "FRAME DOUBLE CLICK id=3" "$COMPOSITOR_LOG" \
+    || fail "title-bar double-click was not detected"
+[ "$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)" = "$((GRABS_BEFORE + 1))" ] \
+    || fail "double-click started a second move grab (want exactly one, from the first press)"
+[ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
+    || fail "double-click presses reached the client (PTR BUTTON count changed)"
+frame_origin "$M1_LOG3" 3 400 250
+[ "$FRAME_OX" = 176 ] && [ "$FRAME_OY" = 196 ] \
+    || fail "window moved during double-click: origin ($FRAME_OX,$FRAME_OY), want (176,196)"
+echo "nested-check: frame double-click — detected, no second move grab, window unmoved"
+
+# 6. A press on the window-button zone is swallowed: no grab, nothing
+# reaches the client. (G3 wires the button actions.)
+BUTTON_X=$((FRAME_OX + 747)); BUTTON_Y=$((FRAME_OY - 21))
+GRABS_BEFORE="$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)"
+RGRABS_BEFORE="$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)"
+BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
+xdotool mousemove $((BUTTON_X + OFF_X)) $((BUTTON_Y + OFF_Y))
+sleep 0.3
+xdotool click 1
+sleep 0.5
+[ "$(grep -c "MOVE GRAB START" "$COMPOSITOR_LOG" || true)" = "$GRABS_BEFORE" ] \
+    || fail "button-zone press started a move grab"
+[ "$(grep -c "RESIZE GRAB START" "$COMPOSITOR_LOG" || true)" = "$RGRABS_BEFORE" ] \
+    || fail "button-zone press started a resize grab"
+[ "$(client_buttons "$M1_LOG3")" = "$BUTTONS_BEFORE" ] \
+    || fail "button-zone press reached the client (PTR BUTTON count changed)"
+echo "nested-check: PASS — frame hit-test + grabs proven (move, left/top/corner resize, double-click, button swallow, cursor shapes)"
+
+# The frame target windows are done; remove them so the bridge-close
+# and shutdown sections see only the first window, as before.
+kill "$(cat "$WORK/client2.pid")" "$(cat "$WORK/client3.pid")" 2>/dev/null || true
+sleep 1
+
 
 # --- Close from the Shell side, via the bridge ------------------------------
 SESSION="$(grep -o "SESSION ASSOCIATED session=[^ ]*" "$COMPOSITOR_LOG" | head -1 | cut -d= -f2)"

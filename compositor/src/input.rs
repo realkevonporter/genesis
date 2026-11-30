@@ -78,6 +78,19 @@
 //! Pointer motion, scroll, and touch motion route to the leaf surface
 //! under the pointer whatever it is — toplevel or layer — through the
 //! same [`hit_test`].
+//!
+//! ## Frame hit-test (G1, server-side window frames)
+//!
+//! The compositor owns the window frame (see `server.rs` — frame
+//! rect = client rect expanded by the insets). [`hit_test`] consults
+//! the frame rect *before* any surface hit, topmost window first: a
+//! point in a non-content frame zone hits the frame, never a client.
+//! A title-bar press starts a `MoveGrab`, an edge/corner press starts
+//! a `ResizeGrab` (all eight edges), a title-bar double-click (same
+//! window, <500ms) is detected here and toggles fullscreen in G3,
+//! and pointer motion selects the resize cursor shape for the zone
+//! (G1 selects the name only; G5 renders named shapes). A touch on
+//! the frame raises + focuses the window but starts no grab.
 
 use smithay::{
     backend::{
@@ -92,15 +105,29 @@ use smithay::{
     desktop::{layer_map_for_output, LayerSurface, Window, WindowSurfaceType},
     input::{
         keyboard::FilterResult,
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, CursorIcon, MotionEvent},
         touch::{DownEvent, MotionEvent as TouchMotion, UpEvent},
     },
-    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
+        wayland_server::protocol::wl_surface::WlSurface,
+    },
     utils::{Logical, Physical, Point, Raw, Serial, Size, Transform},
     wayland::shell::wlr_layer::Layer as WlrLayer,
 };
 
-use crate::{diag, marker, server::GenesisState};
+use crate::{
+    diag,
+    grabs::{start_move_grab, start_resize_grab},
+    marker,
+    server::{FrameZone, GenesisState},
+};
+
+/// Double-click window for the title bar (ms): a second title-bar
+/// press on the same window within this long is a double-click.
+/// Matches the host's 500ms (`wayland.cc` `onPointerButton`) and the
+/// genesis-check's double-click cadence.
+const TITLE_BAR_DOUBLE_CLICK_MS: u32 = 500;
 
 /// Map a point from an absolute input device's physical output space
 /// (the panel's native pixels, untransformed) into logical compositor
@@ -138,6 +165,46 @@ enum HitTarget {
     Layer(LayerSurface),
 }
 
+/// What a hit-test found: a leaf surface (toplevel or layer), or a
+/// window frame zone. A frame hit has no leaf surface — a press on
+/// the frame never reaches a client (see [`hit_test`]).
+enum Hit {
+    Surface(HitTarget, WlSurface, Point<i32, Logical>),
+    Frame(Window, FrameZone),
+}
+
+impl Hit {
+    /// The leaf surface and its origin for pointer/touch focus, if
+    /// this hit has one. A frame hit focuses no surface.
+    fn surface_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
+        match self {
+            Hit::Surface(_, surface, origin) => Some((surface.clone(), origin.to_f64())),
+            Hit::Frame(..) => None,
+        }
+    }
+}
+
+/// The pointer/keyboard-focus id + layer for a hit: the registry id
+/// of the hit window, the namespace of a hit layer, or neither for a
+/// frame hit / empty space.
+fn focus_id_and_layer(state: &GenesisState, hit: &Option<Hit>) -> (Option<u64>, Option<String>) {
+    match hit {
+        Some(Hit::Surface(HitTarget::Window(window), _, _)) => (
+            state
+                .registry
+                .records()
+                .iter()
+                .find(|record| record.window == *window)
+                .map(|record| record.id),
+            None,
+        ),
+        Some(Hit::Surface(HitTarget::Layer(layer), _, _)) => {
+            (None, Some(layer.namespace().to_string()))
+        }
+        _ => (None, None),
+    }
+}
+
 /// Hit-test one layer of the output's `LayerMap` (topmost surface on
 /// that layer first). Returns the layer surface, the leaf surface under
 /// the pointer, and the leaf surface's origin in **global compositor
@@ -162,10 +229,18 @@ fn layer_hit_test(
 /// is over empty space.
 ///
 /// Stacking order (topmost first): `Overlay` and `Top` layers, then
-/// the `Space` (toplevels, adoption first — see below), then `Bottom`
-/// and `Background` layers. The Shell is a `Background` layer, so a
-/// click on empty desktop hits it last and can never raise it above an
-/// app window; a click on an app window hits the window first.
+/// the `Space` (toplevels, frame first, adoption next — see below),
+/// then `Bottom` and `Background` layers. The Shell is a `Background`
+/// layer, so a click on empty desktop hits it last and can never raise
+/// it above an app window; a click on an app window hits the window
+/// first.
+///
+/// Frame-first (G1): before any surface hit, the topmost window whose
+/// frame rect contains the point wins — a press on the frame never
+/// reaches a client, and a frame overlapping a lower window's client
+/// area wins over it (the frame is drawn above). A point in the
+/// frame's content zone falls through to the surface/adoption logic
+/// below: the frame test only claims non-content zones.
 ///
 /// Stage 4 (adoption) runs first inside the `Space` test: a position
 /// inside a Browser window's adopted content rect hits the adopted
@@ -183,15 +258,24 @@ fn layer_hit_test(
 /// origin in window-local space, so the window's own location is added
 /// here; a window-local origin would silently misroute surface-local
 /// coordinates for any window not at (0, 0).)
-fn hit_test(
-    state: &GenesisState,
-    location: Point<f64, Logical>,
-) -> Option<(HitTarget, WlSurface, Point<i32, Logical>)> {
+fn hit_test(state: &GenesisState, location: Point<f64, Logical>) -> Option<Hit> {
     // Layers above windows first.
     for layer in [WlrLayer::Overlay, WlrLayer::Top] {
         if let Some((surface, leaf, origin)) = layer_hit_test(state, location, layer) {
-            return Some((HitTarget::Layer(surface), leaf, origin));
+            return Some(Hit::Surface(HitTarget::Layer(surface), leaf, origin));
         }
+    }
+    // Frame-first (G1): the topmost window whose frame rect contains
+    // the point. A non-content zone returns a frame hit; a content
+    // zone breaks to the surface/adoption logic below.
+    for window in state.space.elements().rev() {
+        let Some(zone) = state.frame_zone(window, location) else {
+            continue;
+        };
+        if zone != FrameZone::Content {
+            return Some(Hit::Frame(window.clone(), zone));
+        }
+        break;
     }
     // The topmost Space element at the point, if any. A floating
     // window stacked above the Browser wins the hit even inside the
@@ -216,7 +300,7 @@ fn hit_test(
         });
     if let Some((window, window_location, surface, surface_location)) = space_hit.clone() {
         if state.adoption_for_browser_window(window).is_none() {
-            return Some((
+            return Some(Hit::Surface(
                 HitTarget::Window(window.clone()),
                 surface,
                 window_location + surface_location,
@@ -257,14 +341,14 @@ fn hit_test(
         let window_point = location - adopted_buffer_origin.to_f64();
         let (surface, surface_location) =
             chromium.surface_under(window_point, WindowSurfaceType::ALL)?;
-        return Some((
+        return Some(Hit::Surface(
             HitTarget::Window(chromium),
             surface,
             adopted_buffer_origin + surface_location,
         ));
     }
     if let Some((window, window_location, surface, surface_location)) = space_hit {
-        return Some((
+        return Some(Hit::Surface(
             HitTarget::Window(window.clone()),
             surface,
             window_location + surface_location,
@@ -273,7 +357,7 @@ fn hit_test(
     // Layers below windows last.
     for layer in [WlrLayer::Bottom, WlrLayer::Background] {
         if let Some((surface, leaf, origin)) = layer_hit_test(state, location, layer) {
-            return Some((HitTarget::Layer(surface), leaf, origin));
+            return Some(Hit::Surface(HitTarget::Layer(surface), leaf, origin));
         }
     }
     None
@@ -301,6 +385,36 @@ fn focus_target(state: &GenesisState, window: &Window) -> (Window, Option<Window
     }
 }
 
+/// The named cursor shape a frame zone selects, if any. Only the
+/// resize zones select a shape — the title bar keeps the default
+/// arrow and content keeps the client cursor rules. G1 only *selects*
+/// the shape name (see `pointer_motion`); rendering named shapes is
+/// G5's piece.
+fn cursor_shape_for_zone(zone: FrameZone) -> Option<CursorIcon> {
+    match zone {
+        FrameZone::Top | FrameZone::Bottom => Some(CursorIcon::NsResize),
+        FrameZone::Left | FrameZone::Right => Some(CursorIcon::EwResize),
+        FrameZone::TopLeft | FrameZone::BottomRight => Some(CursorIcon::NwseResize),
+        FrameZone::TopRight | FrameZone::BottomLeft => Some(CursorIcon::NeswResize),
+        _ => None,
+    }
+}
+
+/// The `ResizeEdge` a frame zone starts a resize grab for, if any.
+fn resize_edge_for_zone(zone: FrameZone) -> Option<ResizeEdge> {
+    match zone {
+        FrameZone::Top => Some(ResizeEdge::Top),
+        FrameZone::Bottom => Some(ResizeEdge::Bottom),
+        FrameZone::Left => Some(ResizeEdge::Left),
+        FrameZone::Right => Some(ResizeEdge::Right),
+        FrameZone::TopLeft => Some(ResizeEdge::TopLeft),
+        FrameZone::TopRight => Some(ResizeEdge::TopRight),
+        FrameZone::BottomLeft => Some(ResizeEdge::BottomLeft),
+        FrameZone::BottomRight => Some(ResizeEdge::BottomRight),
+        _ => None,
+    }
+}
+
 /// Route a pointer motion event: update pointer focus to the leaf surface
 /// under the pointer (or clear it over empty space).
 pub fn pointer_motion(
@@ -321,26 +435,13 @@ pub fn pointer_motion(
     // event (a click, a surface commit) draws one.
     state.needs_redraw = true;
     let hit = hit_test(state, location);
-    let focus = hit
-        .as_ref()
-        .map(|(_target, surface, surface_location)| (surface.clone(), surface_location.to_f64()));
+    let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
     // Pointer focus is reported against the toplevel record that owns
     // the leaf surface under the pointer (subsurfaces are not registry
     // entries; the window is). A layer hit has no registry record, so
     // the id stays `None` and the marker reports the layer namespace.
-    let (focus_id, focus_layer) = match &hit {
-        Some((HitTarget::Window(window), _, _)) => (
-            state
-                .registry
-                .records()
-                .iter()
-                .find(|record| record.window == *window)
-                .map(|record| record.id),
-            None,
-        ),
-        Some((HitTarget::Layer(layer), _, _)) => (None, Some(layer.namespace().to_string())),
-        None => (None, None),
-    };
+    // A frame hit focuses no surface.
+    let (focus_id, focus_layer) = focus_id_and_layer(state, &hit);
     if focus_id != state.pointer_focus_id || focus_layer != state.pointer_focus_layer {
         state.pointer_focus_id = focus_id;
         state.pointer_focus_layer = focus_layer.clone();
@@ -353,6 +454,27 @@ pub fn pointer_motion(
             location.x as i32,
             location.y as i32
         );
+    }
+    // Frame cursor shape (G1 selects the name only): over a resize
+    // zone the compositor's cursor shape is the zone's resize arrow;
+    // elsewhere the client cursor rules apply. Not while a grab is
+    // active — the grab owns the pointer then, and the zone under it
+    // moves with the window. A change is markered (the nested
+    // harness asserts the shape per zone); G5 renders the shape.
+    if !state.pointer.is_grabbed() {
+        let shape = match &hit {
+            Some(Hit::Frame(_, zone)) => cursor_shape_for_zone(*zone),
+            _ => None,
+        };
+        if shape != state.frame_cursor_shape {
+            state.frame_cursor_shape = shape;
+            marker!(
+                "FRAME CURSOR shape={}",
+                shape
+                    .map(|shape| format!("{shape:?}"))
+                    .unwrap_or_else(|| "none".to_string())
+            );
+        }
     }
     let event = MotionEvent {
         location,
@@ -372,6 +494,11 @@ pub fn pointer_motion(
 /// Browser toplevel (see `GenesisState::focus_adopted`). A press on
 /// the chrome focuses the Browser app. The adopted toplevel is never
 /// raised or activated on its own.
+///
+/// Frame (G1): a press on a frame zone raises + focuses the window
+/// and starts the zone's grab (title bar → move, edge/corner →
+/// resize) instead of reaching a client; a title-bar double-click is
+/// detected here (G3 toggles fullscreen for it).
 ///
 /// A press on a layer surface never raises anything (layers are not
 /// in the `Space`): when the layer can receive keyboard focus it
@@ -403,19 +530,7 @@ pub fn pointer_button(
         // focus from this press-time hit test before dispatching
         // — the same focus `pointer_motion` would compute at this
         // location. A no-op when the focus already agrees.
-        let (focus_id, focus_layer) = match &hit {
-            Some((HitTarget::Window(window), _, _)) => (
-                state
-                    .registry
-                    .records()
-                    .iter()
-                    .find(|record| record.window == *window)
-                    .map(|record| record.id),
-                None,
-            ),
-            Some((HitTarget::Layer(layer), _, _)) => (None, Some(layer.namespace().to_string())),
-            None => (None, None),
-        };
+        let (focus_id, focus_layer) = focus_id_and_layer(state, &hit);
         if focus_id != state.pointer_focus_id || focus_layer != state.pointer_focus_layer {
             state.pointer_focus_id = focus_id;
             state.pointer_focus_layer = focus_layer.clone();
@@ -428,9 +543,7 @@ pub fn pointer_button(
                 state.pointer_location.x as i32,
                 state.pointer_location.y as i32
             );
-            let focus = hit.as_ref().map(|(_target, surface, surface_location)| {
-                (surface.clone(), surface_location.to_f64())
-            });
+            let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
             let motion = MotionEvent {
                 location: state.pointer_location,
                 serial,
@@ -439,7 +552,7 @@ pub fn pointer_button(
             state.pointer.clone().motion(state, focus, &motion);
         }
         match hit {
-            Some((HitTarget::Window(window), _surface, _location)) => {
+            Some(Hit::Surface(HitTarget::Window(window), _surface, _location)) => {
                 let (raise, adopted) = focus_target(state, &window);
                 state.space.raise_element(&raise, true);
                 match adopted {
@@ -447,13 +560,76 @@ pub fn pointer_button(
                     None => state.set_keyboard_focus(Some(&raise)),
                 }
             }
-            Some((HitTarget::Layer(layer), surface, _)) if layer.can_receive_keyboard_focus() => {
+            Some(Hit::Surface(HitTarget::Layer(layer), surface, _))
+                if layer.can_receive_keyboard_focus() =>
+            {
                 state.set_keyboard_focus_layer(Some(&surface));
             }
             // A layer that never wants keys: the press still goes to
             // the layer surface (via pointer focus), but keyboard
             // focus stays where it is.
-            Some((HitTarget::Layer(..), _, _)) => {}
+            Some(Hit::Surface(HitTarget::Layer(..), _, _)) => {}
+            // A press on the frame never reaches a client: the
+            // window still raises + focuses (click-to-focus), then
+            // the zone decides the grab. The title bar moves (a
+            // double-click is detected here; G3 toggles fullscreen
+            // for it); edges/corners resize, all eight; buttons are
+            // swallowed — G3 wires their actions. The press itself
+            // is not forwarded below: falling through to
+            // `pointer.button` routes it to the just-set grab (or
+            // to no focus when no grab started).
+            Some(Hit::Frame(window, zone)) => {
+                let (raise, adopted) = focus_target(state, &window);
+                state.space.raise_element(&raise, true);
+                match adopted {
+                    Some(chromium) => state.focus_adopted(&raise, &chromium),
+                    None => state.set_keyboard_focus(Some(&raise)),
+                }
+                match zone {
+                    FrameZone::TitleBar => {
+                        let window_id = state
+                            .registry
+                            .records()
+                            .iter()
+                            .find(|record| record.window == window)
+                            .map(|record| record.id);
+                        let double_click = window_id.is_some_and(|id| {
+                            state.last_title_press.is_some_and(|(last_id, last_time)| {
+                                last_id == id
+                                    && time.wrapping_sub(last_time) < TITLE_BAR_DOUBLE_CLICK_MS
+                            })
+                        });
+                        if double_click {
+                            state.last_title_press = None;
+                            if let Some(id) = window_id {
+                                marker!("FRAME DOUBLE CLICK id={id}");
+                            }
+                            // G3: toggle fullscreen for this window.
+                        } else {
+                            state.last_title_press = window_id.map(|id| (id, time));
+                            start_move_grab(state, window, serial);
+                        }
+                    }
+                    FrameZone::Top
+                    | FrameZone::Bottom
+                    | FrameZone::Left
+                    | FrameZone::Right
+                    | FrameZone::TopLeft
+                    | FrameZone::TopRight
+                    | FrameZone::BottomLeft
+                    | FrameZone::BottomRight => {
+                        if let (Some(toplevel), Some(edge)) =
+                            (window.toplevel().cloned(), resize_edge_for_zone(zone))
+                        {
+                            start_resize_grab(state, window, toplevel, edge, serial);
+                        }
+                    }
+                    // Buttons are swallowed — G3 wires their actions.
+                    // Content never reaches this arm: `hit_test`
+                    // only returns non-content frame zones.
+                    FrameZone::Button | FrameZone::Content => {}
+                }
+            }
             None => {}
         }
     }
@@ -535,6 +711,13 @@ pub fn keyboard_key(
 }
 
 /// Dispatch one winit input event into the routing functions above.
+/// Smithay's `Event::time()` is MICROseconds; the routing functions
+/// (and the Wayland protocol timestamps they feed) take
+/// MILLIseconds, so convert with `time_msec()` — the libinput path
+/// (`dispatch_libinput_event`) already does. Passing the raw
+/// microsecond value broke every time comparison downstream: the
+/// title-bar double-click window (500 ms) never fired, because a
+/// 150 ms gap between clicks read as 150,000.
 pub fn dispatch_input_event(state: &mut GenesisState, event: InputEvent<WinitInput>) {
     match event {
         InputEvent::Keyboard { event } => {
@@ -544,7 +727,7 @@ pub fn dispatch_input_event(state: &mut GenesisState, event: InputEvent<WinitInp
                 event.key_code(),
                 event.state(),
                 serial,
-                event.time() as u32,
+                event.time_msec(),
             );
         }
         InputEvent::PointerMotionAbsolute { event } => {
@@ -553,7 +736,7 @@ pub fn dispatch_input_event(state: &mut GenesisState, event: InputEvent<WinitInp
             // space; at output scale 1 the numbers are the logical ones.
             let position: Point<f64, Raw> = event.position();
             let location = Point::<f64, Logical>::from((position.x, position.y));
-            pointer_motion(state, location, serial, event.time() as u32);
+            pointer_motion(state, location, serial, event.time_msec());
         }
         InputEvent::PointerButton { event } => {
             let serial = state.next_serial();
@@ -562,11 +745,11 @@ pub fn dispatch_input_event(state: &mut GenesisState, event: InputEvent<WinitInp
                 event.button_code(),
                 event.state(),
                 serial,
-                event.time() as u32,
+                event.time_msec(),
             );
         }
         InputEvent::PointerAxis { event } => {
-            let time = event.time() as u32;
+            let time = event.time_msec();
             let horizontal = event.amount(Axis::Horizontal).unwrap_or(0.0);
             let vertical = event.amount(Axis::Vertical).unwrap_or(0.0);
             pointer_axis(state, horizontal, vertical, time);
@@ -591,7 +774,7 @@ pub fn touch_down(
     state.note_input_activity();
     let hit = hit_test(state, location);
     match &hit {
-        Some((HitTarget::Window(window), _, _)) => {
+        Some(Hit::Surface(HitTarget::Window(window), _, _)) => {
             let (raise, adopted) = focus_target(state, window);
             state.space.raise_element(&raise, true);
             match adopted {
@@ -599,31 +782,44 @@ pub fn touch_down(
                 None => state.set_keyboard_focus(Some(&raise)),
             }
         }
-        Some((HitTarget::Layer(layer), surface, _)) if layer.can_receive_keyboard_focus() => {
+        Some(Hit::Surface(HitTarget::Layer(layer), surface, _))
+            if layer.can_receive_keyboard_focus() =>
+        {
             state.set_keyboard_focus_layer(Some(surface));
         }
         // A layer that never wants keys: the touch still goes to the
         // layer surface, but keyboard focus stays where it is.
-        Some((HitTarget::Layer(..), _, _)) => {}
+        Some(Hit::Surface(HitTarget::Layer(..), _, _)) => {}
+        // A touch on the frame raises + focuses the window but
+        // starts no grab (G1 wires pointer grabs only) and never
+        // reaches a client.
+        Some(Hit::Frame(window, _)) => {
+            let (raise, adopted) = focus_target(state, window);
+            state.space.raise_element(&raise, true);
+            match adopted {
+                Some(chromium) => state.focus_adopted(&raise, &chromium),
+                None => state.set_keyboard_focus(Some(&raise)),
+            }
+        }
         None => {}
     }
-    let focus = hit
-        .as_ref()
-        .map(|(_target, surface, surface_location)| (surface.clone(), surface_location.to_f64()));
+    let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
     marker!(
         "TOUCH DOWN slot={:?} x={} y={} surface={}",
         slot,
         location.x as i32,
         location.y as i32,
         hit.as_ref()
-            .and_then(|(target, _, _)| match target {
-                HitTarget::Window(window) => state
+            .and_then(|hit| match hit {
+                Hit::Surface(HitTarget::Window(window), _, _) => state
                     .registry
                     .records()
                     .iter()
                     .find(|record| record.window == *window)
                     .map(|record| record.id.to_string()),
-                HitTarget::Layer(layer) => Some(format!("layer={}", layer.namespace())),
+                Hit::Surface(HitTarget::Layer(layer), _, _) =>
+                    Some(format!("layer={}", layer.namespace())),
+                Hit::Frame(_, zone) => Some(format!("frame:{zone:?}")),
             })
             .unwrap_or_else(|| "(none)".to_string())
     );
@@ -651,8 +847,7 @@ pub fn touch_motion(
     time: u32,
 ) {
     state.note_input_activity();
-    let focus = hit_test(state, location)
-        .map(|(_target, surface, surface_location)| (surface, surface_location.to_f64()));
+    let focus = hit_test(state, location).and_then(|hit| hit.surface_focus());
     let event = TouchMotion {
         slot,
         location,
@@ -832,5 +1027,80 @@ mod tests {
         let size = Size::from((1920, 1080));
         let point = physical_to_logical(Point::from((0.0, 0.0)), size, Transform::_180, 1);
         assert_eq!((point.x as i32, point.y as i32), (1920, 1080));
+    }
+
+    #[test]
+    fn cursor_shape_for_zone_resize_edges() {
+        assert_eq!(
+            cursor_shape_for_zone(FrameZone::Top),
+            Some(CursorIcon::NsResize)
+        );
+        assert_eq!(
+            cursor_shape_for_zone(FrameZone::Bottom),
+            Some(CursorIcon::NsResize)
+        );
+        assert_eq!(
+            cursor_shape_for_zone(FrameZone::Left),
+            Some(CursorIcon::EwResize)
+        );
+        assert_eq!(
+            cursor_shape_for_zone(FrameZone::Right),
+            Some(CursorIcon::EwResize)
+        );
+        assert_eq!(
+            cursor_shape_for_zone(FrameZone::TopLeft),
+            Some(CursorIcon::NwseResize)
+        );
+        assert_eq!(
+            cursor_shape_for_zone(FrameZone::BottomRight),
+            Some(CursorIcon::NwseResize)
+        );
+        assert_eq!(
+            cursor_shape_for_zone(FrameZone::TopRight),
+            Some(CursorIcon::NeswResize)
+        );
+        assert_eq!(
+            cursor_shape_for_zone(FrameZone::BottomLeft),
+            Some(CursorIcon::NeswResize)
+        );
+        assert_eq!(cursor_shape_for_zone(FrameZone::TitleBar), None);
+        assert_eq!(cursor_shape_for_zone(FrameZone::Button), None);
+        assert_eq!(cursor_shape_for_zone(FrameZone::Content), None);
+    }
+
+    #[test]
+    fn resize_edge_for_zone_all_eight() {
+        assert_eq!(resize_edge_for_zone(FrameZone::Top), Some(ResizeEdge::Top));
+        assert_eq!(
+            resize_edge_for_zone(FrameZone::Bottom),
+            Some(ResizeEdge::Bottom)
+        );
+        assert_eq!(
+            resize_edge_for_zone(FrameZone::Left),
+            Some(ResizeEdge::Left)
+        );
+        assert_eq!(
+            resize_edge_for_zone(FrameZone::Right),
+            Some(ResizeEdge::Right)
+        );
+        assert_eq!(
+            resize_edge_for_zone(FrameZone::TopLeft),
+            Some(ResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            resize_edge_for_zone(FrameZone::TopRight),
+            Some(ResizeEdge::TopRight)
+        );
+        assert_eq!(
+            resize_edge_for_zone(FrameZone::BottomLeft),
+            Some(ResizeEdge::BottomLeft)
+        );
+        assert_eq!(
+            resize_edge_for_zone(FrameZone::BottomRight),
+            Some(ResizeEdge::BottomRight)
+        );
+        assert_eq!(resize_edge_for_zone(FrameZone::TitleBar), None);
+        assert_eq!(resize_edge_for_zone(FrameZone::Button), None);
+        assert_eq!(resize_edge_for_zone(FrameZone::Content), None);
     }
 }
