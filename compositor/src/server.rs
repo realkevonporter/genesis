@@ -818,6 +818,12 @@ impl CompositorHandler for GenesisState {
         for window in self.space.elements() {
             window.on_commit();
         }
+        // A Browser window committing a smaller size can leave an
+        // adoption rect outliving it (see `adoption.rs`
+        // `revalidate_adoptions`): clamp any rect that no longer
+        // fits the window's effective size, and configure Chromium
+        // to the clamped size.
+        self.revalidate_adoptions();
         // A layer surface's commit can change its size/anchors, which
         // changes its arranged geometry in the LayerMap. Re-arranging
         // on every commit is cheap (it walks the mapped layers, usually
