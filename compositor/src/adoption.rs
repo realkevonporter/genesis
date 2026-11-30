@@ -48,6 +48,20 @@
 //! Chromium with the new content size — a compositor configure, never
 //! a CDP call.
 //!
+//! ## The frame era (G6): the rect is surface-relative
+//!
+//! The Browser window's output position above is its CLIENT origin:
+//! the space element location IS the client rect, and the server-side
+//! frame is drawn by expanding OUTWARD from it (see
+//! [`GenesisState::frame_rect`]). The adopted rect is therefore
+//! surface-relative — it lands at the client origin + rect, and the
+//! 41 px title bar sits above the rect without shifting it (see
+//! [`GenesisState::adopted_location`], which expresses the mapping
+//! through the frame rect). The frame offset must never be added to
+//! the element location: frame origin + offset + rect == element
+//! location + rect, so adding it again would double-count it and
+//! land the adopted window 41 px low.
+//!
 //! ## Focus
 //!
 //! The adopted toplevel is never activated as a standalone window.
@@ -89,7 +103,10 @@ use smithay::{
 };
 
 use crate::{
-    marker, runtime_bridge::SessionId, server::GenesisState, surface_registry::SurfaceRecord,
+    marker,
+    runtime_bridge::SessionId,
+    server::{GenesisState, FRAME_BORDER_WIDTH, FRAME_TOP_INSET},
+    surface_registry::SurfaceRecord,
 };
 
 /// A content rect in Browser-window-local coordinates.
@@ -165,6 +182,17 @@ pub type AdoptionError = &'static str;
 /// The size an adoption rect must fit inside for a Browser window:
 /// the larger of the window's last committed geometry and the size
 /// the compositor last configured for it.
+///
+/// `window.geometry().size` is the CLIENT (content) size: Smithay
+/// reports the client-set geometry, never the frame-inclusive size —
+/// the frame is drawn OUTSIDE the client surface, so the content
+/// size needs no inset subtracted from it. A rect that fits the
+/// client size fits the content area exactly; validating against
+/// the client size minus the frame insets — (798, 458) for an
+/// 800x500 Browser — would wrongly reject the standard rect
+/// (0, 152, 800, 348), which ends exactly at the content edge.
+/// That subtraction is the double-count: the insets are already
+/// outside the size being compared against.
 ///
 /// The committed geometry updates only in `Window::on_commit`, so
 /// during an interactive resize drag it still names the PREVIOUS
@@ -263,6 +291,27 @@ impl GenesisState {
             .cloned()
     }
 
+    /// The Browser window's CLIENT location in global compositor
+    /// (logical) coordinates, expressed through its frame rect.
+    ///
+    /// The space element location IS the client rect: the frame is
+    /// drawn by expanding outward from it — `frame_rect` reaches
+    /// the frame origin by subtracting the (1, 41) insets — so the
+    /// client location is the frame origin PLUS the frame insets
+    /// (`FRAME_BORDER_WIDTH`, `FRAME_TOP_INSET`). It is never the
+    /// frame origin itself, and never the element location plus the
+    /// insets again: frame origin + offset + rect == element
+    /// location + rect, and adding the offset to the element
+    /// location would double-count it. `None` when the Browser
+    /// window is not mapped.
+    fn browser_client_location(&self, window: &Window) -> Option<Point<i32, Logical>> {
+        let frame = self.frame_rect(window)?;
+        Some(Point::from((
+            frame.loc.x + FRAME_BORDER_WIDTH,
+            frame.loc.y + FRAME_TOP_INSET,
+        )))
+    }
+
     /// The adopted element's position in global compositor (logical)
     /// coordinates: the Browser window's output position plus the
     /// rect origin. `None` when the Browser window is not mapped.
@@ -274,9 +323,14 @@ impl GenesisState {
     /// `set_window_geometry` rect lands at. The surface tree itself
     /// is positioned by its buffer origin — see
     /// [`Self::adopted_buffer_origin`].
+    ///
+    /// The output position is the CLIENT origin, reached through
+    /// the frame rect ([`Self::browser_client_location`]): the
+    /// adopted rect is surface-relative, so the 41 px title bar
+    /// sits above the rect and never shifts it.
     pub fn adopted_location(&self, adoption: &Adoption) -> Option<Point<i32, Logical>> {
         let browser = self.registry.get(adoption.browser_surface_id)?;
-        let location = self.space.element_location(&browser.window)?;
+        let location = self.browser_client_location(&browser.window)?;
         Some(Point::from((
             location.x + adoption.rect.x,
             location.y + adoption.rect.y,
@@ -317,9 +371,13 @@ impl GenesisState {
 
     /// The adopted element's clip rect in global compositor (logical)
     /// coordinates. `None` when the Browser window is not mapped.
+    /// The rect is surface-relative: it lands at the Browser
+    /// window's CLIENT origin plus the rect (see
+    /// [`Self::browser_client_location`]) — the frame origin plus
+    /// the rect would put it 41 px too high, under the title bar.
     pub fn adopted_global_rect(&self, adoption: &Adoption) -> Option<Rectangle<i32, Logical>> {
         let browser = self.registry.get(adoption.browser_surface_id)?;
-        let location = self.space.element_location(&browser.window)?;
+        let location = self.browser_client_location(&browser.window)?;
         Some(adoption.rect.global(location))
     }
 
@@ -699,6 +757,7 @@ impl GenesisState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::frame_rect_for_client;
 
     #[test]
     fn rect_fits_inside_window() {
@@ -800,5 +859,62 @@ mod tests {
                 h: 1
             }
         );
+    }
+
+    #[test]
+    fn frame_rect_offset_recovers_client_location() {
+        // The frame-era pinning identity: frame origin + frame
+        // insets == the space element (client) location. The first
+        // cascaded window's client rect (1, 41, 800, 500) expands
+        // to the frame (0, 0, 802, 542); adding the (1, 41) insets
+        // back recovers the client origin exactly — this is the
+        // expression `adopted_location` / `adopted_global_rect`
+        // compute through `browser_client_location`, and it must
+        // stay numerically identical to element location + rect.
+        let client = Rectangle::new(Point::from((1, 41)), Size::from((800, 500)));
+        let frame = frame_rect_for_client(client);
+        assert_eq!(frame.loc, Point::from((0, 0)));
+        assert_eq!(frame.size, Size::from((802, 542)));
+        let recovered = Point::from((
+            frame.loc.x + FRAME_BORDER_WIDTH,
+            frame.loc.y + FRAME_TOP_INSET,
+        ));
+        assert_eq!(recovered, client.loc);
+        // The adopted rect lands at client origin + rect, not
+        // frame origin + rect: the 41 px title bar sits above the
+        // rect and does not shift it.
+        let rect = ContentRect {
+            x: 0,
+            y: 152,
+            w: 800,
+            h: 348,
+        };
+        assert_eq!(
+            rect.global(recovered),
+            Rectangle::new(Point::from((1, 193)), Size::from((800, 348)))
+        );
+        assert_eq!(
+            rect.global(recovered).loc,
+            Point::from((client.loc.x + rect.x, client.loc.y + rect.y))
+        );
+        assert_ne!(rect.global(frame.loc).loc, rect.global(recovered).loc);
+    }
+
+    #[test]
+    fn rect_fits_client_size_not_inset_subtracted_size() {
+        // `effective_browser_size` IS the content size: the frame
+        // is outside the client surface, so `fits_in` compares
+        // against the plain client size. The standard rect ends
+        // exactly at the content edge; the frame-insets-subtracted
+        // size (798, 458) would reject it — that subtraction is
+        // the double-count, not a bound.
+        let rect = ContentRect {
+            x: 0,
+            y: 152,
+            w: 800,
+            h: 348,
+        };
+        assert!(rect.fits_in((800, 500)));
+        assert!(!rect.fits_in((798, 458)));
     }
 }

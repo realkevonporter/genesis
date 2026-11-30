@@ -86,6 +86,25 @@
 #       committed max configured), real Chromium commits a larger
 #       size, and a capture proves the page grew inside the new rect
 #       with nothing outside it and the window unmoved.
+#   R9  frame-corner resize of the ADOPTED Browser (G6): R8 grows the
+#       Browser through the CLIENT-requested resize path (the
+#       stand-in's trigger file asks xdg_toplevel_resize on a press
+#       in the chrome strip) — the press never touches the frame.
+#       R9 presses the frame's bottom-right corner zone (the outer
+#       8 px band of the frame rect) and drags to grow (800x500 ->
+#       1000x640). The compositor's frame-first hit-test must claim
+#       the press — no PTR BUTTON / RESIZE REQUESTED reaches the
+#       Browser stand-in — and start a ResizeGrab for the
+#       BottomRight edge (RESIZE GRAB START marker), the drag must
+#       configure the Browser to the grown size, the bridge resize
+#       for the grown rect must succeed while the Browser's
+#       committed geometry is still 800x500, real Chromium must
+#       commit a larger size, and a capture must prove the page grew
+#       inside the new rect with nothing outside it and the window
+#       unmoved. R9 also pins the frame-offset rect assertion
+#       explicitly: the adopted window lands at the CLIENT (surface)
+#       origin + rect — the 41 px title bar sits above the rect and
+#       does not shift it — NOT at the frame origin + rect.
 #
 # The Chromium window's own frame: with --no-sandbox Chromium shows
 # an infobar (white, ~35 px tall) between its titlebar and the page,
@@ -113,7 +132,7 @@
 # it; under this nested backend Chromium may render through SHM or
 # llvmpipe — the pixels are the proof here, not the buffer type),
 # drag/focus/close behaviour with the real client — except the R8
-# grow-resize drag, which this check proves with real Chromium
+# grow-resize drag and the R9 frame-corner resize drag, which this check proves with real Chromium
 # (adoption-check proves the rest with the stand-in; the GF65 gate
 # proves them with the real Browser + Chromium), the DRM backend's pixels (no DRM device
 # in CI — proven downstream by the QMP screendump oracle in the
@@ -171,6 +190,11 @@ RECT_X=0; RECT_Y=152; RECT_W=800; RECT_H=348
 # Grow-resize sizes (R8): the Browser grows 800x500 -> 900x580 and
 # the adopted rect grows 600x348 -> 900x428.
 GROW_W=900; GROW_H=580; GROW_RECT_W=900; GROW_RECT_H=428
+# Frame-corner resize sizes (R9): the Browser grows 800x500 ->
+# 1000x640 and the adopted rect grows 800x348 -> 1000x488. The
+# R9 sizes are deliberately distinct from R8's, so the grown
+# configure line (1000x640) is unique to R9 in the Browser log.
+R9_W=1000; R9_H=640; R9_RECT_W=1000; R9_RECT_H=488
 RESIZED_W=600
 OUT_W=1280; OUT_H=800
 # The page's solid colour, and the scene's other known colours.
@@ -1468,6 +1492,203 @@ fi
 bridge_req "{\"v\": 1, \"op\": \"resize\", \"session\": \"$BROWSER_SESSION\", \"rect\": {\"x\": $RECT_X, \"y\": $RECT_Y, \"w\": $RECT_W, \"h\": $RECT_H}}" >/dev/null 2>&1 || true
 fi
 
+# --- R9: frame-corner resize of the adopted Browser (G6) ----------------------
+# R8 grows the Browser through the CLIENT-requested resize path: the
+# stand-in's trigger file asks xdg_toplevel_resize on a press in the
+# chrome strip, so the press never touches the frame. R9 is the
+# genuinely new coverage: press the frame's bottom-right corner zone
+# and drag to grow. The compositor's frame-first hit-test must claim
+# the press (no PTR BUTTON / RESIZE REQUESTED reaches the Browser
+# stand-in — the press never reaches either client) and start a
+# ResizeGrab for the BottomRight edge; the drag configures the
+# Browser to the grown size; the bridge resize for the grown rect
+# must succeed while the Browser's committed geometry is still
+# 800x500; real Chromium must commit a larger size; and a capture
+# must prove the page grew inside the new rect with nothing outside
+# it and the window unmoved. R9 also pins the frame-offset rect
+# assertion explicitly (see the capture section): the adopted window
+# lands at the CLIENT origin + rect, not the frame origin + rect.
+# Gated on R1/R2 (the rect origin + Chromium commit baseline) and on
+# the pointer-shift calibration: the corner zone is only 8 px, so
+# the aim must add the calibration shift, as in R6/R7.
+if [ "$R2_OK" != 1 ] || [ "$R1_OK" != 1 ] || [ "$CAL_OK" != 1 ]; then
+    ledger_fail "R9" "blocked: R1/R2/calibration did not establish the rect origin, the Chromium baseline, or the pointer shift"
+else
+R9_OK=1
+# The frame rect at R9 start: the Browser client is (ORIGIN_X,
+# ORIGIN_Y) 800x500 (committed — the stand-in never commits the
+# R8 grow), so the frame is (ORIGIN_X-1, ORIGIN_Y-41, 802, 542)
+# and its bottom-right corner zone is the outer 8 px band:
+# x in [ORIGIN_X+793, ORIGIN_X+801), y in [ORIGIN_Y+493,
+# ORIGIN_Y+501). Press (ORIGIN_X+797, ORIGIN_Y+497) — inside the
+# zone, clear of the title-bar button zone and of the content.
+R9_PRESS_X=$((ORIGIN_X + 797)); R9_PRESS_Y=$((ORIGIN_Y + 497))
+R9_DX=200; R9_DY=140
+# Baseline: the red count and Chromium's committed size before the
+# drag, so the growth assertions compare against the R8-restored
+# rect (800x348), not against R2's narrowed rect.
+R9_COUNT_BEFORE=""
+if capture_png; then
+    R9_BASE_SCAN="$(pngcheck "$CAPTURE_PNG" scan $PAGE_R $PAGE_G $PAGE_B $PAGE_TOL 0 0 $OUT_W $OUT_H)"
+    R9_COUNT_BEFORE="$(scan_value "$R9_BASE_SCAN" count)"
+    echo "real-chromium-adoption-check: R9: baseline red count=$R9_COUNT_BEFORE (rect 800x348)"
+    [ "${R9_COUNT_BEFORE:-0}" -gt 100000 ] 2>/dev/null \
+        || { R9_OK=0; echo "real-chromium-adoption-check: R9: baseline red count $R9_COUNT_BEFORE is not above 100000 — the adopted page is not where R8 left it" >&2; }
+else
+    R9_OK=0
+    echo "real-chromium-adoption-check: R9: baseline capture failed" >&2
+fi
+R9_BEFORE_SIZE="$(grep "SURFACE COMMITTED id=$CHROMIUM_SURFACE " "$COMPOSITOR_LOG" 2>/dev/null | tail -1 | grep -o "size=[0-9]*x[0-9]*" | cut -d= -f2)"
+# Settle: Chromium's commit for R8's restore configure (800x348)
+# may still be in flight when the baseline capture returns — read
+# again after 2 s so the baseline is the settled size, not a stale
+# R8-drag size a late restore commit would then "change" without
+# any real growth.
+sleep 2
+R9_BEFORE_SIZE="$(grep "SURFACE COMMITTED id=$CHROMIUM_SURFACE " "$COMPOSITOR_LOG" 2>/dev/null | tail -1 | grep -o "size=[0-9]*x[0-9]*" | cut -d= -f2)"
+[ -n "$R9_BEFORE_SIZE" ] \
+    || { R9_OK=0; echo "real-chromium-adoption-check: R9: no committed size for the Chromium surface before the drag" >&2; }
+echo "real-chromium-adoption-check: R9: chromium committed size before the drag=${R9_BEFORE_SIZE:-unknown}"
+# Counts before the press: the ResizeGrab marker must be NEW (R8's
+# client-requested resize already logged one), and the press must
+# not reach the Browser stand-in at all.
+R9_GRABS_BEFORE="$(log_count "$COMPOSITOR_LOG" "RESIZE GRAB START")"
+R9_PTRBTN_BEFORE="$(log_count "$BROWSER_LOG" "PTR BUTTON")"
+R9_RESREQ_BEFORE="$(log_count "$BROWSER_LOG" "RESIZE REQUESTED")"
+if [ "$R9_OK" = 1 ]; then
+    # The aim adds the calibration shift, as in R6/R7; the press
+    # point itself stays in compositor (output) coordinates.
+    ptr_move $((R9_PRESS_X + SHIFT_X)) $((R9_PRESS_Y + SHIFT_Y)); sleep 0.3
+    xdotool mousedown 1; sleep 0.3
+    for step in 1 2 3 4 5; do
+        ptr_move $((R9_PRESS_X + SHIFT_X + R9_DX * step / 5)) $((R9_PRESS_Y + SHIFT_Y + R9_DY * step / 5)); sleep 0.2
+    done
+    R9_DEADLINE=$((SECONDS + TIMEOUT))
+    while [ "$SECONDS" -lt "$R9_DEADLINE" ]; do
+        grep -q "M1CLIENT toplevel configure size=${R9_W}x${R9_H}" "$BROWSER_LOG" 2>/dev/null && break
+        sleep 0.2
+    done
+    grep -q "M1CLIENT toplevel configure size=${R9_W}x${R9_H}" "$BROWSER_LOG" 2>/dev/null \
+        || { R9_OK=0; echo "real-chromium-adoption-check: R9: the frame-corner drag never configured the Browser to ${R9_W}x${R9_H}" >&2; }
+fi
+# Release the grab however the drag went — the adopted rect must
+# already be the grown size; no further input follows.
+xdotool mouseup 1; sleep 0.3
+if [ "$R9_OK" = 1 ]; then
+    R9_GRABS_AFTER="$(log_count "$COMPOSITOR_LOG" "RESIZE GRAB START")"
+    [ "${R9_GRABS_AFTER:-0}" -gt "${R9_GRABS_BEFORE:-0}" ] 2>/dev/null \
+        || { R9_OK=0; echo "real-chromium-adoption-check: R9: no new RESIZE GRAB START marker after the frame-corner press (before=$R9_GRABS_BEFORE after=$R9_GRABS_AFTER)" >&2; }
+    R9_GRAB_LAST="$(log_last "$COMPOSITOR_LOG" "RESIZE GRAB START")"
+    echo "$R9_GRAB_LAST" | grep -q "edges=BottomRight" \
+        || { R9_OK=0; echo "real-chromium-adoption-check: R9: latest RESIZE GRAB START is not a BottomRight grab: $R9_GRAB_LAST" >&2; }
+    echo "real-chromium-adoption-check: R9: latest resize grab: $R9_GRAB_LAST"
+    # The frame claimed the press: the Browser stand-in saw no
+    # button and issued no client resize request of its own.
+    R9_PTRBTN_AFTER="$(log_count "$BROWSER_LOG" "PTR BUTTON")"
+    R9_RESREQ_AFTER="$(log_count "$BROWSER_LOG" "RESIZE REQUESTED")"
+    [ "${R9_PTRBTN_AFTER:-0}" = "${R9_PTRBTN_BEFORE:-0}" ] 2>/dev/null \
+        || { R9_OK=0; echo "real-chromium-adoption-check: R9: the frame-corner press reached the Browser client (PTR BUTTON before=$R9_PTRBTN_BEFORE after=$R9_PTRBTN_AFTER) — the frame did not claim it" >&2; }
+    [ "${R9_RESREQ_AFTER:-0}" = "${R9_RESREQ_BEFORE:-0}" ] 2>/dev/null \
+        || { R9_OK=0; echo "real-chromium-adoption-check: R9: the Browser stand-in issued a resize request of its own (RESIZE REQUESTED before=$R9_RESREQ_BEFORE after=$R9_RESREQ_AFTER) — the corner press took the client path, not the frame path" >&2; }
+fi
+if [ "$R9_OK" = 1 ]; then
+    R9_RESIZE_REPLY="$(bridge_req "{\"v\": 1, \"op\": \"resize\", \"session\": \"$BROWSER_SESSION\", \"rect\": {\"x\": $RECT_X, \"y\": $RECT_Y, \"w\": $R9_RECT_W, \"h\": $R9_RECT_H}}")" || R9_RESIZE_REPLY=""
+    echo "$R9_RESIZE_REPLY" | grep -q '"ok": *true' \
+        || { R9_OK=0; echo "real-chromium-adoption-check: R9: resize to the grown rect not ok: $R9_RESIZE_REPLY" >&2; }
+    grep -q "ADOPTION RESIZED session=$BROWSER_SESSION size=${R9_RECT_W}x${R9_RECT_H} rect=$RECT_X,$RECT_Y,$R9_RECT_W,$R9_RECT_H" "$COMPOSITOR_LOG" \
+        || { R9_OK=0; echo "real-chromium-adoption-check: R9: ADOPTION RESIZED marker missing for the grown rect" >&2; }
+fi
+if [ "$R9_OK" = 1 ]; then
+    R9_COMMITTED=0
+    R9_DEADLINE=$((SECONDS + RESIZE_TIMEOUT))
+    while [ "$SECONDS" -lt "$R9_DEADLINE" ]; do
+        R9_LAST="$(grep "SURFACE COMMITTED id=$CHROMIUM_SURFACE " "$COMPOSITOR_LOG" 2>/dev/null | tail -1 | grep -o "size=[0-9]*x[0-9]*" | cut -d= -f2)"
+        if [ -n "$R9_LAST" ] && [ "$R9_LAST" != "$R9_BEFORE_SIZE" ]; then R9_COMMITTED=1; break; fi
+        sleep 0.5
+    done
+    if [ "$R9_COMMITTED" != 1 ]; then
+        R9_OK=0
+        echo "real-chromium-adoption-check: R9: Chromium never committed a new size after the grown resize" >&2
+    else
+        R9_SIZE="$(grep "SURFACE COMMITTED id=$CHROMIUM_SURFACE " "$COMPOSITOR_LOG" | tail -1 | grep -o "size=[0-9]*x[0-9]*" | cut -d= -f2)"
+        R9_W_COMMITTED="$(echo "$R9_SIZE" | cut -dx -f1)"; R9_H_COMMITTED="$(echo "$R9_SIZE" | cut -dx -f2)"
+        R9_BW="$(echo "$R9_BEFORE_SIZE" | cut -dx -f1)"; R9_BH="$(echo "$R9_BEFORE_SIZE" | cut -dx -f2)"
+        echo "real-chromium-adoption-check: R9: chromium committed size=${R9_SIZE} (before ${R9_BEFORE_SIZE})"
+        [ "$R9_SIZE" != "$R9_BEFORE_SIZE" ] \
+            || { R9_OK=0; echo "real-chromium-adoption-check: R9: committed size did not change after the grown resize" >&2; }
+        # As in R8: the committed size is Chromium's
+        # set_window_geometry, which excludes its own shadow/frame
+        # insets — it is NOT the configure size — so assert only
+        # that it GREW from the pre-drag size, never that it equals
+        # the rect: the capture below is the proof of the rendered
+        # size.
+        { [ "${R9_W_COMMITTED:-0}" -gt "${R9_BW:-0}" ] && [ "${R9_H_COMMITTED:-0}" -ge "${R9_BH:-0}" ]; } 2>/dev/null \
+            || { R9_OK=0; echo "real-chromium-adoption-check: R9: committed size $R9_SIZE did not grow from the pre-drag $R9_BEFORE_SIZE" >&2; }
+    fi
+fi
+sleep 2
+if [ "$R9_OK" = 1 ]; then
+    if capture_png; then
+        R9_SCAN="$(pngcheck "$CAPTURE_PNG" scan $PAGE_R $PAGE_G $PAGE_B $PAGE_TOL $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $R9_RECT_W $R9_RECT_H)"
+        R9_COUNT="$(scan_value "$R9_SCAN" count)"
+        R9_OUTSIDE="$(scan_value "$R9_SCAN" outside)"
+        R9_BBOX="$(scan_bbox "$R9_SCAN")"
+        R9_GRAY="$(pngcheck "$CAPTURE_PNG" scan $TITLEBAR_R $TITLEBAR_G $TITLEBAR_B $TITLEBAR_TOL $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $R9_RECT_W $R9_RECT_H)"
+        R9_GRAY_OUTSIDE="$(scan_value "$R9_GRAY" outside)"
+        R9_GRAY_BBOX="$(scan_bbox "$R9_GRAY")"
+        R9_WHITE="$(pngcheck "$CAPTURE_PNG" scan $INFOBAR_R $INFOBAR_G $INFOBAR_B 0 $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $R9_RECT_W $R9_RECT_H)"
+        R9_WHITE_OUTSIDE="$(scan_value "$R9_WHITE" outside)"
+        R9_WHITE_BBOX="$(scan_bbox "$R9_WHITE")"
+        echo "real-chromium-adoption-check: R9: red count=$R9_COUNT (before=$R9_COUNT_BEFORE) outside=$R9_OUTSIDE bbox=$R9_BBOX"
+        # The page grew: red count above the pre-drag baseline and
+        # large, nothing red/titlebar/infobar outside the grown
+        # rect, and the grown area (x 950, beyond the old 800
+        # width) is red.
+        { [ "${R9_COUNT:-0}" -gt "${R9_COUNT_BEFORE:-0}" ] && [ "${R9_COUNT:-0}" -gt 100000 ]; } 2>/dev/null \
+            || { R9_OK=0; echo "real-chromium-adoption-check: R9: red count $R9_COUNT is not above the pre-drag $R9_COUNT_BEFORE and above 100000" >&2; }
+        [ "${R9_OUTSIDE:-1}" = "0" ] 2>/dev/null \
+            || { R9_OK=0; echo "real-chromium-adoption-check: R9: $R9_OUTSIDE red pixels outside the grown rect" >&2; }
+        [ "${R9_GRAY_OUTSIDE:-1}" = "0" ] 2>/dev/null \
+            || { R9_OK=0; echo "real-chromium-adoption-check: R9: $R9_GRAY_OUTSIDE titlebar pixels outside the grown rect" >&2; }
+        [ "${R9_WHITE_OUTSIDE:-1}" = "0" ] 2>/dev/null \
+            || { R9_OK=0; echo "real-chromium-adoption-check: R9: $R9_WHITE_OUTSIDE infobar pixels outside the grown rect" >&2; }
+        R9_MINX=""; R9_MINY=""
+        for B in "$R9_BBOX" "$R9_GRAY_BBOX" "$R9_WHITE_BBOX"; do
+            BX="$(bbox_field "$B" 1)"; BY="$(bbox_field "$B" 2)"
+            [ -n "$BX" ] || continue
+            [ -z "$R9_MINX" ] || [ "$BX" -lt "$R9_MINX" ] && R9_MINX="$BX"
+            [ -z "$R9_MINY" ] || [ "$BY" -lt "$R9_MINY" ] && R9_MINY="$BY"
+        done
+        echo "real-chromium-adoption-check: R9: window union-min=($R9_MINX,$R9_MINY) rect origin=($((ORIGIN_X + RECT_X)),$((ORIGIN_Y + RECT_Y)))"
+        { within_tol "${R9_MINX:-9999}" $((ORIGIN_X + RECT_X)) 2 && within_tol "${R9_MINY:-9999}" $((ORIGIN_Y + RECT_Y)) 2; } \
+            || { R9_OK=0; echo "real-chromium-adoption-check: R9: window moved on the grown resize (union-min ($R9_MINX,$R9_MINY))" >&2; }
+        # The frame-offset rect assertion: the window starts at the
+        # CLIENT origin + rect, not the frame origin + rect. The
+        # frame origin is (ORIGIN_X-1, ORIGIN_Y-41) — the 1 px
+        # border and the 41 px title bar above the client — so the
+        # union-min minus the rect origin must be (1, 41), not
+        # (0, 0): the title bar sits above the rect and does not
+        # shift it.
+        R9_OFF_X=$((${R9_MINX:-9999} - RECT_X)); R9_OFF_Y=$((${R9_MINY:-9999} - RECT_Y))
+        echo "real-chromium-adoption-check: R9: union-min minus rect origin=($R9_OFF_X,$R9_OFF_Y), want the client-origin offset (1,41), not the frame-origin offset (0,0)"
+        { within_tol "${R9_OFF_X:-9999}" 1 2 && within_tol "${R9_OFF_Y:-9999}" 41 2; } \
+            || { R9_OK=0; echo "real-chromium-adoption-check: R9: window does not land at the client origin + rect (offset ($R9_OFF_X,$R9_OFF_Y), want (1,41) ±2)" >&2; }
+        pngcheck "$CAPTURE_PNG" pixel-near $((ORIGIN_X + 950)) $((ORIGIN_Y + 326)) $PAGE_R $PAGE_G $PAGE_B $PAGE_TOL \
+            || { R9_OK=0; echo "real-chromium-adoption-check: R9: grown area (x 950) is not red" >&2; }
+        pngcheck "$CAPTURE_PNG" pixel-near $((ORIGIN_X + 300)) $((ORIGIN_Y + 326)) $PAGE_R $PAGE_G $PAGE_B $PAGE_TOL \
+            || { R9_OK=0; echo "real-chromium-adoption-check: R9: kept half of the rect is not red" >&2; }
+    else
+        R9_OK=0
+        echo "real-chromium-adoption-check: R9: capture after the grown resize failed" >&2
+    fi
+fi
+if [ "$R9_OK" = 1 ]; then
+    ledger_pass "R9 frame-corner resize: BottomRight ResizeGrab from the frame corner (no press reached the client), Browser configured to ${R9_W}x${R9_H} while committed stayed 800x500, bridge resize to the grown rect accepted ($R9_SIZE committed), page grew inside the new rect, window unmoved at the client origin + rect (offset (1,41), not the frame origin)"
+else
+    ledger_fail "R9" "see failures above"
+fi
+fi
+
 # --- R3: Chromium death empties the content area -------------------------------
 R3_OK=1
 kill -TERM "$CHROMIUM_PID" 2>/dev/null || R3_OK=0
@@ -1538,4 +1759,4 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "real-chromium-adoption-check: FAIL — $FAIL_COUNT case(s) failed" >&2
     exit 1
 fi
-echo "real-chromium-adoption-check: PASS — real Chromium adopted into the Browser rect (pixels inside, clipped, no second window), resized via compositor configure, grown live by a resize drag, cursor image named over the adopted page, pointer accurate within 1 px, scrollbar drag scrolls the page, death empties the content area"
+echo "real-chromium-adoption-check: PASS — real Chromium adopted into the Browser rect (pixels inside, clipped, no second window), resized via compositor configure, grown live by a resize drag, grown live again by a frame-corner resize drag with the window at the client origin + rect, cursor image named over the adopted page, pointer accurate within 1 px, scrollbar drag scrolls the page, death empties the content area"
