@@ -84,11 +84,13 @@ use smithay::{
         wayland_protocols::xdg::shell::server::xdg_toplevel::State as ToplevelState,
         wayland_server::Resource,
     },
-    utils::{Logical, Point, Rectangle},
+    utils::{Logical, Point, Rectangle, Size},
     wayland::seat::WaylandFocus,
 };
 
-use crate::{marker, runtime_bridge::SessionId, server::GenesisState};
+use crate::{
+    marker, runtime_bridge::SessionId, server::GenesisState, surface_registry::SurfaceRecord,
+};
 
 /// A content rect in Browser-window-local coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +122,25 @@ impl ContentRect {
             smithay::utils::Size::from((self.w, self.h)),
         )
     }
+
+    /// Clamp the rect to fit inside a window of the given size,
+    /// keeping the origin where possible. A rect that already fits
+    /// is returned unchanged. Used by the commit-time re-validation
+    /// (see `GenesisState::revalidate_adoptions`): the origin is
+    /// pulled inside only when the window shrank below it, and the
+    /// size is floored at 1 px so the result is still a valid rect.
+    pub fn clamped_to(&self, size: (i32, i32)) -> ContentRect {
+        let mut rect = *self;
+        if rect.x >= size.0 {
+            rect.x = (size.0 - 1).max(0);
+        }
+        if rect.y >= size.1 {
+            rect.y = (size.1 - 1).max(0);
+        }
+        rect.w = (size.0 - rect.x).max(1);
+        rect.h = (size.1 - rect.y).max(1);
+        rect
+    }
 }
 
 /// One adopted Chromium surface inside one Browser window.
@@ -140,6 +161,31 @@ pub struct Adoption {
 /// Adoption failures. The `&'static str` is the exact `error` string
 /// sent on the bridge socket (see `runtime_bridge.rs`).
 pub type AdoptionError = &'static str;
+
+/// The size an adoption rect must fit inside for a Browser window:
+/// the larger of the window's last committed geometry and the size
+/// the compositor last configured for it.
+///
+/// The committed geometry updates only in `Window::on_commit`, so
+/// during an interactive resize drag it still names the PREVIOUS
+/// size while the app already reports the new one — validating
+/// against it alone rejects every growing step with "rect outside
+/// browser window" (and a rejected final step is never retried, so
+/// the WebView freezes at the last accepted size). The configured
+/// size is what the compositor itself last asked for:
+/// `with_pending_state` reads the staged pending state, else the
+/// last sent-but-unacked configure, else the last acked state, so
+/// after a `ResizeGrab` motion configures the window it names the
+/// dragged size even before the client commits it. A rect that fits
+/// the size the compositor itself configured is always legitimate.
+fn effective_browser_size(record: &SurfaceRecord) -> (i32, i32) {
+    let committed = record.window.geometry().size;
+    let configured = record.toplevel.with_pending_state(|state| state.size);
+    match configured {
+        Some(size) => (committed.w.max(size.w), committed.h.max(size.h)),
+        None => (committed.w, committed.h),
+    }
+}
 
 impl GenesisState {
     /// The pid of the Wayland client that owns a surface, from its
@@ -303,7 +349,9 @@ impl GenesisState {
     /// * `"dead chromium pid"` — no live toplevel for the pid, or the
     ///   pid is not alive.
     /// * `"rect outside browser window"` — the rect does not fit
-    ///   inside the Browser window's current size.
+    ///   inside the Browser window's effective size (see
+    ///   [`effective_browser_size`]: the larger of its committed
+    ///   geometry and the size the compositor last configured).
     pub fn adopt(
         &mut self,
         session: &str,
@@ -323,14 +371,14 @@ impl GenesisState {
                 (
                     record.id,
                     record.window.clone(),
-                    record.window.geometry().size,
+                    effective_browser_size(record),
                 )
             })
         else {
             return Err("unknown session");
         };
         let (browser_id, browser_window, browser_size) = browser;
-        if !rect.fits_in((browser_size.w, browser_size.h)) {
+        if !rect.fits_in(browser_size) {
             return Err("rect outside browser window");
         }
         // The Chromium toplevel, matched by pid — never by app_id.
@@ -399,11 +447,11 @@ impl GenesisState {
         let Some(browser_size) = self
             .adoption_for_session(session)
             .and_then(|adoption| self.registry.get(adoption.browser_surface_id))
-            .map(|record| record.window.geometry().size)
+            .map(effective_browser_size)
         else {
             return Err("unknown session");
         };
-        if !rect.fits_in((browser_size.w, browser_size.h)) {
+        if !rect.fits_in(browser_size) {
             return Err("rect outside browser window");
         }
         let adoption = self
@@ -437,12 +485,12 @@ impl GenesisState {
             .and_then(|(browser_id, chromium_id)| {
                 self.registry
                     .get(browser_id)
-                    .map(|record| (record.window.geometry().size, chromium_id))
+                    .map(|record| (effective_browser_size(record), chromium_id))
             })
         else {
             return Err("unknown session");
         };
-        if !rect.fits_in((browser_size.w, browser_size.h)) {
+        if !rect.fits_in(browser_size) {
             return Err("rect outside browser window");
         }
         let adoption = self
@@ -473,6 +521,66 @@ impl GenesisState {
             rect.h
         );
         Ok(())
+    }
+
+    /// Re-validate every adoption rect against its Browser window's
+    /// EFFECTIVE size (see [`effective_browser_size`]) and clamp any
+    /// rect that no longer fits, configuring Chromium to the clamped
+    /// size. Called on every commit (see `server.rs`).
+    ///
+    /// A rect can outgrow the effective size only when the
+    /// compositor last configured the Browser SMALLER than the rect
+    /// — e.g. the window was dragged smaller after a grow step was
+    /// accepted, so the grow configure is superseded. The clamp runs
+    /// on commit, when the smaller size is real (the client committed
+    /// it), and the effective-size guard is what keeps it from firing
+    /// while a grow is still in flight: a stale old-size commit
+    /// during a grow drag still sees the larger configured size, so
+    /// the rect is left alone. A client that never commits anything
+    /// at all leaves no commit for this to run on — that residual
+    /// (an oversized rect outliving a hung window) is accepted: the
+    /// window is frozen anyway, and the adoption is dropped if the
+    /// client dies (see [`Self::reconcile_adoptions`]).
+    pub fn revalidate_adoptions(&mut self) {
+        for adoption in self.adoptions.clone() {
+            let (effective, chromium) = match self.registry.get(adoption.browser_surface_id) {
+                Some(record) => (
+                    effective_browser_size(record),
+                    self.registry
+                        .get(adoption.chromium_surface_id)
+                        .map(|record| record.toplevel.clone()),
+                ),
+                None => continue,
+            };
+            if adoption.rect.fits_in(effective) {
+                continue;
+            }
+            let Some(chromium) = chromium else {
+                continue;
+            };
+            let rect = adoption.rect.clamped_to(effective);
+            let stored = self
+                .adoptions
+                .iter_mut()
+                .find(|stored| stored.browser_session == adoption.browser_session)
+                .expect("adoption checked above");
+            stored.rect = rect;
+            chromium.with_pending_state(|state| {
+                state.size = Some(Size::from((rect.w, rect.h)));
+            });
+            chromium.send_configure();
+            self.needs_redraw = true;
+            marker!(
+                "ADOPTION CLAMPED session={} size={}x{} rect={},{},{},{}",
+                adoption.browser_session,
+                rect.w,
+                rect.h,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h
+            );
+        }
     }
 
     /// Drop an adoption record. The Chromium window returns to
@@ -650,5 +758,47 @@ mod tests {
         let global = rect.global(Point::from((48, 48)));
         assert_eq!((global.loc.x, global.loc.y), (48, 200));
         assert_eq!((global.size.w, global.size.h), (800, 148));
+    }
+
+    #[test]
+    fn rect_clamped_to_smaller_window() {
+        // A rect that already fits is returned unchanged.
+        let rect = ContentRect {
+            x: 0,
+            y: 152,
+            w: 800,
+            h: 348,
+        };
+        assert_eq!(rect.clamped_to((800, 500)), rect);
+        // A window dragged smaller clamps the size, keeping the origin.
+        assert_eq!(
+            rect.clamped_to((700, 500)),
+            ContentRect {
+                x: 0,
+                y: 152,
+                w: 700,
+                h: 348
+            }
+        );
+        assert_eq!(
+            rect.clamped_to((800, 400)),
+            ContentRect {
+                x: 0,
+                y: 152,
+                w: 800,
+                h: 248
+            }
+        );
+        // An origin past the shrunken edge is pulled inside, and the
+        // size is floored at 1 px so the result stays a valid rect.
+        assert_eq!(
+            rect.clamped_to((800, 100)),
+            ContentRect {
+                x: 0,
+                y: 99,
+                w: 800,
+                h: 1
+            }
+        );
     }
 }

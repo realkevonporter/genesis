@@ -53,6 +53,14 @@
 #   A15 Runtime death -> degraded: dropping the Runtime bridge
 #       connection refuses new adoptions, the scene keeps presenting
 #   A16 clean shutdown, no orphans
+#   A17 grow-resize drag (Bug 2): an interactive resize drag that
+#       runs after A8 on the first Chromium (independent of A12/A13);
+#       GROWS the Browser window grows the adopted rect live — the
+#       bridge resize op for the new size must succeed while the
+#       Browser's committed geometry is still the old size (the fix
+#       validates against the EFFECTIVE size: committed max
+#       configured), and the new rect centre must hit the adopted
+#       surface after release with no further input.
 #
 # What this check proves: adoption function + routing, not fps and not
 # pixel-perfect clipping. Clipping is proven by hit-test (probes just
@@ -162,10 +170,17 @@ SOCKET_NAME="sevyn-adoption-test"
 BROWSER_W=800; BROWSER_H=500; CHROME_H=152
 RECT_X=0; RECT_Y=152; RECT_W=800; RECT_H=348
 OUT_W=1280; OUT_H=800
+# Grow-resize sizes (A17): the Browser grows 800x500 -> 900x580 and
+# the adopted rect grows 800x348 -> 900x428.
+GROW_W=900; GROW_H=580; GROW_RECT_W=900; GROW_RECT_H=428
 
 WORK="$(mktemp -d /tmp/sevyn-adoption-check.XXXXXX)"
 RUNTIME_DIR="$WORK/run"
 mkdir -p "$RUNTIME_DIR"
+# The Bug 2 resize trigger (test-client.c): the flag file whose
+# existence arms a resize request on the Browser stand-in's next
+# left-button press. Nested: a host path; standalone: a guest path.
+if [ "$BACKEND" = "nested" ]; then RESIZE_TRIGGER="$WORK/resize-trigger"; else RESIZE_TRIGGER="/tmp/resize-trigger"; fi
 COMPOSITOR_LOG="$WORK/compositor.log"
 COMPOSITOR_ERR="$WORK/compositor.err"
 BRIDGE_IN="$WORK/bridge-in.txt"
@@ -533,17 +548,31 @@ ptr_move() {
 ptr_click() {
     if [ "$BACKEND" = "nested" ]; then xdotool click 1; else qmp click; fi
 }
+# ptr_down / ptr_up: press-and-hold the left button (an interactive
+# drag), split so pointer moves can happen in between. Nested is
+# xdotool; standalone is the matching qmp.py press/release.
+ptr_down() {
+    if [ "$BACKEND" = "nested" ]; then xdotool mousedown 1; else qmp down; fi
+}
+ptr_up() {
+    if [ "$BACKEND" = "nested" ]; then xdotool mouseup 1; else qmp up; fi
+}
 key_press() {
     if [ "$BACKEND" = "nested" ]; then xdotool key "$1"; else qmp sendkey "$1"; fi
 }
 # start_client <mode> <log-basename> <pid-basename> [extra-env...]:
 # launch one test-client instance; its pid lands in $WORK/<pid> (nested)
-# or /tmp/<pid> in the guest (standalone).
+# or /tmp/<pid> in the guest (standalone). The extra env assignments
+# MUST go through `env`: assignment words produced by a `"$@"`
+# expansion are not re-scanned as assignments, so without `env` the
+# first extra assignment would be executed as the command name
+# (Bug 2: the Browser stand-in never started — "No such file or
+# directory" — and A1 failed on BROWSER READY).
 start_client() {
     local mode="$1" log="$2" pidfile="$3"; shift 3
     if [ "$BACKEND" = "nested" ]; then
         rm -f "$WORK/$log"
-        WAYLAND_DISPLAY="$SOCKET_NAME" SEVYN_CLIENT_MODE="$mode" \
+        env WAYLAND_DISPLAY="$SOCKET_NAME" SEVYN_CLIENT_MODE="$mode" \
             SEVYN_CLIENT_LOG="$WORK/$log" "$@" \
             "$WORK/sevyn-test-client" >"$WORK/$log.stdout" 2>&1 &
         echo $! > "$WORK/$pidfile"
@@ -759,6 +788,12 @@ elif cmd == "abs":
 elif cmd == "click":
     execute({"execute": "input-send-event", "arguments": {"events": [
         {"type": "btn", "data": {"button": "left", "down": True}}]}})
+    execute({"execute": "input-send-event", "arguments": {"events": [
+        {"type": "btn", "data": {"button": "left", "down": False}}]}})
+elif cmd == "down":
+    execute({"execute": "input-send-event", "arguments": {"events": [
+        {"type": "btn", "data": {"button": "left", "down": True}}]}})
+elif cmd == "up":
     execute({"execute": "input-send-event", "arguments": {"events": [
         {"type": "btn", "data": {"button": "left", "down": False}}]}})
 else:
@@ -1066,7 +1101,7 @@ if [ "$BACKEND" = "nested" ]; then setup_nested; else setup_standalone; fi
 echo "adoption-check: backend=$BACKEND compositor READY, bridge Runtime connected"
 
 # --- A1: clients up -------------------------------------------------------------
-start_client browser "$BROWSER_LOG_NAME" browser.pid
+start_client browser "$BROWSER_LOG_NAME" browser.pid SEVYN_TEST_CLIENT_RESIZE_TRIGGER="$RESIZE_TRIGGER" SEVYN_TEST_CLIENT_RESIZE_EDGE=bottom_right
 start_client chromium "$CHROMIUM_LOG_NAME" chromium.pid
 wait_log "$BROWSER_LOG_NAME" "BROWSER READY" "Browser READY" \
     || fail "Browser stand-in never became READY"
@@ -1340,6 +1375,90 @@ if [ "$ADOPT_OK" = 1 ]; then
     [ "$A8_OK" = 1 ] && record A8 PASS "click content -> adopted focus (keys reach the page); click chrome -> Browser focus (keys reach the app)"
 else
     record A8 NOT-PROVEN "blocked: adopt/geometry failed (A5)"
+fi
+
+# --- A17: grow-resize drag (Bug 2) ---------------------------------------------------
+# An interactive resize drag that GROWS the Browser window must
+# grow the adopted rect live. The press arms the resize request
+# in the Browser stand-in (trigger file); each drag motion
+# configures the Browser to the dragged size, which the stand-in
+# acks but never commits — so when the bridge resize op for the
+# grown rect arrives, the Browser's committed geometry is still
+# 800x500. Under the old validation that op was rejected with
+# "rect outside browser window" and the WebView froze at the old
+# size; the fix validates against the EFFECTIVE size (committed
+# max configured), so it must succeed, and the new rect centre
+# must hit the adopted surface after release with no further
+# input. Runs after A8 (live adoption, first Chromium stand-in)
+# and restores the 800x348 rect before A9, so it does not depend on
+# the A12 death / A13 re-adoption cascade.
+if [ "$ADOPT_OK" != 1 ]; then
+    record A17 NOT-PROVEN "blocked: adopt failed (A4)"
+elif [ -z "${CHROMIUM_SURFACE:-}" ] || ! log_grep "compositor.log" "ADOPTED session=$BROWSER_SESSION browser=$BROWSER_SURFACE chromium=$CHROMIUM_SURFACE"; then
+    record A17 NOT-PROVEN "blocked: no live adoption (A4)"
+else
+    A17_OK=1
+    # Press on the chrome centre: the adopted rect covers the
+    # content area, so a press there would reach Chromium, not
+    # the Browser. The drag grows the window +100,+80 in steps.
+    A17_PRESS_X=$((BROWSER_OX + 400)); A17_PRESS_Y=$((BROWSER_OY + 75))
+    A17_BEFORE_CFG="$(log_count "$BROWSER_LOG_NAME" "M1CLIENT toplevel configure size=${GROW_W}x${GROW_H}")"
+    A17_BEFORE_CFG="${A17_BEFORE_CFG:-0}"
+    A17_BEFORE_RESIZED="$(log_count "$CHROMIUM_LOG_NAME" "CHROMIUM RESIZED ${GROW_RECT_W}x${GROW_RECT_H}")"
+    A17_BEFORE_RESIZED="${A17_BEFORE_RESIZED:-0}"
+    if [ "$BACKEND" = "nested" ]; then touch "$RESIZE_TRIGGER"; else ssh_guest "touch $RESIZE_TRIGGER"; fi
+    ptr_move "$A17_PRESS_X" "$A17_PRESS_Y"; sleep 0.3
+    ptr_down; sleep 0.3
+    if ! wait_log "$BROWSER_LOG_NAME" "RESIZE REQUESTED edge=bottom_right" "Browser resize request"; then
+        record A17 FAIL "the Browser stand-in never requested an interactive resize after the chrome press (no RESIZE REQUESTED; trigger=$RESIZE_TRIGGER)"
+        A17_OK=0
+    fi
+    if [ "$A17_OK" = 1 ]; then
+        for step in 1 2 3 4 5; do
+            ptr_move $((A17_PRESS_X + step * 20)) $((A17_PRESS_Y + step * 16)); sleep 0.2
+        done
+        if ! wait_log_new "$BROWSER_LOG_NAME" "M1CLIENT toplevel configure size=${GROW_W}x${GROW_H}" "$A17_BEFORE_CFG" "Browser configure ${GROW_W}x${GROW_H}"; then
+            record A17 FAIL "the resize drag never configured the Browser to ${GROW_W}x${GROW_H} (no M1CLIENT toplevel configure); last browser lines: $(log_last "$BROWSER_LOG_NAME" "M1CLIENT")"
+            A17_OK=0
+        fi
+    fi
+    if [ "$A17_OK" = 1 ]; then
+        if ! bridge_req_ok "{\"v\":1,\"op\":\"resize\",\"session\":\"$BROWSER_SESSION\",\"rect\":{\"x\":0,\"y\":152,\"w\":$GROW_RECT_W,\"h\":$GROW_RECT_H}}" "A17 resize to grown rect" >/dev/null; then
+            record A17 FAIL "bridge resize to the grown rect (0,152,$GROW_RECT_W,$GROW_RECT_H) refused — a rect fitting the configured size must be accepted"
+            A17_OK=0
+        elif ! log_grep "compositor.log" "ADOPTION RESIZED session=$BROWSER_SESSION size=${GROW_RECT_W}x${GROW_RECT_H} rect=0,152,${GROW_RECT_W},${GROW_RECT_H}"; then
+            record A17 FAIL "resize answered ok:true but no ADOPTION RESIZED marker for the grown rect"
+            A17_OK=0
+        fi
+    fi
+    # Release the grab: the drag is over, and no further input
+    # follows — the adopted rect must already be the grown size.
+    ptr_up; sleep 0.3
+    if [ "$BACKEND" = "nested" ]; then rm -f "$RESIZE_TRIGGER"; else ssh_guest "rm -f $RESIZE_TRIGGER"; fi
+    if [ "$A17_OK" = 1 ]; then
+        if ! wait_log_new "$CHROMIUM_LOG_NAME" "CHROMIUM RESIZED ${GROW_RECT_W}x${GROW_RECT_H}" "$A17_BEFORE_RESIZED" "Chromium resize to ${GROW_RECT_W}x${GROW_RECT_H}"; then
+            record A17 FAIL "Chromium never resized to ${GROW_RECT_W}x${GROW_RECT_H} after the grown bridge resize; last chromium lines: $(log_last "$CHROMIUM_LOG_NAME" "CHROMIUM")"
+            A17_OK=0
+        fi
+    fi
+    if [ "$A17_OK" = 1 ]; then
+        probe_enter_neutral
+        if probe_enter "$CHROMIUM_LOG_NAME" $((BROWSER_OX + 450)) $((BROWSER_OY + 366)) 450 214 >/dev/null; then
+            A17_PROBE_OK=1
+        else
+            record A17 FAIL "after the grow drag + release, the new rect centre (450,214) did not hit the adopted surface — the rect did not reach the grown size"
+            A17_OK=0
+        fi
+    fi
+    # Restore the 800x348 rect so later cases see the usual shape,
+    # then record the verdict exactly once.
+    if ! bridge_req_ok "{\"v\":1,\"op\":\"resize\",\"session\":\"$BROWSER_SESSION\",\"rect\":{\"x\":0,\"y\":152,\"w\":800,\"h\":348}}" "A17 resize back" >/dev/null; then
+        if [ "$A17_OK" = 1 ]; then
+            record A17 FAIL "resize back to 800x348 refused"
+        fi
+    elif [ "$A17_OK" = 1 ] && [ "${A17_PROBE_OK:-0}" = 1 ]; then
+        record A17 PASS "grow drag configured the Browser to ${GROW_W}x${GROW_H} while committed stayed 800x500; bridge resize to (0,152,$GROW_RECT_W,$GROW_RECT_H) accepted (ADOPTION RESIZED); Chromium resized; new rect centre (450,214) hits the adopted surface after release with no further input; rect restored to 800x348"
+    fi
 fi
 
 # --- A9: clipboard ------------------------------------------------------------------
@@ -1620,6 +1739,7 @@ else
             fi
         fi
     fi
+
 
     # --- A14: close kills the adopted client -------------------------------------------
     if ! bridge_req_ok "{\"v\":1,\"op\":\"close\",\"session\":\"$BROWSER_SESSION\"}" "A14 bridge close" >/dev/null; then
