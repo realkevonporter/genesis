@@ -132,8 +132,9 @@ use smithay::{
 use crate::{
     diag, input as input_mod, marker,
     render::{
-        adopted_elements, cursor_element, default_cursor_element, popup_elements, send_frames,
-        send_presentation_feedback, splice_adopted, DrmGlesRenderElements, DrmRenderElements,
+        adopted_elements, cursor_element, default_cursor_element, lock_surface_elements,
+        popup_elements, send_frames, send_presentation_feedback, splice_adopted,
+        DrmGlesRenderElements, DrmRenderElements,
     },
     rounded::{ensure_rounded_program, roundable_windows, rounded_element_for},
     runtime_bridge::BridgeServer,
@@ -560,6 +561,9 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
     }
     if presented {
         state.frames_presented += 1;
+        // A cleared frame was just presented while locked: the pending
+        // lock confirmation may now be sent (see `session_lock.rs`).
+        state.confirm_pending_lock();
     }
     state.needs_redraw = false;
     Ok(presented)
@@ -599,24 +603,39 @@ where
     // The space returns `Surface` elements for layer surfaces and
     // `Element(Wrap<...>)` elements for windows; both convert into
     // the scene enum's leaf variants.
-    let mut elements: Vec<E> = state
-        .space
-        .render_elements_for_output(renderer, &state.output, 1.0)?
-        .into_iter()
-        .map(|element| match element {
-            SpaceRenderElements::Surface(element) => E::from(element),
-            SpaceRenderElements::Element(element) => E::from(element),
-            SpaceRenderElements::_GenericCatcher(_) => unreachable!(),
-        })
-        .collect();
-    // Stage 4: each adoption's clipped Chromium elements, spliced in
-    // immediately above its Browser window's elements — the same
-    // placement and clipping as the nested backend (see `render.rs`).
-    let adopted: Vec<(smithay::desktop::Window, Vec<E>)> = adopted_elements(state, renderer, scale)
-        .into_iter()
-        .map(|(window, cropped)| (window, cropped.into_iter().map(E::from).collect()))
-        .collect();
-    elements = splice_adopted(elements, adopted);
+    //
+    // While locked, the scene is the lock surfaces only (see
+    // `render::lock_surface_elements`): the space, adoptions, and
+    // popups are all skipped. The cursor still renders — the pointer
+    // is over the lock surface, and the lock client needs to see it.
+    let mut elements: Vec<E> = if state.is_locked() {
+        lock_surface_elements(state, renderer, scale)
+            .into_iter()
+            .map(E::from)
+            .collect()
+    } else {
+        state
+            .space
+            .render_elements_for_output(renderer, &state.output, 1.0)?
+            .into_iter()
+            .map(|element| match element {
+                SpaceRenderElements::Surface(element) => E::from(element),
+                SpaceRenderElements::Element(element) => E::from(element),
+                SpaceRenderElements::_GenericCatcher(_) => unreachable!(),
+            })
+            .collect()
+    };
+    if !state.is_locked() {
+        // Stage 4: each adoption's clipped Chromium elements, spliced in
+        // immediately above its Browser window's elements — the same
+        // placement and clipping as the nested backend (see `render.rs`).
+        let adopted: Vec<(smithay::desktop::Window, Vec<E>)> =
+            adopted_elements(state, renderer, scale)
+                .into_iter()
+                .map(|(window, cropped)| (window, cropped.into_iter().map(E::from).collect()))
+                .collect();
+        elements = splice_adopted(elements, adopted);
+    }
     elements.extend(
         popup_elements(state, renderer, scale)
             .into_iter()
@@ -1237,6 +1256,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
     event_loop.run(None, &mut loop_data, |data| {
         data.state.drain_client_events();
         data.state.reconcile_surfaces();
+        data.state.prune_lock_surfaces();
         data.state.pump_idle_timers();
         // Idle/DPMS (see `idle.rs`): a transition is reported exactly
         // once by `poll_idle`; the hardware call and its errors are

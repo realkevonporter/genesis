@@ -91,6 +91,33 @@
  * corrected by a second configure after the first commit),
  * `LAYER PTR ENTER x=.. y=..`, `LAYER PTR BUTTON button=.. state=..`,
  * `LAYER KEY FOCUS`, `LAYER KEY key=.. state=..`, `LAYER CLOSED`.
+ *
+ * Session lock (P1): `--lock` mode (a separate entry point, same
+ * pattern as `--layer`) binds `ext_session_lock_manager_v1`, asks to
+ * lock, and — once the compositor confirms with the `locked` event
+ * (only after a cleared frame was presented) — creates one fullscreen
+ * lock surface for the output and logs every pointer/keyboard event
+ * it receives with a LOCK prefix. It needs the ext-session-lock-v1
+ * protocol sources generated at build time
+ * (`ext-session-lock-v1.xml` from wayland-protocols staging,
+ * `/usr/share/wayland-protocols` fallback) and `-DHAVE_SESSION_LOCK`;
+ * without the define the default build is unchanged and `--lock`
+ * prints an error. Env:
+ *   SEVYN_LOCK_LOG            default /tmp/sevyn-lock-client.log
+ *   SEVYN_LOCK_UNLOCK_TRIGGER flag file whose existence unlocks the
+ *                             session (the harness's stand-in for a
+ *                             correct passcode — the real lock client
+ *                             unlocks after verifying the code) and
+ *                             exits; unset = stay locked until killed
+ *                             or the compositor sends `finished`.
+ * Markers: `LOCK LOCKED`, `LOCK CONFIGURE width=.. height=..`,
+ * `LOCK READY width=.. height=..` (first commit), `LOCK FRAME`
+ * (frame callback — the surface is presented), `LOCK PRESENTED`
+ * (presentation feedback — the surface is presented),
+ * `LOCK PTR ENTER x=.. y=..`, `LOCK PTR BUTTON button=.. state=..`,
+ * `LOCK KEY FOCUS`, `LOCK KEY key=.. state=..`, `LOCK UNLOCKED`,
+ * `LOCK FINISHED` (the compositor refused or ended the lock — a
+ * second lock attempt while locked lands here).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -116,6 +143,9 @@
 #endif
 #ifdef HAVE_WLR_LAYER_SHELL
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#endif
+#ifdef HAVE_SESSION_LOCK
+#include "ext-session-lock-v1-client-protocol.h"
 #endif
 #ifdef SEVYN_HAVE_POINTER_CONSTRAINTS
 #include "pointer-constraints-unstable-v1-client-protocol.h"
@@ -2052,6 +2082,596 @@ static int run_layer_mode(void)
 
 #endif /* HAVE_WLR_LAYER_SHELL */
 
+/* --- --lock mode (session lock, P1) ----------------------------------- */
+/* Kept in its own functions, separate from the M1 client above: this
+ * client binds ext_session_lock_manager_v1, asks to lock, and — once
+ * the compositor confirms with the `locked` event (only after a
+ * cleared frame was presented) — creates one fullscreen lock surface
+ * for the output (solid green, distinct from the M1 colours and the
+ * desktop clear colour) and logs every pointer/keyboard event it
+ * receives with a LOCK prefix. It creates no toplevel, so it is the
+ * only visible surface while locked — exactly like the real lock
+ * client will be. Guarded by HAVE_SESSION_LOCK so the default build
+ * (which does not generate the session-lock protocol sources) is
+ * unaffected.
+ * Env:
+ *   SEVYN_LOCK_LOG            default /tmp/sevyn-lock-client.log
+ *   SEVYN_LOCK_UNLOCK_TRIGGER flag file whose existence unlocks the
+ *                             session and exits; unset = stay locked
+ *                             until killed or `finished`.
+ * Markers (same log file + console): `LOCK LOCKED`, `LOCK CONFIGURE
+ * width=.. height=..` (every configure), `LOCK READY width=.. height=..`
+ * (first commit), `LOCK FRAME` (frame callback), `LOCK PRESENTED`
+ * (presentation feedback), `LOCK PTR ENTER x=.. y=..`,
+ * `LOCK PTR LEAVE`, `LOCK PTR BUTTON button=.. state=..`,
+ * `LOCK KEY FOCUS`, `LOCK KEY LEAVE`, `LOCK KEY key=.. state=..`,
+ * `LOCK UNLOCKED`, `LOCK FINISHED`. */
+#ifdef HAVE_SESSION_LOCK
+
+/* The lock surface's solid colour: green, distinct from the M1
+ * subsurface colours (dark red / dark blue) and the desktop clear
+ * colour, so a capture (after unlock) or a pixel probe can tell the
+ * lock surface apart from everything else. */
+#define LOCK_COLOR 0xFF208020
+
+struct lock_app {
+    struct wl_display *display;
+    struct wl_registry *registry;
+    struct wl_compositor *compositor;
+    struct wl_shm *shm;
+    struct wl_seat *seat;
+    struct wl_pointer *pointer;
+    struct wl_keyboard *keyboard;
+    struct wl_output *output;
+    struct wp_presentation *presentation;
+    struct wp_presentation_feedback *feedback;
+    struct ext_session_lock_manager_v1 *manager;
+    struct ext_session_lock_v1 *lock;
+    struct ext_session_lock_surface_v1 *lock_surface;
+    struct wl_surface *surface;
+    struct wl_buffer *buffer;
+    struct wl_callback *frame_callback;
+    int width, height;
+    bool locked;
+    bool finished;
+    bool configured;
+    bool frame_done;
+    bool presented;
+    bool unlocked;
+};
+
+/* Dispatch Wayland events for up to `ms` milliseconds, then return
+ * false when the display is gone. (Same shape as the layer mode's
+ * helper, which lives under a different guard and is not visible
+ * here.) */
+static bool lock_dispatch_for_ms(struct wl_display *display, int ms)
+{
+    long long deadline = now_ms() + ms;
+    int fd = wl_display_get_fd(display);
+    for (;;) {
+        if (wl_display_dispatch_pending(display) < 0)
+            return false;
+        long long remaining = deadline - now_ms();
+        if (remaining <= 0)
+            break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int r = poll(&pfd, 1, (int)remaining);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (r > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
+            if (wl_display_dispatch(display) < 0)
+                return false;
+        }
+    }
+    wl_display_dispatch_pending(display);
+    return true;
+}
+
+static struct wl_buffer *lock_make_buffer(struct lock_app *app, int w, int h,
+                                          uint32_t color)
+{
+    int size = w * h * 4;
+    int fd = memfd_create("sevyn-lock-shm", MFD_CLOEXEC);
+    if (fd < 0) {
+        log_line("LOCK error: memfd_create failed: %s", strerror(errno));
+        return NULL;
+    }
+    if (ftruncate(fd, size) < 0) {
+        log_line("LOCK error: ftruncate failed: %s", strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    uint32_t *pixels = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (pixels == MAP_FAILED) {
+        log_line("LOCK error: mmap failed: %s", strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    for (int i = 0; i < w * h; i++)
+        pixels[i] = color;
+    munmap(pixels, (size_t)size);
+    struct wl_shm_pool *pool = wl_shm_create_pool(app->shm, fd, size);
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4,
+                                                      WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    return buf;
+}
+
+/* --- lock-surface events --- */
+
+/* Forward declarations: lock_surface_configure (below) registers
+ * these listeners, but their definitions follow it. */
+static const struct wl_callback_listener lock_frame_listener;
+static const struct wp_presentation_feedback_listener lock_presentation_feedback_listener;
+
+static void lock_surface_configure(void *data,
+                                   struct ext_session_lock_surface_v1 *lock_surface,
+                                   uint32_t serial, uint32_t width, uint32_t height)
+{
+    struct lock_app *app = data;
+    ext_session_lock_surface_v1_ack_configure(lock_surface, serial);
+    log_line("LOCK CONFIGURE width=%u height=%u", width, height);
+    if (width == 0 || height == 0)
+        return;
+    if (app->configured && app->width == (int)width && app->height == (int)height)
+        return;
+    if (app->buffer) {
+        wl_buffer_destroy(app->buffer);
+        app->buffer = NULL;
+    }
+    app->width = (int)width;
+    app->height = (int)height;
+    app->buffer = lock_make_buffer(app, app->width, app->height, LOCK_COLOR);
+    if (!app->buffer) {
+        log_line("LOCK error: could not make a %dx%d buffer", app->width, app->height);
+        return;
+    }
+    /* Ask for presentation feedback and a frame callback BEFORE the
+     * commit: both report on the frame this commit produces — the
+     * proof the lock surface is actually presented while locked (see
+     * the M1 client's request_presentation_feedback for why the order
+     * matters). */
+    if (app->presentation && !app->feedback) {
+        app->feedback = wp_presentation_feedback(app->presentation, app->surface);
+        if (app->feedback)
+            wp_presentation_feedback_add_listener(app->feedback,
+                                                  &lock_presentation_feedback_listener, app);
+    }
+    if (!app->frame_callback) {
+        app->frame_callback = wl_surface_frame(app->surface);
+        wl_callback_add_listener(app->frame_callback, &lock_frame_listener, app);
+    }
+    wl_surface_attach(app->surface, app->buffer, 0, 0);
+    wl_surface_commit(app->surface);
+    /* Flush explicitly: the dispatch helper below only calls
+     * wl_display_dispatch when the fd is readable, and a dispatch
+     * that finds queued events returns without blocking — so without
+     * this flush the attach/commit can sit in the outgoing buffer
+     * forever while the client waits for the frame callback and the
+     * compositor waits for the commit (the M1 client's bare
+     * wl_display_dispatch loop flushes every iteration; this client
+     * must not rely on that). */
+    wl_display_flush(app->display);
+    if (!app->configured) {
+        app->configured = true;
+        log_line("LOCK READY width=%d height=%d", app->width, app->height);
+    }
+}
+
+static const struct ext_session_lock_surface_v1_listener lock_surface_listener = {
+    .configure = lock_surface_configure,
+};
+
+/* --- frame callback + presentation feedback (the render proof) --- */
+
+static void lock_frame_done(void *data, struct wl_callback *callback, uint32_t time)
+{
+    struct lock_app *app = data;
+    (void)time;
+    wl_callback_destroy(callback);
+    if (app->frame_callback == callback)
+        app->frame_callback = NULL;
+    app->frame_done = true;
+    log_line("LOCK FRAME");
+}
+
+static const struct wl_callback_listener lock_frame_listener = {
+    .done = lock_frame_done,
+};
+
+static void lock_presentation_presented(
+    void *data, struct wp_presentation_feedback *feedback,
+    uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec,
+    uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+    struct lock_app *app = data;
+    (void)feedback;
+    (void)tv_sec_hi;
+    (void)tv_sec_lo;
+    (void)tv_nsec;
+    (void)refresh;
+    (void)flags;
+    app->presented = true;
+    log_line("LOCK PRESENTED seq=%u.%u", seq_hi, seq_lo);
+    wp_presentation_feedback_destroy(feedback);
+    app->feedback = NULL;
+}
+
+static void lock_presentation_discarded(void *data, struct wp_presentation_feedback *feedback)
+{
+    struct lock_app *app = data;
+    (void)feedback;
+    /* A discarded lock-surface frame while locked is a compositor bug
+     * (the lock surface is the only thing presented): log it loudly
+     * instead of treating it as the toplevel's expected discard. */
+    log_line("LOCK PRESENTATION DISCARDED");
+    wp_presentation_feedback_destroy(feedback);
+    app->feedback = NULL;
+}
+
+static void lock_presentation_sync_output(void *data, struct wp_presentation_feedback *feedback,
+                                          struct wl_output *output)
+{
+    (void)data;
+    (void)feedback;
+    (void)output;
+}
+
+static const struct wp_presentation_feedback_listener lock_presentation_feedback_listener = {
+    .sync_output = lock_presentation_sync_output,
+    .presented = lock_presentation_presented,
+    .discarded = lock_presentation_discarded,
+};
+
+/* --- lock events --- */
+
+static void lock_locked(void *data, struct ext_session_lock_v1 *lock)
+{
+    struct lock_app *app = data;
+    (void)lock;
+    app->locked = true;
+    log_line("LOCK LOCKED");
+    /* The session is locked: create the lock surface for the output.
+     * The compositor configures it at the output size (see
+     * lock_surface_configure). */
+    if (!app->output) {
+        log_line("LOCK error: no output to lock");
+        return;
+    }
+    app->surface = wl_compositor_create_surface(app->compositor);
+    app->lock_surface = ext_session_lock_v1_get_lock_surface(app->lock, app->surface,
+                                                              app->output);
+    ext_session_lock_surface_v1_add_listener(app->lock_surface, &lock_surface_listener, app);
+    /* Flush: get_lock_surface must reach the compositor now (see the
+     * flush in lock_surface_configure for why dispatch alone cannot
+     * be relied on). */
+    wl_display_flush(app->display);
+    /* Do NOT commit here: the protocol forbids attaching/committing
+     * a buffer before the first configure event ("Committed before
+     * the first ack_configure" is a fatal protocol error — Smithay
+     * kills the connection). The configure arrives in response to
+     * get_lock_surface alone; lock_surface_configure acks it,
+     * attaches the buffer, and commits. */
+}
+
+static void lock_finished(void *data, struct ext_session_lock_v1 *lock)
+{
+    struct lock_app *app = data;
+    (void)lock;
+    app->finished = true;
+    log_line("LOCK FINISHED");
+}
+
+static const struct ext_session_lock_v1_listener lock_listener = {
+    .locked = lock_locked,
+    .finished = lock_finished,
+};
+
+/* --- pointer (lock log lines carry the LOCK prefix) --- */
+
+static void lock_pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
+                               struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy)
+{
+    (void)data;
+    (void)pointer;
+    (void)serial;
+    (void)surface;
+    log_line("LOCK PTR ENTER x=%d y=%d", wl_fixed_to_int(sx), wl_fixed_to_int(sy));
+}
+
+static void lock_pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial,
+                               struct wl_surface *surface)
+{
+    (void)data;
+    (void)pointer;
+    (void)serial;
+    (void)surface;
+    log_line("LOCK PTR LEAVE");
+}
+
+static void lock_pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time,
+                                wl_fixed_t sx, wl_fixed_t sy)
+{
+    (void)data;
+    (void)pointer;
+    (void)time;
+    (void)sx;
+    (void)sy;
+    /* Motion is not logged: the harness asserts enter/button/key only,
+     * and a motion line per event would flood the log. */
+}
+
+static void lock_pointer_button(void *data, struct wl_pointer *pointer, uint32_t serial,
+                                uint32_t time, uint32_t button, uint32_t state)
+{
+    (void)data;
+    (void)pointer;
+    (void)serial;
+    (void)time;
+    log_line("LOCK PTR BUTTON button=%u state=%s", button,
+             state == WL_POINTER_BUTTON_STATE_PRESSED ? "pressed" : "released");
+}
+
+static void lock_pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time,
+                              uint32_t axis, wl_fixed_t value)
+{
+    (void)data;
+    (void)pointer;
+    (void)time;
+    (void)axis;
+    (void)value;
+}
+
+static void lock_pointer_frame(void *data, struct wl_pointer *pointer)
+{
+    (void)data;
+    (void)pointer;
+}
+
+static const struct wl_pointer_listener lock_pointer_listener = {
+    .enter = lock_pointer_enter,
+    .leave = lock_pointer_leave,
+    .motion = lock_pointer_motion,
+    .button = lock_pointer_button,
+    .axis = lock_pointer_axis,
+    .frame = lock_pointer_frame,
+};
+
+/* --- keyboard --- */
+
+static void lock_keyboard_keymap(void *data, struct wl_keyboard *keyboard, uint32_t format,
+                                 int32_t fd, uint32_t size)
+{
+    (void)data;
+    (void)keyboard;
+    (void)format;
+    (void)size;
+    close(fd);
+}
+
+static void lock_keyboard_enter(void *data, struct wl_keyboard *keyboard, uint32_t serial,
+                                struct wl_surface *surface, struct wl_array *keys)
+{
+    (void)data;
+    (void)keyboard;
+    (void)serial;
+    (void)surface;
+    (void)keys;
+    log_line("LOCK KEY FOCUS");
+}
+
+static void lock_keyboard_leave(void *data, struct wl_keyboard *keyboard, uint32_t serial,
+                                struct wl_surface *surface)
+{
+    (void)data;
+    (void)keyboard;
+    (void)serial;
+    (void)surface;
+    log_line("LOCK KEY LEAVE");
+}
+
+static void lock_keyboard_key(void *data, struct wl_keyboard *keyboard, uint32_t serial,
+                              uint32_t time, uint32_t key, uint32_t state)
+{
+    (void)data;
+    (void)keyboard;
+    (void)serial;
+    (void)time;
+    log_line("LOCK KEY key=%u state=%s", key,
+             state == WL_KEYBOARD_KEY_STATE_PRESSED ? "pressed" : "released");
+}
+
+static void lock_keyboard_modifiers(void *data, struct wl_keyboard *keyboard, uint32_t serial,
+                                    uint32_t mods_depressed, uint32_t mods_latched,
+                                    uint32_t mods_locked, uint32_t group)
+{
+    (void)data;
+    (void)keyboard;
+    (void)serial;
+    (void)mods_depressed;
+    (void)mods_latched;
+    (void)mods_locked;
+    (void)group;
+}
+
+static void lock_keyboard_repeat_info(void *data, struct wl_keyboard *keyboard,
+                                      int32_t rate, int32_t delay)
+{
+    (void)data;
+    (void)keyboard;
+    (void)rate;
+    (void)delay;
+    /* Must exist: the client binds wl_seat version 5 (see
+     * keyboard_repeat_info in the M1 client). */
+}
+
+static const struct wl_keyboard_listener lock_keyboard_listener = {
+    .keymap = lock_keyboard_keymap,
+    .enter = lock_keyboard_enter,
+    .leave = lock_keyboard_leave,
+    .key = lock_keyboard_key,
+    .modifiers = lock_keyboard_modifiers,
+    .repeat_info = lock_keyboard_repeat_info,
+};
+
+static void lock_seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps)
+{
+    struct lock_app *app = data;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !app->pointer) {
+        app->pointer = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener(app->pointer, &lock_pointer_listener, app);
+    }
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !app->keyboard) {
+        app->keyboard = wl_seat_get_keyboard(seat);
+        wl_keyboard_add_listener(app->keyboard, &lock_keyboard_listener, app);
+    }
+}
+
+static void lock_seat_name(void *data, struct wl_seat *seat, const char *name)
+{
+    (void)data;
+    (void)seat;
+    (void)name;
+}
+
+static const struct wl_seat_listener lock_seat_listener = {
+    .capabilities = lock_seat_capabilities,
+    .name = lock_seat_name,
+};
+
+/* --- registry --- */
+
+static void lock_registry_global(void *data, struct wl_registry *registry, uint32_t name,
+                                 const char *interface, uint32_t version)
+{
+    struct lock_app *app = data;
+    if (strcmp(interface, wl_compositor_interface.name) == 0) {
+        app->compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 4);
+    } else if (strcmp(interface, wl_shm_interface.name) == 0) {
+        app->shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+    } else if (strcmp(interface, wl_seat_interface.name) == 0) {
+        app->seat = wl_registry_bind(registry, name, &wl_seat_interface, 5);
+        wl_seat_add_listener(app->seat, &lock_seat_listener, app);
+    } else if (strcmp(interface, wl_output_interface.name) == 0) {
+        if (!app->output)
+            app->output = wl_registry_bind(registry, name, &wl_output_interface, 1);
+    } else if (strcmp(interface, wp_presentation_interface.name) == 0) {
+        app->presentation = wl_registry_bind(registry, name, &wp_presentation_interface, 1);
+    } else if (strcmp(interface, ext_session_lock_manager_v1_interface.name) == 0) {
+        app->manager = wl_registry_bind(registry, name,
+                                        &ext_session_lock_manager_v1_interface, 1);
+    }
+    (void)version;
+}
+
+static void lock_registry_global_remove(void *data, struct wl_registry *registry,
+                                        uint32_t name)
+{
+    (void)data;
+    (void)registry;
+    (void)name;
+}
+
+static const struct wl_registry_listener lock_registry_listener = {
+    .global = lock_registry_global,
+    .global_remove = lock_registry_global_remove,
+};
+
+static int run_lock_mode(void)
+{
+    start_ms = now_ms();
+    console_fd = open("/dev/console", O_WRONLY | O_NONBLOCK);
+    const char *log_path = getenv("SEVYN_LOCK_LOG");
+    log_fd = open(log_path && *log_path ? log_path : "/tmp/sevyn-lock-client.log",
+                  O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const char *unlock_trigger = getenv("SEVYN_LOCK_UNLOCK_TRIGGER");
+
+    struct lock_app app;
+    memset(&app, 0, sizeof(app));
+    app.display = wl_display_connect(NULL);
+    if (!app.display) {
+        log_line("LOCK error: cannot connect to Wayland display (WAYLAND_DISPLAY=%s)",
+                 getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "(unset)");
+        return 1;
+    }
+    app.registry = wl_display_get_registry(app.display);
+    wl_registry_add_listener(app.registry, &lock_registry_listener, &app);
+    if (wl_display_roundtrip(app.display) < 0) {
+        log_line("LOCK error: registry roundtrip failed");
+        return 1;
+    }
+    if (!app.compositor || !app.shm || !app.manager || !app.seat || !app.output) {
+        log_line("LOCK error: missing globals (compositor=%d shm=%d manager=%d seat=%d output=%d)",
+                 !!app.compositor, !!app.shm, !!app.manager, !!app.seat, !!app.output);
+        return 1;
+    }
+    wl_display_flush(app.display);
+
+    /* Ask to lock. The compositor answers `locked` once a cleared
+     * frame was presented, or `finished` when the lock is refused
+     * (a second lock attempt while locked lands here). */
+    app.lock = ext_session_lock_manager_v1_lock(app.manager);
+    ext_session_lock_v1_add_listener(app.lock, &lock_listener, &app);
+    wl_display_flush(app.display);
+    log_line("LOCK requested");
+
+    /* Bounded waits, then a poll loop: a compositor that never
+     * confirms the lock is a failure, not a hang — and the harness
+     * unlocks through the trigger file, so the loop must keep
+     * dispatching while it waits for it. */
+    long long deadline_ms = now_ms() + 15000;
+    while (!app.locked && !app.finished) {
+        if (now_ms() > deadline_ms) {
+            log_line("LOCK error: no locked/finished in 15s");
+            return 1;
+        }
+        if (!lock_dispatch_for_ms(app.display, 200))
+            return 0;
+    }
+    if (app.finished) {
+        log_line("LOCK DONE finished");
+        return 0;
+    }
+    deadline_ms = now_ms() + 15000;
+    while (!app.configured) {
+        if (app.finished) {
+            log_line("LOCK DONE finished");
+            return 0;
+        }
+        if (now_ms() > deadline_ms) {
+            log_line("LOCK error: lock surface never configured in 15s");
+            return 1;
+        }
+        if (!lock_dispatch_for_ms(app.display, 200))
+            return 0;
+    }
+    log_line("LOCK started");
+
+    while (!app.finished) {
+        /* The unlock trigger is the harness's stand-in for a correct
+         * passcode: the real lock client calls unlock_and_destroy
+         * after verifying the code. */
+        if (unlock_trigger && *unlock_trigger && !app.unlocked &&
+            access(unlock_trigger, F_OK) == 0) {
+            app.unlocked = true;
+            ext_session_lock_v1_unlock_and_destroy(app.lock);
+            wl_display_flush(app.display);
+            log_line("LOCK UNLOCKED");
+            return 0;
+        }
+        if (!lock_dispatch_for_ms(app.display, 100))
+            return 0;
+    }
+    log_line("LOCK DONE finished");
+    return 0;
+}
+
+#endif /* HAVE_SESSION_LOCK */
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--manager") == 0) {
@@ -2071,6 +2691,16 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "test-client: --layer needs HAVE_WLR_LAYER_SHELL "
                 "(build with the wlr layer-shell protocol sources)\n");
+        return 1;
+#endif
+    }
+    if (argc > 1 && strcmp(argv[1], "--lock") == 0) {
+#ifdef HAVE_SESSION_LOCK
+        return run_lock_mode();
+#else
+        fprintf(stderr,
+                "test-client: --lock needs HAVE_SESSION_LOCK "
+                "(build with the ext-session-lock-v1 protocol sources)\n");
         return 1;
 #endif
     }

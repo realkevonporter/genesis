@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `ext-session-lock-v1` — the session lock (lock-screen program, P1).
+//!
+//! The lock screen is two halves (see `~/workspace/sevynos-lock-screen/SCOPE.md`
+//! §1): the UI lives in the shell, the *lock itself* lives here, in the
+//! compositor, because only the compositor controls what is drawn and
+//! where input goes. This module is the compositor half:
+//!
+//! * the `ext_session_lock_manager_v1` global + handler (Smithay 0.7.0
+//!   ships `session_lock`; Genesis wires it — see `COMPOSITOR_PLAN.md`),
+//! * the locked render list (only lock surfaces render while locked),
+//! * locked input routing (all input to the lock surface; toplevel
+//!   activation refused while locked),
+//! * the `SEVYN LOCK` / `SEVYN UNLOCK` markers and the bridge
+//!   `lock-status` op (see `runtime_bridge.rs`).
+//!
+//! ## Protocol shape (verified against Smithay 0.7.0, not assumed)
+//!
+//! * `SessionLockManagerState::new::<D, _>(&dh, |_| true)` creates the
+//!   manager global. `delegate_session_lock!(GenesisState)` wires the
+//!   dispatch; [`GenesisState`](crate::server::GenesisState) implements
+//!   [`SessionLockHandler`].
+//! * A client asks to lock (`manager.lock`); Smithay calls
+//!   [`SessionLockHandler::lock`] with a [`SessionLocker`]. The
+//!   confirmation is **held**, not confirmed at once: the client is told
+//!   `locked` only after a cleared frame — a frame rendered while locked,
+//!   i.e. lock surfaces only (none yet) over the clear colour — has been
+//!   presented (see `confirm_pending_lock`, called by both backends after
+//!   a presented frame). Dropping the confirmation sends `finished`
+//!   (the lock failed); a second lock request while already locked is
+//!   refused exactly that way.
+//! * The client then creates its lock surface (`get_lock_surface`) for
+//!   the output. Genesis configures it at the output size
+//!   (`new_surface`); the surface must ack the configure and attach a
+//!   buffer of exactly that size before committing (Smithay enforces
+//!   both — see the `session_lock` module in the Smithay source).
+//! * Unlock is an explicit act: the client calls `unlock_and_destroy`,
+//!   Smithay calls [`SessionLockHandler::unlock`], Genesis clears the
+//!   locked state and restores focus to the topmost window.
+//!
+//! ## Fail-closed
+//!
+//! Smithay 0.7.0 has no `destroyed` handler for the lock object: a lock
+//! client that disconnects (killed, crashed) without unlocking never
+//! triggers `unlock()`. Genesis's `locked` flag is cleared only in
+//! `unlock()`, so the session stays locked — the lock surface is gone
+//! (pruned by `prune_lock_surfaces`, run every loop iteration), the
+//! scene renders the clear colour only, and input goes nowhere. A
+//! later lock attempt is refused (`finished`) while the flag stands.
+//! Recovery is a reboot (a fresh compositor starts unlocked); there is
+//! no unlock-by-other-means, by design. The session-lock check proves
+//! this by killing the lock client and asserting the session is still
+//! locked (see `compositor/tests/session-lock-check.sh`, L4).
+//!
+//! ## What is NOT locked
+//!
+//! * Window-state requests (maximize / minimize / fullscreen, via the
+//!   manager or xdg-shell) are **not** refused while locked: they change
+//!   no visible pixels and move no focus. Only focus, activation, and
+//!   input are gated. The session-lock check relies on this: it uses a
+//!   manager maximize while locked to force a toplevel re-commit, which
+//!   is how the "toplevel is not presented" half of the render proof
+//!   is observed (its presentation feedback is discarded).
+//! * Genesis never sees the passcode. Verification happens in the lock
+//!   client against the root-only record; the compositor only ever
+//!   learns "unlock" or "still locked". No passcode, salt, or hash
+//!   exists anywhere in this tree.
+//!
+//! ## The `sevyn-lock` name
+//!
+//! A session-lock surface carries no layer namespace, so the capture
+//! S3 token rule (`capture.rs`, which matches layer namespaces and
+//! toplevel app ids / titles) cannot see it: the S3 rule is extended
+//! here with an explicit locked-state check
+//! (`sensitive_surface_visible` refuses whenever `is_locked()`).
+//! The `sevyn-lock` string is the lock surface's identity where a name
+//! is needed (the test lock client's log lines, the P3 lock client's
+//! surface naming) — it must not be renamed, because the relay's
+//! screen-observation auto-pause keys on it.
+
+use smithay::{
+    reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+    utils::{Logical, Size},
+    wayland::session_lock::{
+        LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
+    },
+};
+
+use crate::{marker, server::GenesisState};
+
+/// The lock surface's identity string, where a name is needed (see the
+/// module docs — the session-lock surface itself has no layer
+/// namespace, so this is a label, not a protocol field).
+pub const LOCK_SURFACE_LABEL: &str = "sevyn-lock";
+
+/// The compositor-side lock state. Lives on [`GenesisState`] as
+/// `session_lock` (the Smithay manager state itself lives there too,
+/// as `session_lock_state` — the same retention pattern as every other
+/// protocol state in `server.rs`).
+#[derive(Default)]
+pub struct SessionLock {
+    /// True once a lock has been requested and not yet unlocked. Set in
+    /// `lock()`, cleared only in `unlock()` — never on client
+    /// disconnect (see the fail-closed note above).
+    pub locked: bool,
+    /// Live lock surfaces (one per locked output; Genesis has one
+    /// output, so at most one). Pruned of dead surfaces every loop
+    /// iteration by [`GenesisState::prune_lock_surfaces`].
+    pub surfaces: Vec<LockSurface>,
+    /// The confirmation Smithay handed us in `lock()`, held until a
+    /// cleared frame has been presented (see `confirm_pending_lock`).
+    pub pending_confirmation: Option<SessionLocker>,
+}
+
+impl GenesisState {
+    /// True while the session is locked (a lock was requested and the
+    /// client has not unlocked — including after the lock client died).
+    pub fn is_locked(&self) -> bool {
+        self.session_lock.locked
+    }
+
+    /// The live lock surfaces' `WlSurface`s, for render / frame /
+    /// presentation gating (see `render.rs`).
+    pub fn lock_surfaces(&self) -> Vec<WlSurface> {
+        self.session_lock
+            .surfaces
+            .iter()
+            .filter(|surface| surface.alive())
+            .map(|surface| surface.wl_surface().clone())
+            .collect()
+    }
+
+    /// True when `surface` is a live lock surface.
+    pub fn is_lock_surface(&self, surface: &WlSurface) -> bool {
+        self.session_lock
+            .surfaces
+            .iter()
+            .any(|lock_surface| lock_surface.alive() && lock_surface.wl_surface() == surface)
+    }
+
+    /// Drop dead lock surfaces (the lock client died without
+    /// unlocking). A removed surface is marked; when none remain while
+    /// locked, keyboard focus is cleared to no surface — keys go
+    /// nowhere until a new lock surface appears, and the session stays
+    /// locked (fail-closed). Called every loop iteration by both
+    /// backends, after `reconcile_surfaces`.
+    pub fn prune_lock_surfaces(&mut self) {
+        let before = self.session_lock.surfaces.len();
+        self.session_lock.surfaces.retain(|surface| surface.alive());
+        let removed = before - self.session_lock.surfaces.len();
+        if removed > 0 {
+            marker!(
+                "LOCK SURFACE DESTROYED count={removed} locked={} live={}",
+                self.session_lock.locked,
+                self.session_lock.surfaces.len()
+            );
+            if self.session_lock.locked && self.session_lock.surfaces.is_empty() {
+                let serial = self.next_serial();
+                let keyboard = self.keyboard.clone();
+                keyboard.set_focus(self, None, serial);
+                self.keyboard_focus_id = None;
+                self.pointer_focus_id = None;
+                self.pointer_focus_layer = None;
+                self.pointer_focus_lock = false;
+                self.needs_redraw = true;
+            }
+        }
+    }
+
+    /// Confirm a pending lock after a cleared frame was presented.
+    /// Called by both backends after a frame is submitted while locked.
+    /// A no-op when no confirmation is pending (already confirmed, or
+    /// never locked). The client learns `locked` only from this call —
+    /// never from `lock()` itself.
+    pub fn confirm_pending_lock(&mut self) {
+        if let Some(confirmation) = self.session_lock.pending_confirmation.take() {
+            confirmation.lock();
+            marker!("LOCK CONFIRMED");
+        }
+    }
+
+    /// Give keyboard focus to the lock surface (or clear it). Like
+    /// `set_keyboard_focus_layer`: every toplevel is deactivated and
+    /// keyboard focus moves straight to the lock surface. Called when
+    /// the lock surface commits (see `server.rs` `commit`) and on
+    /// pointer / touch press over it (see `input.rs`).
+    pub fn set_keyboard_focus_lock(&mut self, surface: &WlSurface) {
+        let serial = self.next_serial();
+        for toplevel in self.xdg_shell_state.toplevel_surfaces() {
+            toplevel.with_pending_state(|state| {
+                use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as ToplevelState;
+                state.states.unset(ToplevelState::Activated);
+            });
+            toplevel.send_configure();
+        }
+        let keyboard = self.keyboard.clone();
+        keyboard.set_focus(self, Some(surface.clone()), serial);
+        self.keyboard_focus_id = None;
+        self.needs_redraw = true;
+    }
+}
+
+impl SessionLockHandler for GenesisState {
+    fn lock_state(&mut self) -> &mut SessionLockManagerState {
+        &mut self.session_lock_state
+    }
+
+    fn lock(&mut self, confirmation: SessionLocker) {
+        if self.session_lock.locked {
+            // Already locked: refuse by dropping the confirmation —
+            // Smithay sends `finished` and the client learns the lock
+            // failed. The session stays locked.
+            marker!("LOCK IGNORED already-locked");
+            return;
+        }
+        self.session_lock.locked = true;
+        self.session_lock.pending_confirmation = Some(confirmation);
+        // From this moment no toplevel may hold focus: deactivate
+        // them all and clear keyboard focus. Keys go nowhere until
+        // the lock surface commits and takes focus (see `commit`).
+        for toplevel in self.xdg_shell_state.toplevel_surfaces() {
+            toplevel.with_pending_state(|state| {
+                use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as ToplevelState;
+                state.states.unset(ToplevelState::Activated);
+            });
+            toplevel.send_configure();
+        }
+        let serial = self.next_serial();
+        let keyboard = self.keyboard.clone();
+        keyboard.set_focus(self, None, serial);
+        self.keyboard_focus_id = None;
+        self.pointer_focus_id = None;
+        self.pointer_focus_layer = None;
+        self.pointer_focus_lock = false;
+        self.needs_redraw = true;
+        marker!("SEVYN LOCK");
+    }
+
+    fn unlock(&mut self) {
+        // The client asked to unlock before the cleared frame was
+        // presented (a ~one-frame race): confirm first, so the pending
+        // confirmation is not dropped into a `finished` for a client
+        // that already unlocked. In practice the client only unlocks
+        // after receiving `locked`, so this is normally a no-op.
+        self.confirm_pending_lock();
+        self.session_lock.locked = false;
+        self.session_lock.surfaces.clear();
+        self.needs_redraw = true;
+        marker!("SEVYN UNLOCK");
+        // Focus returns to the topmost window, exactly like a focused
+        // toplevel going away (see `reconcile_surfaces`).
+        let topmost = self.space.elements().next_back().cloned();
+        self.set_keyboard_focus(topmost.as_ref());
+    }
+
+    fn new_surface(&mut self, surface: LockSurface, _output: WlOutput) {
+        // The lock surface covers the whole output: configure it at
+        // the output size, so the client attaches a fullscreen buffer.
+        let size =
+            Size::<u32, Logical>::from((self.output_size.w as u32, self.output_size.h as u32));
+        surface.with_pending_state(|state| {
+            state.size = Some(size);
+        });
+        surface.send_configure();
+        self.session_lock.surfaces.push(surface);
+        marker!(
+            "LOCK SURFACE label={LOCK_SURFACE_LABEL} size={}x{}",
+            size.w,
+            size.h
+        );
+        self.needs_redraw = true;
+    }
+}

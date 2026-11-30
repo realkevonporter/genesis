@@ -388,6 +388,13 @@ fn is_sensitive_text(text: &str) -> bool {
 /// occlusion, and refusing costs a frame while leaking costs a
 /// password.
 pub fn sensitive_surface_visible(state: &GenesisState) -> Option<String> {
+    // The session lock is sensitive by itself: a lock surface is
+    // neither a layer nor a toplevel, so the token rule below cannot
+    // see it (see `session_lock.rs`). While locked, every capture is
+    // refused — the lock screen never leaks into a frame.
+    if state.is_locked() {
+        return Some("session lock active".to_string());
+    }
     {
         let layer_map = layer_map_for_output(&state.output);
         for layer in layer_map.layers() {

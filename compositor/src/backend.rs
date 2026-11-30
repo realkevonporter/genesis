@@ -72,8 +72,8 @@ use smithay::{
 use crate::{
     diag, input, marker,
     render::{
-        adopted_elements, popup_elements, send_frames, send_presentation_feedback, splice_adopted,
-        NestedRenderElements,
+        adopted_elements, lock_surface_elements, popup_elements, send_frames,
+        send_presentation_feedback, splice_adopted, NestedRenderElements,
     },
     rounded::{ensure_rounded_program, roundable_windows, rounded_element_for},
     runtime_bridge::BridgeServer,
@@ -107,6 +107,17 @@ fn collect_nested_elements(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
 ) -> Result<NestedSceneElements, Box<dyn std::error::Error>> {
+    // While locked, the scene is the lock surfaces only (see
+    // `render::lock_surface_elements`): no toplevels, no layers, no
+    // adoptions, no popups. The capture pass collects through this
+    // same function, so it renders the same locked scene.
+    if state.is_locked() {
+        let elements: Vec<NestedRenderElements> = lock_surface_elements(state, renderer, 1.0)
+            .into_iter()
+            .map(NestedRenderElements::Surface)
+            .collect();
+        return Ok((elements, Vec::new()));
+    }
     let space_elements = state
         .space
         .render_elements_for_output(renderer, &state.output, 1.0)?;
@@ -253,6 +264,13 @@ fn render(
     let frame_result = render_frame(state, backend, size, damage);
     if let Some(request) = state.capture_request.take() {
         run_capture(state, backend, request);
+    }
+    // A frame was just presented: if a lock was requested and its
+    // confirmation is still pending, the cleared frame it waited for
+    // is now on screen, so the lock may be confirmed (see
+    // `session_lock.rs`). A failed frame confirms nothing.
+    if frame_result.is_ok() {
+        state.confirm_pending_lock();
     }
     frame_result
 }
@@ -424,6 +442,7 @@ pub fn run(
 
         state.drain_client_events();
         state.reconcile_surfaces();
+        state.prune_lock_surfaces();
         bridge.poll(&mut state);
 
         // Idle: pump the notifier's timers and log DPMS transitions.

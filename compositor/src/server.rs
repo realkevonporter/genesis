@@ -25,8 +25,9 @@ use smithay::{
     backend::renderer::{element::memory::MemoryRenderBuffer, gles::GlesTexProgram},
     delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
     delegate_foreign_toplevel_list, delegate_idle_inhibit, delegate_idle_notify,
-    delegate_layer_shell, delegate_output, delegate_presentation, delegate_seat, delegate_shm,
-    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation, delegate_xdg_shell,
+    delegate_layer_shell, delegate_output, delegate_presentation, delegate_seat,
+    delegate_session_lock, delegate_shm, delegate_single_pixel_buffer, delegate_viewporter,
+    delegate_xdg_activation, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface, PopupManager, Space, Window, WindowSurfaceType},
     input::{
         pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
@@ -53,6 +54,7 @@ use smithay::{
         presentation::PresentationState,
         seat::WaylandFocus,
         selection::data_device::DataDeviceState,
+        session_lock::SessionLockManagerState,
         shell::{
             wlr_layer::{
                 Layer as WlrLayer, LayerSurface as WlrLayerSurface, WlrLayerShellHandler,
@@ -81,6 +83,7 @@ use crate::{
     frame::{CachedFrameBuffer, FrameButton},
     marker, output as output_mod,
     runtime_bridge::{self, SessionId},
+    session_lock::SessionLock,
     surface_registry::SurfaceRegistry,
 };
 
@@ -176,6 +179,12 @@ pub struct GenesisState {
     /// The compositor never reads clipboard contents — the marker
     /// in `new_selection` lists MIME types only.
     pub data_device_state: DataDeviceState,
+    /// Session lock (`ext-session-lock-v1`, see `session_lock.rs`):
+    /// the manager global + the compositor-side lock state (locked
+    /// flag, live lock surfaces, pending confirmation). Created at
+    /// startup; retained so the global stays advertised.
+    pub session_lock_state: SessionLockManagerState,
+    pub session_lock: SessionLock,
 
     pub seat: Seat<Self>,
     /// The seat's keyboard handle (created once; Stage 2 has one seat).
@@ -285,6 +294,10 @@ pub struct GenesisState {
     /// `input.rs` — a layer hit has no registry record, so the id
     /// stays `None` and the marker reports the namespace instead).
     pub pointer_focus_layer: Option<String>,
+    /// True when the pointer is over a lock surface (see
+    /// `session_lock.rs` — a lock hit has no registry record and no
+    /// layer namespace, so the marker reports `lock` instead).
+    pub pointer_focus_lock: bool,
     /// Surface id holding keyboard focus, if any.
     pub keyboard_focus_id: Option<u64>,
     /// Set when a frame needs presenting (commit, new surface, resize…).
@@ -425,6 +438,11 @@ impl GenesisState {
         // exists yet, and `wl_data_device` covers client-to-client
         // copy/paste (including Chromium, once Stage 5 lands).
         let data_device_state = DataDeviceState::new::<Self>(&dh);
+        // Session lock: the `ext_session_lock_manager_v1` global (see
+        // `session_lock.rs`). Every client may bind it — the lock
+        // client is a same-uid platform process, like every other
+        // client here; the filter is the open one, not a restriction.
+        let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
         // The idle-notifier's timers need a `LoopHandle<'static, Self>`,
         // which neither backend's loop can supply (standalone's loop is
         // `EventLoop<StandaloneLoop>`, nested has no calloop loop), so
@@ -455,6 +473,8 @@ impl GenesisState {
             foreign_toplevel_list_state,
             foreign_toplevel_manager_state,
             data_device_state,
+            session_lock_state,
+            session_lock: SessionLock::default(),
             seat,
             keyboard,
             pointer,
@@ -484,6 +504,7 @@ impl GenesisState {
             pointer_focus_layer: None,
             frame_cursor_shape: None,
             last_title_press: None,
+            pointer_focus_lock: false,
             keyboard_focus_id: None,
             needs_redraw: true,
             frames_presented: 0,
@@ -584,11 +605,21 @@ impl GenesisState {
     /// `Activated` state on the affected toplevels. Called on map and on
     /// pointer press (see `input.rs`).
     ///
+    /// While locked, focus never moves to a toplevel: the request is
+    /// refused (see `session_lock.rs`) and the lock surface keeps
+    /// focus. The guard sits here — not just at the call sites — so
+    /// the manager `activate` path and reconciliation take the same
+    /// refusal.
+    ///
     /// Stage 4 guard: an adopted Chromium surface is never focused
     /// directly — focus routes through its Browser window (see
     /// `GenesisState::focus_adopted`), so the `Activated` state stays
     /// on the Browser toplevel while keys go to the page.
     pub fn set_keyboard_focus(&mut self, window: Option<&Window>) {
+        if self.is_locked() {
+            marker!("FOCUS REFUSED locked");
+            return;
+        }
         if let Some(window) = window {
             if let Some(adoption) = self.adoption_for_chromium_window(window) {
                 let browser_surface_id = adoption.browser_surface_id;
@@ -649,7 +680,14 @@ impl GenesisState {
     /// `reconcile_surfaces` only moves focus when
     /// `keyboard_focus_id == Some(id)` for a gone record, and a layer
     /// focus keeps that id at `None`.
+    ///
+    /// While locked, focus never moves to a layer either (see
+    /// `set_keyboard_focus` above); the lock surface keeps it.
     pub fn set_keyboard_focus_layer(&mut self, surface: Option<&WlSurface>) {
+        if self.is_locked() {
+            marker!("FOCUS REFUSED locked layer");
+            return;
+        }
         let serial = self.next_serial();
         for toplevel in self.xdg_shell_state.toplevel_surfaces() {
             toplevel.with_pending_state(|state| {
@@ -988,6 +1026,20 @@ impl CompositorHandler for GenesisState {
     fn commit(&mut self, surface: &WlSurface) {
         use smithay::backend::renderer::utils::on_commit_buffer_handler;
         on_commit_buffer_handler::<Self>(surface);
+        // A lock surface committing while locked takes keyboard focus:
+        // the passcode goes to the lock surface, never to a toplevel
+        // behind it (see `session_lock.rs`). A re-commit while it
+        // already holds focus is a no-op.
+        if self.is_locked() && self.is_lock_surface(surface) {
+            let already = self
+                .keyboard
+                .current_focus()
+                .is_some_and(|focused| &focused == surface);
+            if !already {
+                let surface = surface.clone();
+                self.set_keyboard_focus_lock(&surface);
+            }
+        }
         // A commit anywhere in a window's tree can change its bounds.
         for window in self.space.elements() {
             window.on_commit();
@@ -1050,6 +1102,7 @@ impl SeatHandler for GenesisState {
                     self.layer_namespace_for_surface(surface)
                         .map(|namespace| format!("layer={namespace}"))
                 })
+                .or_else(|| self.is_lock_surface(surface).then_some("lock".to_string()))
         });
         marker!(
             "FOCUS KEYBOARD surface={}",
@@ -1112,6 +1165,7 @@ impl SeatHandler for GenesisState {
                     .clone()
                     .map(|namespace| format!("layer={namespace}"))
             })
+            .or_else(|| self.pointer_focus_lock.then_some("lock".to_string()))
             .unwrap_or_else(|| "(none)".to_string());
         marker!("CURSOR IMAGE kind={kind} focus={focus}");
         self.needs_redraw = true;
@@ -1217,12 +1271,29 @@ impl XdgActivationHandler for GenesisState {
     /// are accepted as-is: there is no Shell focus policy yet to
     /// refuse one, and the default implementation already considers
     /// every token valid.
+    ///
+    /// While locked, every activation is refused: the lock surface
+    /// keeps focus, and the request is marked (see `session_lock.rs`).
     fn request_activation(
         &mut self,
         _token: XdgActivationToken,
         _token_data: smithay::wayland::xdg_activation::XdgActivationTokenData,
         surface: WlSurface,
     ) {
+        if self.is_locked() {
+            let id = self
+                .registry
+                .records()
+                .iter()
+                .find(|record| record.object_id == surface.id())
+                .map(|record| record.id);
+            marker!(
+                "ACTIVATION REFUSED locked surface={}",
+                id.map(|id| id.to_string())
+                    .unwrap_or_else(|| "(none)".to_string())
+            );
+            return;
+        }
         // Stage 4: an adopted Chromium surface is never activated
         // except through its Browser window's focus. Activation
         // requests for adopted surfaces that did not come via the
@@ -1269,6 +1340,7 @@ delegate_seat!(GenesisState);
 delegate_output!(GenesisState);
 delegate_xdg_shell!(GenesisState);
 delegate_layer_shell!(GenesisState);
+delegate_session_lock!(GenesisState);
 delegate_presentation!(GenesisState);
 delegate_viewporter!(GenesisState);
 delegate_content_type!(GenesisState);

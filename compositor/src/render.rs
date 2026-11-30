@@ -271,13 +271,53 @@ pub fn send_frames_surface_tree(surface: &WlSurface, time: u32) {
     );
 }
 
+/// The render elements for the live lock surfaces, each at the output
+/// origin (the lock surface covers the whole output — see
+/// `session_lock.rs`). Used by both backends when locked: the locked
+/// scene is exactly these elements, nothing else (no toplevels, no
+/// layers, no adoptions, no popups). When the lock client died without
+/// unlocking there are no live lock surfaces and the scene is empty —
+/// the backends clear to the background colour and present that.
+pub fn lock_surface_elements<R: Renderer + ImportAll>(
+    state: &GenesisState,
+    renderer: &mut R,
+    scale: f64,
+) -> Vec<WaylandSurfaceRenderElement<R>>
+where
+    R::TextureId: Clone + 'static,
+{
+    let mut elements = Vec::new();
+    for surface in state.lock_surfaces() {
+        elements.extend(render_elements_from_surface_tree(
+            renderer,
+            &surface,
+            Point::<i32, Physical>::from((0, 0)),
+            scale,
+            1.0,
+            Kind::Unspecified,
+        ));
+    }
+    elements
+}
+
 /// Send frame callbacks for every live toplevel and every live layer
 /// surface, at the given time. Layer surfaces are clients too: the
 /// shell is a layer-shell Background surface, and without a callback
 /// after each present it stalls waiting for the next frame — with swap
 /// interval 1 the client's second swap blocks forever. Popups are
 /// part of their parent's tree walk.
+///
+/// While locked, only lock surfaces get frame callbacks: a toplevel
+/// that never hears `frame` done cannot produce its next frame, which
+/// is the other half of "only lock surfaces render" (the presented
+/// half is `send_presentation_feedback` below).
 pub fn send_frames(state: &GenesisState, time: u32) {
+    if state.is_locked() {
+        for surface in state.lock_surfaces() {
+            send_frames_surface_tree(&surface, time);
+        }
+        return;
+    }
     for surface in state.xdg_shell_state.toplevel_surfaces() {
         send_frames_surface_tree(surface.wl_surface(), time);
     }
@@ -299,6 +339,12 @@ pub fn popup_elements<R: Renderer + ImportAll>(
 where
     R::TextureId: Clone + 'static,
 {
+    // While locked, no popup renders — not even a toplevel's: the
+    // locked scene is the lock surfaces only (see
+    // `lock_surface_elements`).
+    if state.is_locked() {
+        return Vec::new();
+    }
     let mut elements = Vec::new();
     for window in state.space.elements() {
         let Some(window_location) = state.space.element_location(window) else {
@@ -489,15 +535,53 @@ fn monotonic_now() -> std::time::Duration {
     std::time::Duration::new(time.tv_sec.max(0) as u64, time.tv_nsec.max(0) as u32)
 }
 
+/// Send presentation-time feedback for one surface's tree:
+/// `presented` when its content reached the screen in this frame,
+/// `discarded` otherwise. A callback for a different clock domain is
+/// always discarded (the compositor reports `CLOCK_MONOTONIC` — see
+/// `send_presentation_feedback`).
+fn send_presentation_for_surface(
+    surface: &WlSurface,
+    presented: bool,
+    output: &smithay::output::Output,
+    time: std::time::Duration,
+    refresh: Refresh,
+    seq: u64,
+) {
+    use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind as FeedbackKind;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |_surface, states, &()| {
+            let mut guard = states.cached_state.get::<PresentationFeedbackCachedState>();
+            let callbacks = std::mem::take(&mut guard.current().callbacks);
+            for callback in callbacks {
+                if presented && callback.clk_id() == libc::CLOCK_MONOTONIC as u32 {
+                    callback.presented(output, time, refresh, seq, FeedbackKind::empty());
+                } else {
+                    callback.discarded();
+                }
+            }
+        },
+        |_, _, &()| true,
+    );
+}
+
 /// Send presentation-time feedback for every surface that asked for
 /// it. Call after a frame is actually presented (queued for
 /// page-flip / submitted to the parent), never when a frame was
 /// skipped as empty — a surface's feedback is "presented" only when
 /// its content reached the screen. Covers toplevels and layer
 /// surfaces; popups are part of their parent's tree walk.
+///
+/// While locked, only the lock surfaces are "presented": every
+/// toplevel and layer that asked is told `discarded` instead — its
+/// pixels never reached the screen. That discard is the
+/// session-lock check's render proof (the toplevel's feedback is
+/// discarded while the lock surface's is presented — see
+/// `session-lock-check.sh`, L2).
 pub fn send_presentation_feedback(state: &GenesisState) {
-    use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind as FeedbackKind;
-
     let time = monotonic_now();
     let refresh = output_refresh(state);
     let seq = state.frames_presented;
@@ -514,24 +598,18 @@ pub fn send_presentation_feedback(state: &GenesisState) {
         surfaces.extend(layer_map.layers().map(|layer| layer.wl_surface().clone()));
     }
 
+    if state.is_locked() {
+        for surface in state.lock_surfaces() {
+            send_presentation_for_surface(&surface, true, output, time, refresh, seq);
+        }
+        for surface in surfaces {
+            send_presentation_for_surface(&surface, false, output, time, refresh, seq);
+        }
+        return;
+    }
+
     for surface in surfaces {
-        with_surface_tree_downward(
-            &surface,
-            (),
-            |_, _, &()| TraversalAction::DoChildren(()),
-            |_surface, states, &()| {
-                let mut guard = states.cached_state.get::<PresentationFeedbackCachedState>();
-                let callbacks = std::mem::take(&mut guard.current().callbacks);
-                for callback in callbacks {
-                    if callback.clk_id() == libc::CLOCK_MONOTONIC as u32 {
-                        callback.presented(output, time, refresh, seq, FeedbackKind::empty());
-                    } else {
-                        callback.discarded();
-                    }
-                }
-            },
-            |_, _, &()| true,
-        );
+        send_presentation_for_surface(&surface, true, output, time, refresh, seq);
     }
 }
 

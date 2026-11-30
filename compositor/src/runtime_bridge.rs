@@ -41,6 +41,12 @@
 //!   request. When a sensitive surface is visible the op refuses
 //!   outright (`{"ok": false, "error": "refused: sensitive surface"}`)
 //!   and writes nothing, leaving the last good frame untouched.
+//!   The session lock adds the `lock-status` op (see
+//!   `session_lock.rs`): `{"v": 1, "op": "lock-status"}` replies
+//!   `{"ok": true, "op": "lock-status", "locked": <bool>}` — the
+//!   locked-state query every lock consumer (AI, relay, capture)
+//!   asks instead of tracking the protocol itself. It takes no
+//!   session and never engages or releases the lock.
 //!
 //! What does NOT exist yet (documented next steps, not silent gaps):
 //!
@@ -216,6 +222,9 @@ struct BridgeResponse {
     /// The PNG that was written, for `capture` success only.
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
+    /// The locked state, for `lock-status` only (see `session_lock.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locked: Option<bool>,
 }
 
 impl BridgeResponse {
@@ -229,6 +238,7 @@ impl BridgeResponse {
             width: None,
             height: None,
             path: None,
+            locked: None,
         }
     }
 
@@ -242,6 +252,21 @@ impl BridgeResponse {
             width: None,
             height: None,
             path: None,
+            locked: None,
+        }
+    }
+
+    fn lock_status_ok(locked: bool) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: "lock-status".to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: Some(locked),
         }
     }
 
@@ -255,6 +280,7 @@ impl BridgeResponse {
             width: Some(width),
             height: Some(height),
             path: Some(path.to_string()),
+            locked: None,
         }
     }
 }
@@ -583,7 +609,8 @@ impl BridgeServer {
 
 /// Handle one bridge request line. `close` is the Shell asking the
 /// compositor to close an application (ADR-0006 milestone 9); `ping` is
-/// the liveness check. Stage 4 adds `adopt` / `move` / `resize` /
+/// the liveness check; `lock-status` reports the session-lock state
+/// (see `session_lock.rs`). Stage 4 adds `adopt` / `move` / `resize` /
 /// `release` (see `adoption.rs` for the semantics and the exact error
 /// strings). Screen capture adds `capture` (see `capture.rs`): it
 /// records the request in `state.capture_request` and returns `None`
@@ -609,6 +636,7 @@ fn handle_bridge_request(state: &mut GenesisState, line: &[u8]) -> Option<Bridge
     }
     match request.op.as_str() {
         "ping" => Some(BridgeResponse::ok("ping", None)),
+        "lock-status" => Some(BridgeResponse::lock_status_ok(state.is_locked())),
         "capture" => {
             if state.capture_request.is_some() {
                 return Some(BridgeResponse::err("capture", "capture already pending"));

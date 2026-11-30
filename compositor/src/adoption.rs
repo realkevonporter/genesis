@@ -720,6 +720,13 @@ impl GenesisState {
     /// the page. Called on click-to-focus inside the content rect
     /// (see `input.rs`) and as the guard inside `set_keyboard_focus`.
     pub fn focus_adopted(&mut self, browser: &Window, chromium: &Window) {
+        // While locked, focus never moves off the lock surface — the
+        // guard in `set_keyboard_focus` does not cover this direct
+        // path (see `session_lock.rs`).
+        if self.is_locked() {
+            marker!("FOCUS REFUSED locked adopted");
+            return;
+        }
         let chromium_id = self
             .registry
             .records()

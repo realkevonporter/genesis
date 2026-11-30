@@ -62,6 +62,21 @@
 //!   with the hover rule; see `compositor/README.md` for the
 //!   ambiguity note.
 //!
+//! ## Locked input routing (session lock, see `session_lock.rs`)
+//!
+//! While locked, [`hit_test`] returns only the lock surface: the lock
+//! surface covers the whole output, so every pointer / touch point
+//! hits it, and no toplevel or layer can be hit at all. A press on it
+//! focuses it (never raises anything — it is not in the `Space`) and
+//! keys go to it; a press anywhere else is impossible, because there
+//! is no "anywhere else". Move / resize / popup grabs are refused at
+//! their request sites (`xdg_shell.rs`), and toplevel / layer /
+//! adopted focus moves are refused in `GenesisState` (`server.rs`,
+//! `adoption.rs`), so no path can move focus off the lock surface
+//! while locked. When the lock client dies without unlocking, the
+//! lock surface is gone and the hit-test finds nothing: input is
+//! dropped, and the session stays locked (fail-closed).
+//!
 //! ## Layer surfaces (the Shell migration)
 //!
 //! The Shell is a layer-shell `Background` surface, not a toplevel —
@@ -156,14 +171,16 @@ fn clamp_to_output(state: &GenesisState, location: Point<f64, Logical>) -> Point
     ))
 }
 
-/// What the pointer hit: a toplevel window in the `Space`, or a layer
-/// surface in the output's `LayerMap`. A layer hit never raises (layers
-/// are not in the `Space`) and never carries a registry id — the
-/// pointer/keyboard focus ids stay `None` for it, and markers report
-/// its namespace instead.
+/// What the pointer hit: a toplevel window in the `Space`, a layer
+/// surface in the output's `LayerMap`, or — while locked — the lock
+/// surface (see `session_lock.rs`). A lock hit never raises (the lock
+/// surface is not in the `Space`) and never carries a registry id or a
+/// layer namespace — the pointer/keyboard focus markers report `lock`
+/// for it.
 enum HitTarget {
     Window(Window),
     Layer(LayerSurface),
+    Lock(WlSurface),
 }
 
 /// What a hit-test found: a leaf surface (toplevel or layer), or a
@@ -185,10 +202,14 @@ impl Hit {
     }
 }
 
-/// The pointer/keyboard-focus id + layer for a hit: the registry id
-/// of the hit window, the namespace of a hit layer, or neither for a
-/// frame hit / empty space.
-fn focus_id_and_layer(state: &GenesisState, hit: &Option<Hit>) -> (Option<u64>, Option<String>) {
+/// The pointer/keyboard-focus id + layer + lock flag for a hit: the
+/// registry id of the hit window, the namespace of a hit layer, or
+/// neither for a frame hit / empty space. A lock hit sets the lock
+/// flag (see `HitTarget`).
+fn focus_id_and_layer(
+    state: &GenesisState,
+    hit: &Option<Hit>,
+) -> (Option<u64>, Option<String>, bool) {
     match hit {
         Some(Hit::Surface(HitTarget::Window(window), _, _)) => (
             state
@@ -198,11 +219,13 @@ fn focus_id_and_layer(state: &GenesisState, hit: &Option<Hit>) -> (Option<u64>, 
                 .find(|record| record.window == *window)
                 .map(|record| record.id),
             None,
+            false,
         ),
         Some(Hit::Surface(HitTarget::Layer(layer), _, _)) => {
-            (None, Some(layer.namespace().to_string()))
+            (None, Some(layer.namespace().to_string()), false)
         }
-        _ => (None, None),
+        Some(Hit::Surface(HitTarget::Lock(_), _, _)) => (None, None, true),
+        _ => (None, None, false),
     }
 }
 
@@ -260,6 +283,22 @@ fn layer_hit_test(
 /// here; a window-local origin would silently misroute surface-local
 /// coordinates for any window not at (0, 0).)
 fn hit_test(state: &GenesisState, location: Point<f64, Logical>) -> Option<Hit> {
+    // While locked, only the lock surface exists for input: it covers
+    // the whole output at (0, 0), so every point hits it — and no
+    // toplevel, layer, or adopted surface can be hit at all. When the
+    // lock client died without unlocking there is no lock surface
+    // left, so nothing is hit and the input is dropped (the session
+    // stays locked — see `session_lock.rs`).
+    if state.is_locked() {
+        return state.lock_surfaces().into_iter().next().map(|surface| {
+            Hit::Surface(
+                HitTarget::Lock(surface.clone()),
+                surface,
+                Point::<i32, Logical>::from((0, 0)),
+            )
+        });
+    }
+
     // Layers above windows first.
     for layer in [WlrLayer::Overlay, WlrLayer::Top] {
         if let Some((surface, leaf, origin)) = layer_hit_test(state, location, layer) {
@@ -459,16 +498,22 @@ pub fn pointer_motion(
     // the leaf surface under the pointer (subsurfaces are not registry
     // entries; the window is). A layer hit has no registry record, so
     // the id stays `None` and the marker reports the layer namespace.
-    // A frame hit focuses no surface.
-    let (focus_id, focus_layer) = focus_id_and_layer(state, &hit);
-    if focus_id != state.pointer_focus_id || focus_layer != state.pointer_focus_layer {
+    // A frame hit focuses no surface; a lock hit reports `lock` (see
+    // `HitTarget`).
+    let (focus_id, focus_layer, focus_lock) = focus_id_and_layer(state, &hit);
+    if focus_id != state.pointer_focus_id
+        || focus_layer != state.pointer_focus_layer
+        || focus_lock != state.pointer_focus_lock
+    {
         state.pointer_focus_id = focus_id;
         state.pointer_focus_layer = focus_layer.clone();
+        state.pointer_focus_lock = focus_lock;
         marker!(
             "POINTER FOCUS surface={} x={} y={}",
             focus_id
                 .map(|id| id.to_string())
                 .or_else(|| focus_layer.map(|namespace| format!("layer={namespace}")))
+                .or_else(|| focus_lock.then_some("lock".to_string()))
                 .unwrap_or_else(|| "(none)".to_string()),
             location.x as i32,
             location.y as i32
@@ -556,15 +601,20 @@ pub fn pointer_button(
         // focus from this press-time hit test before dispatching
         // — the same focus `pointer_motion` would compute at this
         // location. A no-op when the focus already agrees.
-        let (focus_id, focus_layer) = focus_id_and_layer(state, &hit);
-        if focus_id != state.pointer_focus_id || focus_layer != state.pointer_focus_layer {
+        let (focus_id, focus_layer, focus_lock) = focus_id_and_layer(state, &hit);
+        if focus_id != state.pointer_focus_id
+            || focus_layer != state.pointer_focus_layer
+            || focus_lock != state.pointer_focus_lock
+        {
             state.pointer_focus_id = focus_id;
             state.pointer_focus_layer = focus_layer.clone();
+            state.pointer_focus_lock = focus_lock;
             marker!(
                 "POINTER FOCUS surface={} x={} y={}",
                 focus_id
                     .map(|id| id.to_string())
                     .or_else(|| focus_layer.map(|namespace| format!("layer={namespace}")))
+                    .or_else(|| focus_lock.then_some("lock".to_string()))
                     .unwrap_or_else(|| "(none)".to_string()),
                 state.pointer_location.x as i32,
                 state.pointer_location.y as i32
@@ -595,6 +645,12 @@ pub fn pointer_button(
             // the layer surface (via pointer focus), but keyboard
             // focus stays where it is.
             Some(Hit::Surface(HitTarget::Layer(..), _, _)) => {}
+            // A press on the lock surface focuses it (never raises:
+            // it is not in the `Space`). While locked this is the
+            // only hit possible (see `hit_test`).
+            Some(Hit::Surface(HitTarget::Lock(surface), _, _)) => {
+                state.set_keyboard_focus_lock(&surface);
+            }
             // A press on the frame never reaches a client: the
             // window still raises + focuses (click-to-focus), then
             // the zone decides the grab. The title bar moves (a
@@ -700,6 +756,7 @@ pub fn pointer_button(
                 .as_ref()
                 .map(|namespace| format!("layer={namespace}"))
         })
+        .or_else(|| state.pointer_focus_lock.then_some("lock".to_string()))
         .unwrap_or_else(|| "(none)".to_string());
     marker!(
         "POINTER BUTTON button={button} state={} surface={surface_label}",
@@ -751,16 +808,26 @@ pub fn keyboard_key(
     time: u32,
 ) {
     state.note_input_activity();
-    let focus_id = state.keyboard_focus_id;
+    // While locked, keyboard focus is the lock surface (the id stays
+    // `None` — a lock surface has no registry record), so the marker
+    // reports `lock` instead of `(none)` (see `focus_changed`).
+    let focus_label = state
+        .keyboard_focus_id
+        .map(|id| id.to_string())
+        .or_else(|| {
+            state
+                .keyboard
+                .current_focus()
+                .filter(|surface| state.is_lock_surface(surface))
+                .map(|_| "lock".to_string())
+        })
+        .unwrap_or_else(|| "(none)".to_string());
     marker!(
-        "KEY key={keycode:?} state={} focus={}",
+        "KEY key={keycode:?} state={} focus={focus_label}",
         match key_state {
             KeyState::Pressed => "pressed",
             KeyState::Released => "released",
         },
-        focus_id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| "(none)".to_string())
     );
     let keyboard = state.keyboard.clone();
     keyboard.input::<(), _>(state, keycode, key_state, serial, time, |_, _, _| {
@@ -848,6 +915,11 @@ pub fn touch_down(
         // A layer that never wants keys: the touch still goes to the
         // layer surface, but keyboard focus stays where it is.
         Some(Hit::Surface(HitTarget::Layer(..), _, _)) => {}
+        // A touch on the lock surface focuses it (never raises).
+        // While locked this is the only hit possible (see `hit_test`).
+        Some(Hit::Surface(HitTarget::Lock(surface), _, _)) => {
+            state.set_keyboard_focus_lock(surface);
+        }
         // A touch on the frame raises + focuses the window but
         // starts no grab (G1 wires pointer grabs only) and never
         // reaches a client.
@@ -877,6 +949,7 @@ pub fn touch_down(
                     .map(|record| record.id.to_string()),
                 Hit::Surface(HitTarget::Layer(layer), _, _) =>
                     Some(format!("layer={}", layer.namespace())),
+                Hit::Surface(HitTarget::Lock(_), _, _) => Some("lock".to_string()),
                 Hit::Frame(_, zone) => Some(format!("frame:{zone:?}")),
             })
             .unwrap_or_else(|| "(none)".to_string())
