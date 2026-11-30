@@ -104,7 +104,7 @@ type NestedSceneElements = (
 /// while the capture pass prepends them to the same list (first in
 /// the list is topmost — see `run_capture`).
 fn collect_nested_elements(
-    state: &GenesisState,
+    state: &mut GenesisState,
     renderer: &mut GlesRenderer,
 ) -> Result<NestedSceneElements, Box<dyn std::error::Error>> {
     let space_elements = state
@@ -172,6 +172,11 @@ fn collect_nested_elements(
                 .collect();
         }
     }
+    // G2: insert each framed window's frame element immediately
+    // after its root element (below the client surface, above lower
+    // windows). Runs after the rounding swap so a Rounded root is
+    // matched by the same surface id. The nested backend is scale 1.
+    elements = crate::frame::insert_frame_elements(state, renderer, elements, 1);
     let popups = popup_elements(state, renderer, 1.0);
     Ok((elements, popups))
 }

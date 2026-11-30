@@ -512,6 +512,13 @@ pub fn pointer_button(
     time: u32,
 ) {
     state.note_input_activity();
+    // G2: a button release clears the pressed-button fill (the press
+    // arm below sets it). A redraw is requested when the tracked
+    // press actually changes, or the fill would stick until the next
+    // motion event.
+    if button_state == ButtonState::Released && state.frame_button_pressed.take().is_some() {
+        state.needs_redraw = true;
+    }
     if button_state == ButtonState::Pressed {
         let hit = hit_test(state, state.pointer_location);
         // Re-sync the pointer (dispatch) focus to the surface
@@ -624,10 +631,29 @@ pub fn pointer_button(
                             start_resize_grab(state, window, toplevel, edge, serial);
                         }
                     }
-                    // Buttons are swallowed — G3 wires their actions.
+                    // G2: the press arms this button's pressed fill
+                    // (see `frame.rs` `frame_specs`); the release
+                    // clears it at the top of this function. The
+                    // button is still swallowed — G3 wires the action.
+                    FrameZone::Button => {
+                        let target = state
+                            .registry
+                            .records()
+                            .iter()
+                            .find(|record| record.window == window)
+                            .map(|record| record.id);
+                        if let (Some(id), Some(rect)) = (target, state.frame_rect(&window)) {
+                            if let Some(button) =
+                                crate::frame::button_at(rect, state.pointer_location)
+                            {
+                                state.frame_button_pressed = Some((id, button));
+                                state.needs_redraw = true;
+                            }
+                        }
+                    }
                     // Content never reaches this arm: `hit_test`
                     // only returns non-content frame zones.
-                    FrameZone::Button | FrameZone::Content => {}
+                    FrameZone::Content => {}
                 }
             }
             None => {}
