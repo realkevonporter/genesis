@@ -80,7 +80,18 @@ wayland-protocols-wlr = { version = "0.3", features = ["server"] }
 # PNG encoding for the bridge `capture` op (see `capture.rs`): the
 # `png` crate encodes the read-back RGBA buffer as `latest.png`.
 # Pure Rust, no system library; already fetched from crates.io.
+# D1(a) also decodes PNGs with it (see `icon.rs`): the title-bar
+# app icons are PNG files in the image, so no new image dependency
+# is needed for the icon channel.
 png = "0.18"
+# The frame title font (D1(a), see `text.rs`): `fontdue` parses the
+# bundled DejaVu Sans Bold and rasterizes glyphs to coverage
+# bitmaps. One small pure-Rust crate (closure: `fontdue` +
+# `ttf-parser` + `hashbrown` + `foldhash` + `allocator-api2` +
+# `equivalent`) — not `cosmic-text`, whose shaping/layout engine is
+# overkill for a single-line title. No system libraries, no
+# fontconfig; the font is bundled, so CI needs no font installed.
+fontdue = "0.9"
 # The `pixman` crate's `Image` type, so the DRM backend's Pixman
 # renderer arm can name the offscreen target of Smithay's
 # `Offscreen<Image>` impl in the shared capture path (see

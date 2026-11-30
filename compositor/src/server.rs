@@ -81,10 +81,12 @@ use crate::{
     drm::DrmRenderer,
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
     frame::{CachedFrameBuffer, FrameButton},
+    icon::IconCache,
     marker, output as output_mod,
     runtime_bridge::{self, SessionId},
     session_lock::SessionLock,
     surface_registry::SurfaceRegistry,
+    text::{FrameText, FONT_NAME},
 };
 
 /// Events a client reports through its [`ClientData`]. Drained by the main
@@ -284,6 +286,14 @@ pub struct GenesisState {
     /// no pressed-button query, so the press has to be tracked here
     /// for the frame's pressed fill to render.
     pub frame_button_pressed: Option<(u64, FrameButton)>,
+    /// The frame title font (D1(a), see `text.rs`): the bundled
+    /// DejaVu Sans Bold parsed once at startup. `None` inside means
+    /// the bundled bytes failed to parse — the nested check fails on
+    /// the `FRAME TEXT font=missing` marker (see `new_inner`).
+    pub frame_text: FrameText,
+    /// The per-app title-icon cache (D1(a), see `icon.rs`): icons
+    /// load lazily per app id on first frame need.
+    pub icon_cache: IconCache,
 
     /// Serials handed to clients for input/focus events.
     serial_counter: u32,
@@ -491,6 +501,20 @@ impl GenesisState {
             );
         }
 
+        // D1(a): parse the bundled title font once, at startup, for
+        // both backends. One marker names the outcome, so the log
+        // (and the nested check) can tell whether titles can render
+        // — the font is compiled in, so `missing` can only mean the
+        // bundled bytes are corrupt (a bad commit, pinned by the
+        // `text.rs` unit test).
+        let frame_text = FrameText::load();
+        if frame_text.available() {
+            marker!("FRAME TEXT font={FONT_NAME} source=bundled");
+        } else {
+            marker!("FRAME TEXT font=missing source=bundled");
+        }
+        let icon_cache = IconCache::new();
+
         Self {
             dh: dh.clone(),
             compositor_state,
@@ -535,6 +559,8 @@ impl GenesisState {
             rounded_program_failed: false,
             frame_buffers: HashMap::new(),
             frame_button_pressed: None,
+            frame_text,
+            icon_cache,
             serial_counter: 1,
             pointer_location: (0.0, 0.0).into(),
             pointer_focus_id: None,
@@ -893,6 +919,11 @@ impl GenesisState {
                     &record.title
                 }
             );
+            // D1(a): the title (and the icon it selects) is part of
+            // the cached frame buffer — a metadata change must
+            // re-raster the frame, or a title set after the first
+            // frame would never show.
+            self.needs_redraw = true;
         }
     }
 }

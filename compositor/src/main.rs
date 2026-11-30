@@ -59,6 +59,7 @@ mod drm;
 mod foreign_toplevel;
 mod frame;
 mod grabs;
+mod icon;
 mod idle;
 mod input;
 mod logging;
@@ -69,6 +70,7 @@ mod runtime_bridge;
 mod server;
 mod session_lock;
 mod surface_registry;
+mod text;
 mod xdg_shell;
 
 use std::process::ExitCode;

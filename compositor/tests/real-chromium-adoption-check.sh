@@ -29,7 +29,15 @@
 #       intact above the rect, and Chromium opened exactly one
 #       toplevel. The page is a SUB-RECTANGLE of the Chromium window —
 #       titlebar + infobar + shadow margins sit around it — so the
-#       check never asserts the page "fills" the rect.
+#       check never asserts the page "fills" the rect. One exception
+#       to the full-image scan, the white (infobar) scan only: rows
+#       above the client origin are the Genesis frame title-bar band,
+#       not Chromium — the frame's white icon/monogram lives there
+#       (D1(a)) and would read as stray infobar pixels — so the white
+#       scan ignores y < ORIGIN_Y (see `scan`'s y_floor). The red and
+#       titlebar scans keep the whole image: a misplaced Chromium
+#       window still trips them, and the infobar-inside-the-rect
+#       assertion is unchanged.
 #   R2  resize: bridge resize to a narrower rect sends
 #       xdg_toplevel.configure to real Chromium, which commits a new
 #       size (any size other than the initial one — Chrome commits
@@ -499,7 +507,7 @@ bridge_event_wait() {
 # --- PNG decoder + scan -----------------------------------------------------
 # pngcheck.py <path> info | pixel <x> <y> | pixel-near <x> <y> r g b tol
 #                 | bbox <r> <g> <b> <tol>
-#                 | scan <r> <g> <b> <tol> <rx> <ry> <rw> <rh>
+#                 | scan <r> <g> <b> <tol> <rx> <ry> <rw> <rh> [y_floor]
 # Stdlib only (zlib + struct): parses IHDR, concatenates IDAT,
 # decompresses, and undoes all five PNG filter types. Asserts bit
 # depth 8, colour type 6 (RGBA), non-interlaced — the shape the
@@ -509,6 +517,11 @@ bridge_event_wait() {
 # grace ring (the "no second window / clipped" measurement). `bbox`
 # reports the bounding box + count of pixels near a colour (the
 # Browser chrome strip's box bounds the Browser window's origin).
+# The optional `y_floor` ignores rows above it entirely (count,
+# bbox, outside) — the white scan passes the client origin so the
+# Genesis frame title-bar band above it (frame icon/monogram, white)
+# is not mistaken for Chromium's infobar; the red and titlebar scans
+# pass none, so a misplaced window still trips them.
 cat >"$WORK/pngcheck.py" <<'PYEOF'
 import struct
 import sys
@@ -644,10 +657,14 @@ def main():
         want = tuple(int(v) for v in sys.argv[3:6])
         tol = int(sys.argv[6])
         rx, ry, rw, rh = (int(v) for v in sys.argv[7:11])
+        # Optional 12th arg: ignore rows above this y entirely
+        # (count, bbox, outside) — the frame title-bar band, see
+        # the header comment. Default 0: no rows ignored.
+        y_floor = int(sys.argv[11]) if len(sys.argv) > 11 else 0
         count = 0
         outside = 0
         minx, miny, maxx, maxy = width, height, -1, -1
-        for y in range(height):
+        for y in range(y_floor, height):
             for x in range(width):
                 off = (y * width + x) * 4
                 if near(pixels[off:off + 4], want, tol):
@@ -935,7 +952,7 @@ if capture_png; then
         R1_GRAY_COUNT="$(scan_value "$R1_GRAY" count)"
         R1_GRAY_OUTSIDE="$(scan_value "$R1_GRAY" outside)"
         R1_GRAY_BBOX="$(scan_bbox "$R1_GRAY")"
-        R1_WHITE="$(pngcheck "$CAPTURE_PNG" scan $INFOBAR_R $INFOBAR_G $INFOBAR_B 0 $RECT_OX $RECT_OY $RECT_W $RECT_H)"
+        R1_WHITE="$(pngcheck "$CAPTURE_PNG" scan $INFOBAR_R $INFOBAR_G $INFOBAR_B 0 $RECT_OX $RECT_OY $RECT_W $RECT_H $ORIGIN_Y)"
         R1_WHITE_COUNT="$(scan_value "$R1_WHITE" count)"
         R1_WHITE_OUTSIDE="$(scan_value "$R1_WHITE" outside)"
         R1_WHITE_BBOX="$(scan_bbox "$R1_WHITE")"
@@ -1043,7 +1060,7 @@ if capture_png; then
     R2_GRAY_COUNT="$(scan_value "$R2_GRAY" count)"
     R2_GRAY_OUTSIDE="$(scan_value "$R2_GRAY" outside)"
     R2_GRAY_BBOX="$(scan_bbox "$R2_GRAY")"
-    R2_WHITE="$(pngcheck "$CAPTURE_PNG" scan $INFOBAR_R $INFOBAR_G $INFOBAR_B 0 $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $RESIZED_W $RECT_H)"
+    R2_WHITE="$(pngcheck "$CAPTURE_PNG" scan $INFOBAR_R $INFOBAR_G $INFOBAR_B 0 $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $RESIZED_W $RECT_H $ORIGIN_Y)"
     R2_WHITE_OUTSIDE="$(scan_value "$R2_WHITE" outside)"
     R2_WHITE_BBOX="$(scan_bbox "$R2_WHITE")"
     echo "real-chromium-adoption-check: R2: red count=$R2_COUNT (R1=$R1_COUNT) outside=$R2_OUTSIDE bbox=$R2_BBOX"
@@ -1457,7 +1474,7 @@ if [ "$R8_OK" = 1 ]; then
         R8_GRAY="$(pngcheck "$CAPTURE_PNG" scan $TITLEBAR_R $TITLEBAR_G $TITLEBAR_B $TITLEBAR_TOL $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $GROW_RECT_W $GROW_RECT_H)"
         R8_GRAY_OUTSIDE="$(scan_value "$R8_GRAY" outside)"
         R8_GRAY_BBOX="$(scan_bbox "$R8_GRAY")"
-        R8_WHITE="$(pngcheck "$CAPTURE_PNG" scan $INFOBAR_R $INFOBAR_G $INFOBAR_B 0 $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $GROW_RECT_W $GROW_RECT_H)"
+        R8_WHITE="$(pngcheck "$CAPTURE_PNG" scan $INFOBAR_R $INFOBAR_G $INFOBAR_B 0 $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $GROW_RECT_W $GROW_RECT_H $ORIGIN_Y)"
         R8_WHITE_OUTSIDE="$(scan_value "$R8_WHITE" outside)"
         R8_WHITE_BBOX="$(scan_bbox "$R8_WHITE")"
         echo "real-chromium-adoption-check: R8: red count=$R8_COUNT (R2=$R2_COUNT) outside=$R8_OUTSIDE bbox=$R8_BBOX"
@@ -1647,7 +1664,7 @@ if [ "$R9_OK" = 1 ]; then
         R9_GRAY="$(pngcheck "$CAPTURE_PNG" scan $TITLEBAR_R $TITLEBAR_G $TITLEBAR_B $TITLEBAR_TOL $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $R9_RECT_W $R9_RECT_H)"
         R9_GRAY_OUTSIDE="$(scan_value "$R9_GRAY" outside)"
         R9_GRAY_BBOX="$(scan_bbox "$R9_GRAY")"
-        R9_WHITE="$(pngcheck "$CAPTURE_PNG" scan $INFOBAR_R $INFOBAR_G $INFOBAR_B 0 $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $R9_RECT_W $R9_RECT_H)"
+        R9_WHITE="$(pngcheck "$CAPTURE_PNG" scan $INFOBAR_R $INFOBAR_G $INFOBAR_B 0 $((ORIGIN_X + RECT_X)) $((ORIGIN_Y + RECT_Y)) $R9_RECT_W $R9_RECT_H $ORIGIN_Y)"
         R9_WHITE_OUTSIDE="$(scan_value "$R9_WHITE" outside)"
         R9_WHITE_BBOX="$(scan_bbox "$R9_WHITE")"
         echo "real-chromium-adoption-check: R9: red count=$R9_COUNT (before=$R9_COUNT_BEFORE) outside=$R9_OUTSIDE bbox=$R9_BBOX"
