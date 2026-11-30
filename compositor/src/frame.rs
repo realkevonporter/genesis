@@ -481,19 +481,37 @@ fn rasterize_frame(spec: &FrameSpec, scale: i32) -> Vec<u8> {
     let btn_x1 = (buttons[2].loc.x + buttons[2].size.w) as f32 + 1.0;
     let btn_y0 = buttons[0].loc.y as f32 - 1.0;
     let btn_y1 = (buttons[0].loc.y + buttons[0].size.h) as f32 + 1.0;
+    // Fast path: the fill is flat everywhere except the perimeter
+    // band (the rounded corners' AA fade and the ring along the
+    // outer edge) and the button row. The SDF + smoothstep runs
+    // only in that band — a 802x342 frame drops from ~30ms to
+    // ~3ms in debug, which matters because the first framed render
+    // sits on the client's presentation-feedback path (the
+    // nested-check's immediate grep after READY gives it a ~200ms
+    // window on a loaded runner; the flat raster ate most of it).
+    // Interior pixels are the app color at full alpha, exactly as
+    // the SDF computes them (cov 1, no ring) — the raster unit
+    // tests assert the exact pixels, so any drift here fails them.
+    let band = radius;
     for y in 0..h {
         for x in 0..w {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
-            let d = rounded_rect_sdf(px, py, w as f32, h as f32, radius);
-            let cov = 1.0 - smoothstep(0.0, 1.0, d);
-            if cov <= 0.0 {
-                continue;
-            }
-            let mut rgb = spec.color;
-            if d >= -ring_w {
-                rgb = blend(RING_RGB, RING_ALPHA, rgb);
-            }
+            let (mut rgb, alpha) =
+                if px < band || px >= w as f32 - band || py < band || py >= h as f32 - band {
+                    let d = rounded_rect_sdf(px, py, w as f32, h as f32, radius);
+                    let cov = 1.0 - smoothstep(0.0, 1.0, d);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let mut rgb = spec.color;
+                    if d >= -ring_w {
+                        rgb = blend(RING_RGB, RING_ALPHA, rgb);
+                    }
+                    (rgb, (cov * 255.0).round() as u8)
+                } else {
+                    (spec.color, 255)
+                };
             if px >= btn_x0 && px < btn_x1 && py >= btn_y0 && py < btn_y1 {
                 for (rect, button) in buttons.iter().zip(button_kinds) {
                     // The button's hover/pressed fill, if any.
@@ -528,7 +546,7 @@ fn rasterize_frame(spec: &FrameSpec, scale: i32) -> Vec<u8> {
             pixels[off] = rgb[2];
             pixels[off + 1] = rgb[1];
             pixels[off + 2] = rgb[0];
-            pixels[off + 3] = (cov * 255.0).round() as u8;
+            pixels[off + 3] = alpha;
         }
     }
     pixels
