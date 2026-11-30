@@ -28,14 +28,23 @@
 //!   `stop` ends the manager's stream (`finished` is sent back).
 //! * `close` forwards to the compositor's existing close path
 //!   ([`GenesisState::close_surface`]); maximize / fullscreen set
-//!   the corresponding xdg-toplevel state and send a configure
-//!   (maximize / fullscreen also configure the output size and move
-//!   the window to (0, 0)). Minimize has NO xdg-toplevel state —
-//!   xdg-shell defines none — so it is manager-side bookkeeping,
-//!   reported in the `state` array: the window is unmapped from the
-//!   scene (it stops rendering and receiving input) until it is
-//!   unminimized, and a configure is still sent so the client knows
-//!   something changed.
+//!   the corresponding xdg-toplevel state and send a configure with
+//!   a CONTENT size — maximized configures the work-area size minus
+//!   the frame insets (the frame stays visible, its top at the
+//!   work-area origin), fullscreen configures the full output size
+//!   with no frame — and unmaximize / unfullscreen restore the
+//!   content size saved on entry (G4). Minimize has NO xdg-toplevel
+//!   state — xdg-shell defines none — so it is manager-side
+//!   bookkeeping, reported in the `state` array: the window is
+//!   unmapped from the scene (it stops rendering and receiving
+//!   input) until it is unminimized, and a configure is still sent
+//!   so the client knows something changed.
+//!
+//!   Manager state survives a host remap (G4): when a surface dies
+//!   its state (maximized / fullscreen / minimized, the saved
+//!   location + size, the minimize hint) is retained under its
+//!   Runtime session id, and the new surface the same session opens
+//!   restores it — see [`RetainedManagerState`].
 //!
 //! What it deliberately does NOT do:
 //!
@@ -73,7 +82,8 @@
 //! `reconcile_surfaces`, so announcements lag a toplevel's creation
 //! by at most one main-loop iteration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use smithay::{
     desktop::{layer_map_for_output, Window},
@@ -84,7 +94,7 @@ use smithay::{
             Resource, Weak,
         },
     },
-    utils::{Logical, Point, Rectangle},
+    utils::{Logical, Point, Rectangle, Size},
     wayland::{
         foreign_toplevel_list::{
             ForeignToplevelHandle, ForeignToplevelListHandler, ForeignToplevelListState,
@@ -97,7 +107,11 @@ use wayland_protocols_wlr::foreign_toplevel::v1::server::{
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
 
-use crate::{marker, server::GenesisState};
+use crate::{
+    marker,
+    runtime_bridge::SessionId,
+    server::{maximized_content_size, surface_location_for_frame_origin, GenesisState},
+};
 
 /// The advertised `zwlr_foreign_toplevel_manager_v1` version: 2, per
 /// the plan ("protocol version 2 in wlroots"). The upstream XML
@@ -220,10 +234,86 @@ fn decode_state(bytes: &[u8]) -> Vec<ManagerStateFlag> {
         .collect()
 }
 
+/// How long a toplevel's manager state is retained after its surface
+/// dies, waiting for the same session to reappear with a new surface.
+/// A host remap recreates the surface in the same call, so the gap
+/// is ~0 loop iterations; 10 s is a generous backstop. Past the TTL
+/// the entry is dropped at restore time instead of applied: a real
+/// close must not leave state behind that a later process reusing
+/// the pid could inherit (the session id is `runtime:<pid>` until
+/// the Runtime passes real ids). A tighter prune — dropping the
+/// retained state the moment the client's Wayland connection goes
+/// away — would need a hook in `drain_client_events` (server.rs),
+/// which is outside G4's file list; the TTL is the backstop, not
+/// the precise mechanism.
+const RETAIN_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Manager state retained across a surface's destruction, keyed by
+/// the Runtime session id (see `ForeignToplevelManagerState::
+/// retained`). The manager entry itself stays surface-keyed while
+/// live — the protocol requires it (handle resources are created
+/// per-toplevel with the surface id as data, `closed` is sent
+/// per-toplevel, the Smithay list handle is per-toplevel) — so what
+/// survives a remap is the state, re-applied to the new surface's
+/// fresh entry by `ensure_manager_entry`.
+#[derive(Debug, Clone)]
+struct RetainedManagerState {
+    minimized: bool,
+    rectangle: Option<(i32, i32, i32, i32)>,
+    saved_location: Option<Point<i32, Logical>>,
+    minimized_location: Option<Point<i32, Logical>>,
+    saved_size: Option<Size<i32, Logical>>,
+    maximized: bool,
+    fullscreen: bool,
+    retained_at: Instant,
+}
+
+impl RetainedManagerState {
+    /// Capture the restorable state of a closing entry. `None` when
+    /// there is nothing to restore (windowed, unminimized, no saved
+    /// location/size, no rectangle) — a plain window leaves no
+    /// retained entry behind. The maximized/fullscreen bits come
+    /// from the entry's last-sent `state` array, which every manager
+    /// request and every sync keeps current (see
+    /// `send_manager_state`); the toplevel itself is already gone
+    /// by the time the entry closes, so there is nothing else to
+    /// read them from.
+    fn capture(entry: &ManagedToplevel) -> Option<Self> {
+        let flags = decode_state(&entry.state);
+        let maximized = flags.contains(&ManagerStateFlag::Maximized);
+        let fullscreen = flags.contains(&ManagerStateFlag::Fullscreen);
+        if !entry.minimized
+            && !maximized
+            && !fullscreen
+            && entry.saved_location.is_none()
+            && entry.minimized_location.is_none()
+            && entry.saved_size.is_none()
+            && entry.rectangle.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            minimized: entry.minimized,
+            rectangle: entry.rectangle,
+            saved_location: entry.saved_location,
+            minimized_location: entry.minimized_location,
+            saved_size: entry.saved_size,
+            maximized,
+            fullscreen,
+            retained_at: Instant::now(),
+        })
+    }
+}
+
 /// One toplevel as the manager + list protocols see it.
 struct ManagedToplevel {
     /// The compositor-assigned surface id (see `SurfaceRegistry`).
     surface_id: u64,
+    /// The Runtime session this toplevel belongs to (see
+    /// `SurfaceRecord::session`): the key its manager state is
+    /// retained under when the surface dies, so a remapped surface
+    /// (same session, new surface id) restores it.
+    session: SessionId,
     /// One handle resource per bound manager client. Weak: a client
     /// that destroys its handle (or disconnects) drops out of this
     /// list without any action from the compositor.
@@ -247,6 +337,14 @@ struct ManagedToplevel {
     /// fullscreened, restored when both are unset. `None` while
     /// neither is set (or while the window was never moved for them).
     saved_location: Option<Point<i32, Logical>>,
+    /// The content size saved alongside `saved_location`: the
+    /// committed client size before the window expanded. Restored
+    /// as `pending.size` when both Maximized and Fullscreen are
+    /// unset — the compositor owns restore sizes now (the host's
+    /// saved-size machinery went away with S1; a sizeless configure
+    /// would leave the client at expanded geometry). `None` while
+    /// neither is set.
+    saved_size: Option<Size<i32, Logical>>,
     /// Window location saved when the window was minimized, restored
     /// on unminimize. `None` while not minimized.
     minimized_location: Option<Point<i32, Logical>>,
@@ -264,6 +362,13 @@ pub struct ForeignToplevelManagerState {
     managers: Vec<ZwlrForeignToplevelManagerV1>,
     /// One entry per live toplevel.
     toplevels: Vec<ManagedToplevel>,
+    /// Manager state retained across a surface's destruction, keyed
+    /// by the Runtime session id (see [`RetainedManagerState`]).
+    /// A remapped surface (same session, new surface id) takes its
+    /// session's entry when its manager entry is created, so
+    /// maximized / fullscreen / minimized survive the host
+    /// destroying and recreating its surface (`Wayland::remap`).
+    retained: HashMap<SessionId, RetainedManagerState>,
 }
 
 impl ForeignToplevelManagerState {
@@ -277,6 +382,7 @@ impl ForeignToplevelManagerState {
             global,
             managers: Vec::new(),
             toplevels: Vec::new(),
+            retained: HashMap::new(),
         }
     }
 
@@ -439,16 +545,19 @@ impl GenesisState {
     /// a request that mutates entry state must not silently lose
     /// the mutation when the sync later creates a fresh entry.
     fn ensure_entry_for_record(&mut self, surface_id: u64) {
-        let Some((app_id, title, state_bytes)) = self.registry.get(surface_id).map(|record| {
-            (
-                record.app_id.clone(),
-                record.title.clone(),
-                Self::state_array_for(&record.toplevel, false),
-            )
-        }) else {
+        let Some((session, app_id, title, state_bytes)) =
+            self.registry.get(surface_id).map(|record| {
+                (
+                    record.session.clone(),
+                    record.app_id.clone(),
+                    record.title.clone(),
+                    Self::state_array_for(&record.toplevel, false),
+                )
+            })
+        else {
             return;
         };
-        self.ensure_manager_entry(surface_id, &app_id, &title, &state_bytes);
+        self.ensure_manager_entry(surface_id, &session, &app_id, &title, &state_bytes);
     }
 
     /// Live manager-handle resources for a toplevel (dead weaks
@@ -511,21 +620,22 @@ impl GenesisState {
         // Snapshot the live toplevels first: ensuring entries below
         // borrows the manager state, and the snapshot must not hold
         // a registry borrow across it.
-        let live: Vec<(u64, String, String, Vec<u8>)> = self
+        let live: Vec<(u64, SessionId, String, String, Vec<u8>)> = self
             .registry
             .records()
             .iter()
             .map(|record| {
                 (
                     record.id,
+                    record.session.clone(),
                     record.app_id.clone(),
                     record.title.clone(),
                     Self::state_array_for(&record.toplevel, self.is_minimized(record.id)),
                 )
             })
             .collect();
-        for (id, app_id, title, state_bytes) in &live {
-            let created = self.ensure_manager_entry(*id, app_id, title, state_bytes);
+        for (id, session, app_id, title, state_bytes) in &live {
+            let created = self.ensure_manager_entry(*id, session, app_id, title, state_bytes);
             if !created {
                 // The entry pre-dates this manager: this manager has
                 // not seen the toplevel yet, so announce it to this
@@ -549,9 +659,16 @@ impl GenesisState {
     /// Create the manager + list entry for a toplevel if it does not
     /// exist yet, announcing it to every bound manager. Returns
     /// whether the entry was created (false = it already existed).
+    ///
+    /// G4: a remapped surface restores the manager state its session
+    /// retained when the old surface died (same session, new surface
+    /// id — see `restore_retained_manager_state`). The restore runs
+    /// before the announcement, so the first `state` event the
+    /// manager clients see already carries the restored states.
     fn ensure_manager_entry(
         &mut self,
         surface_id: u64,
+        session: &SessionId,
         app_id: &str,
         title: &str,
         state_bytes: &[u8],
@@ -563,26 +680,136 @@ impl GenesisState {
         {
             return false;
         }
+        // Take any retained state for this session: taking removes
+        // it, so the restore runs exactly once. A retained entry
+        // past its TTL is dropped instead of applied (see
+        // `RETAIN_TTL`).
+        let retained = match self.foreign_toplevel_manager_state.retained.remove(session) {
+            Some(retained) if retained.retained_at.elapsed() <= RETAIN_TTL => Some(retained),
+            Some(_) => {
+                marker!("MANAGER RETAINED STALE session={session} dropped");
+                None
+            }
+            None => None,
+        };
         let list_handle = self
             .foreign_toplevel_list_state
             .new_toplevel::<Self>(title.to_string(), app_id.to_string());
+        let (minimized, rectangle, saved_location, saved_size, minimized_location) = match &retained
+        {
+            Some(retained) => (
+                retained.minimized,
+                retained.rectangle,
+                retained.saved_location,
+                retained.saved_size,
+                retained.minimized_location,
+            ),
+            None => (false, None, None, None, None),
+        };
         self.foreign_toplevel_manager_state
             .toplevels
             .push(ManagedToplevel {
                 surface_id,
+                session: session.clone(),
                 handles: Vec::new(),
                 list_handle: Some(list_handle),
                 title: title.to_string(),
                 app_id: app_id.to_string(),
                 state: state_bytes.to_vec(),
-                minimized: false,
-                rectangle: None,
-                saved_location: None,
-                minimized_location: None,
+                minimized,
+                rectangle,
+                saved_location,
+                saved_size,
+                minimized_location,
             });
-        self.announce_to_managers(surface_id, app_id, title, state_bytes);
+        let mut announced_state = state_bytes.to_vec();
+        if let Some(retained) = retained {
+            self.restore_retained_manager_state(surface_id, retained);
+            // The restore re-applied the xdg states, so the
+            // announced state is recomputed from the toplevel
+            // (the bytes the caller computed predate the restore).
+            if let Some(record) = self.registry.get(surface_id) {
+                announced_state =
+                    Self::state_array_for(&record.toplevel, self.is_minimized(surface_id));
+                if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
+                    entry.state = announced_state.clone();
+                }
+            }
+        }
+        self.announce_to_managers(surface_id, app_id, title, &announced_state);
         marker!("MANAGER TOPLEVEL id={surface_id} app_id={app_id} title={title}");
         true
+    }
+
+    /// G4: re-apply a session's retained manager state to its new
+    /// surface. Called from `ensure_manager_entry`, before the new
+    /// toplevel is announced — the caller recomputes the announced
+    /// state bytes after this returns, so the first `state` event
+    /// the manager clients see already carries the restored states.
+    /// The configure-size rules mirror the manager setters (see
+    /// `manager_set_maximized` / `manager_set_fullscreen`):
+    /// fullscreen wins over maximized (armed underneath), maximized
+    /// configures the content size, and a windowed restore sends a
+    /// sizeless configure — the client keeps the size it committed
+    /// for the new surface, and the saved size applies on the later
+    /// unmaximize / unfullscreen.
+    fn restore_retained_manager_state(&mut self, surface_id: u64, retained: RetainedManagerState) {
+        let Some((window, toplevel)) = self
+            .registry
+            .get(surface_id)
+            .map(|record| (record.window.clone(), record.toplevel.clone()))
+        else {
+            return;
+        };
+        let maximized = retained.maximized;
+        let fullscreen = retained.fullscreen;
+        let minimized = retained.minimized;
+        toplevel.with_pending_state(|pending| {
+            if maximized {
+                pending.states.set(ToplevelState::Maximized);
+            }
+            if fullscreen {
+                pending.states.set(ToplevelState::Fullscreen);
+            }
+            pending.size = if fullscreen {
+                Some(self.output_size)
+            } else if maximized {
+                Some(maximized_content_size(self.work_area().size))
+            } else {
+                None
+            };
+        });
+        toplevel.send_configure();
+        if minimized {
+            // Minimized: the new window stays unmapped — its saved
+            // location is already on the entry, for the later
+            // unminimize. The expanded placement below must not
+            // re-map it. And like a direct minimize (see
+            // `manager_set_minimized`), keyboard focus moves to the
+            // topmost remaining window when the new surface holds
+            // it — a minimized window cannot be the focused window.
+            self.space.unmap_elem(&window);
+            if self.keyboard_focus_id == Some(surface_id) {
+                self.keyboard_focus_id = None;
+                let topmost = self.space.elements().next_back().cloned();
+                self.set_keyboard_focus(topmost.as_ref());
+            }
+        } else if fullscreen {
+            // Fullscreen has no frame: the surface fills the output.
+            self.space.map_element(window, (0, 0), false);
+        } else if maximized {
+            // Maximized: the surface sits so the frame lands at the
+            // work-area origin.
+            let location = surface_location_for_frame_origin(self.work_area().loc);
+            self.space.map_element(window, location, false);
+        }
+        // A windowed (neither maximized nor fullscreen) restore
+        // leaves the window where `place_window` put it: the saved
+        // location only exists alongside an expanded state.
+        self.needs_redraw = true;
+        marker!(
+            "MANAGER RESTORE id={surface_id} maximized={maximized} fullscreen={fullscreen} minimized={minimized}"
+        );
     }
 
     /// Send a `toplevel` event (with title / app_id / output_enter /
@@ -639,6 +866,13 @@ impl GenesisState {
     /// The toplevel is gone: send `closed` to every manager client
     /// holding a handle for it, close the list handle, and drop the
     /// entry (plus any adoption record for it).
+    ///
+    /// G4: before dropping it, retain the entry's state under its
+    /// session (see [`RetainedManagerState`]) so a remapped surface
+    /// — same session, new surface id — restores it. The
+    /// protocol-visible part still closes: the manager clients get
+    /// `closed` for the old toplevel and a fresh `toplevel` event
+    /// for the new one; only the state bridges the gap.
     fn close_manager_entry(&mut self, surface_id: u64) {
         let Some(entry) = self
             .foreign_toplevel_manager_state
@@ -649,6 +883,13 @@ impl GenesisState {
         else {
             return;
         };
+        if let Some(retained) = RetainedManagerState::capture(&entry) {
+            let session = entry.session.clone();
+            self.foreign_toplevel_manager_state
+                .retained
+                .insert(session.clone(), retained);
+            marker!("MANAGER RETAIN id={surface_id} session={session}");
+        }
         for weak in &entry.handles {
             if let Ok(handle) = weak.upgrade() {
                 handle.closed();
@@ -672,20 +913,21 @@ impl GenesisState {
     ///   `done`) and to the list handle;
     /// * entries for toplevels that are gone are closed.
     pub fn sync_foreign_toplevels(&mut self) {
-        let live: Vec<(u64, String, String, Vec<u8>)> = self
+        let live: Vec<(u64, SessionId, String, String, Vec<u8>)> = self
             .registry
             .records()
             .iter()
             .map(|record| {
                 (
                     record.id,
+                    record.session.clone(),
                     record.app_id.clone(),
                     record.title.clone(),
                     Self::state_array_for(&record.toplevel, self.is_minimized(record.id)),
                 )
             })
             .collect();
-        let live_ids: HashSet<u64> = live.iter().map(|(id, _, _, _)| *id).collect();
+        let live_ids: HashSet<u64> = live.iter().map(|(id, _, _, _, _)| *id).collect();
         let gone: Vec<u64> = self
             .foreign_toplevel_manager_state
             .toplevels
@@ -696,8 +938,8 @@ impl GenesisState {
         for id in gone {
             self.close_manager_entry(id);
         }
-        for (id, app_id, title, state_bytes) in &live {
-            let created = self.ensure_manager_entry(*id, app_id, title, state_bytes);
+        for (id, session, app_id, title, state_bytes) in &live {
+            let created = self.ensure_manager_entry(*id, session, app_id, title, state_bytes);
             if created {
                 continue;
             }
@@ -871,16 +1113,21 @@ impl GenesisState {
     }
 
     /// Manager `set_maximized` / `unset_maximized`: set the
-    /// xdg-toplevel Maximized state and send a configure (with the
-    /// work-area size while maximized, so the client resizes to fill
-    /// the area below the top bar — unless the window is fullscreen,
-    /// in which case the configure keeps the output size: arming
-    /// maximized underneath fullscreen must not shrink the window).
-    /// Maximizing moves the window to the work-area origin, saving
-    /// its location; unmaximizing restores it once neither Maximized
-    /// nor Fullscreen remains. Maximizing a minimized window restores
-    /// it first — a maximized window is visible by definition, so the
-    /// two states are contradictory.
+    /// xdg-toplevel Maximized state and send a configure with a
+    /// CONTENT size — maximized configures the work-area size minus
+    /// the frame insets (the frame stays visible around the content,
+    /// its top at the work-area origin), unless the window is
+    /// fullscreen, in which case the configure keeps the output size:
+    /// arming maximized underneath fullscreen must not shrink the
+    /// window. Unmaximizing restores the content size saved on entry
+    /// (see `move_for_expanded_state`); while fullscreen is still
+    /// set the window stays fullscreen-sized, so the configure stays
+    /// sizeless and the saved size is kept for the later fullscreen
+    /// exit. Maximizing moves the window to the work-area origin,
+    /// saving its location; unmaximizing restores it once neither
+    /// Maximized nor Fullscreen remains. Maximizing a minimized
+    /// window restores it first — a maximized window is visible by
+    /// definition, so the two states are contradictory.
     pub fn manager_set_maximized(&mut self, surface_id: u64, maximized: bool) {
         self.ensure_entry_for_record(surface_id);
         if maximized && self.is_minimized(surface_id) {
@@ -910,14 +1157,30 @@ impl GenesisState {
                 // configure keeps the output size (no visible
                 // change); the work-area size applies once
                 // fullscreen exits (see manager_set_fullscreen).
+                // Otherwise the configure carries the CONTENT size:
+                // the work-area size minus the frame insets (G4).
                 pending.size = if pending.states.contains(ToplevelState::Fullscreen) {
                     Some(self.output_size)
                 } else {
-                    Some(self.work_area().size)
+                    Some(maximized_content_size(self.work_area().size))
                 };
             } else {
                 pending.states.unset(ToplevelState::Maximized);
-                pending.size = None;
+                // G4: unmaximizing restores the content size saved
+                // on entry (see `move_for_expanded_state`) — the
+                // compositor owns restore sizes now, so a sizeless
+                // configure (which left the client at expanded
+                // geometry for the host to fix) is no longer
+                // correct. While fullscreen is still set the
+                // configure stays sizeless and the saved size is
+                // kept for the later fullscreen exit.
+                pending.size = if pending.states.contains(ToplevelState::Fullscreen) {
+                    None
+                } else {
+                    self.foreign_toplevel_manager_state
+                        .entry_mut(surface_id)
+                        .and_then(|entry| entry.saved_size.take())
+                };
             }
         });
         toplevel.send_configure();
@@ -928,14 +1191,18 @@ impl GenesisState {
 
     /// Manager `set_fullscreen` / `unset_fullscreen`: set the
     /// xdg-toplevel Fullscreen state and send a configure (with the
-    /// output size while fullscreen). The request's output is only a
-    /// hint and is ignored — Genesis has exactly one output. The
-    /// window moves to (0, 0) while fullscreen, like maximize.
-    /// Entering fullscreen on a minimized window restores it first,
-    /// like maximize. Exiting fullscreen onto a still-maximized
-    /// window lands maximized: the configure carries the work-area
-    /// size and the window moves to the work-area origin (a sizeless
-    /// configure would leave the client at fullscreen geometry).
+    /// output size while fullscreen — fullscreen is a mode, not a
+    /// maximize: the content fills the screen with NO frame, as on
+    /// macOS). The request's output is only a hint and is ignored —
+    /// Genesis has exactly one output. The window moves to (0, 0)
+    /// while fullscreen, like maximize. Entering fullscreen on a
+    /// minimized window restores it first, like maximize. Exiting
+    /// fullscreen onto a still-maximized window lands maximized: the
+    /// configure carries the maximized content size and the window
+    /// moves to the work-area origin (a sizeless configure would
+    /// leave the client at fullscreen geometry). Exiting to windowed
+    /// restores the content size saved on entry (G4 — see
+    /// `move_for_expanded_state`).
     pub fn manager_set_fullscreen(&mut self, surface_id: u64, fullscreen: bool) {
         self.ensure_entry_for_record(surface_id);
         if fullscreen && self.is_minimized(surface_id) {
@@ -965,14 +1232,16 @@ impl GenesisState {
                 pending.states.unset(ToplevelState::Fullscreen);
                 // Exiting fullscreen onto a still-maximized window
                 // must land maximized: the configure carries the
-                // work-area size (a sizeless configure would leave
-                // the client at fullscreen geometry). A windowed
-                // exit keeps the sizeless configure — the client
-                // restores its own size.
+                // maximized CONTENT size (a sizeless configure
+                // would leave the client at fullscreen geometry).
+                // A windowed exit restores the content size saved
+                // on entry (G4 — see `move_for_expanded_state`).
                 pending.size = if pending.states.contains(ToplevelState::Maximized) {
-                    Some(self.work_area().size)
+                    Some(maximized_content_size(self.work_area().size))
                 } else {
-                    None
+                    self.foreign_toplevel_manager_state
+                        .entry_mut(surface_id)
+                        .and_then(|entry| entry.saved_size.take())
                 };
             }
         });
@@ -1032,18 +1301,24 @@ impl GenesisState {
     }
 
     /// Shared maximize/fullscreen placement: on entering either
-    /// state, save the window's location (once) and move it — to the
+    /// state, save the window's location and content size (once)
+    /// and move it — the SURFACE is mapped so the FRAME lands at the
     /// work-area origin for maximize (below the top bar), to (0, 0)
     /// for fullscreen (the top bar hides with it, which is correct:
     /// the bar is part of the shell's Background layer surface,
-    /// underneath windows). Arming maximized underneath a fullscreen
+    /// underneath windows; fullscreen has no frame, so the surface
+    /// IS at the origin). Arming maximized underneath a fullscreen
     /// window moves nothing — the window stays fullscreen until
     /// fullscreen exits. On leaving one, restore the saved location
     /// only when neither Maximized nor Fullscreen remains; when
-    /// Maximized remains, move the window to the work-area origin
-    /// instead (it lands maximized, below the top bar). The saved
-    /// location is kept in that case for the later unmaximize
-    /// restore.
+    /// Maximized remains, move the window so its frame lands at the
+    /// work-area origin instead (it lands maximized, below the top
+    /// bar). The saved location is kept in that case for the later
+    /// unmaximize restore. Leaving the last expanded state while
+    /// minimized moves nothing (the window stays unmapped) but
+    /// retargets the minimized location to the saved location —
+    /// otherwise the later unminimize would restore the window to
+    /// the expanded position it was minimized from.
     fn move_for_expanded_state(
         &mut self,
         surface_id: u64,
@@ -1053,9 +1328,18 @@ impl GenesisState {
     ) {
         if entering {
             let location = self.space.element_location(window);
+            // G4: the content size is saved alongside the location,
+            // so the later unmaximize / unfullscreen can restore it
+            // as `pending.size` (see `manager_set_maximized`). The
+            // committed geometry is the size on screen — a configure
+            // the client has not acked yet must not overwrite it.
+            let size = window.geometry().size;
             if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
                 if entry.saved_location.is_none() {
                     entry.saved_location = location;
+                }
+                if entry.saved_size.is_none() {
+                    entry.saved_size = Some(size);
                 }
             }
             // Maximized fills the work area (below the top bar);
@@ -1076,8 +1360,12 @@ impl GenesisState {
                 })
                 .unwrap_or(false)
             {
-                self.space
-                    .map_element(window.clone(), self.work_area().loc, false);
+                // G4: the surface is mapped so the FRAME lands at
+                // the work-area origin (the surface sits (1, 41)
+                // inside the frame); mapping the surface to the
+                // origin would put the frame at (-1, -41).
+                let location = surface_location_for_frame_origin(self.work_area().loc);
+                self.space.map_element(window.clone(), location, false);
             }
         } else {
             let (maximized, fullscreen) = self
@@ -1104,13 +1392,25 @@ impl GenesisState {
                 if let Some(location) = location {
                     self.space.map_element(window.clone(), location, false);
                 }
+            } else if !maximized && !fullscreen && self.is_minimized(surface_id) {
+                // G4: leaving the last expanded state while
+                // minimized — the window stays unmapped, but the
+                // location the later unminimize restores to must
+                // become the saved (pre-expansion) location: the
+                // minimized location still holds the expanded
+                // position the window was minimized from.
+                if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
+                    if let Some(saved) = entry.saved_location.take() {
+                        entry.minimized_location = Some(saved);
+                    }
+                }
             } else if maximized && !fullscreen && !self.is_minimized(surface_id) {
                 // Leaving fullscreen onto a still-maximized window:
-                // it lands maximized, at the work-area origin
-                // (below the top bar). The saved location stays
-                // put for the later unmaximize restore.
-                self.space
-                    .map_element(window.clone(), self.work_area().loc, false);
+                // it lands maximized, its frame at the work-area
+                // origin (below the top bar). The saved location
+                // stays put for the later unmaximize restore.
+                let location = surface_location_for_frame_origin(self.work_area().loc);
+                self.space.map_element(window.clone(), location, false);
             }
         }
         self.needs_redraw = true;
@@ -1181,4 +1481,51 @@ mod tests {
     // (`tests/adoption-check.sh`): a really adopted surface's
     // direct manager activation is IGNORED while its Browser
     // window still activates.
+
+    /// G4: `RetainedManagerState::capture` — a plain windowed entry
+    /// retains nothing; an expanded / minimized entry retains its
+    /// state, with the maximized/fullscreen bits read from the
+    /// last-sent state array.
+    #[test]
+    fn retained_state_capture() {
+        use smithay::utils::Size;
+        fn entry(flags: &[ManagerStateFlag]) -> ManagedToplevel {
+            ManagedToplevel {
+                surface_id: 3,
+                session: SessionId::for_client_pid(1234),
+                handles: Vec::new(),
+                list_handle: None,
+                title: String::new(),
+                app_id: "sevyn.m1.frame".to_string(),
+                state: encode_state(flags),
+                minimized: false,
+                rectangle: None,
+                saved_location: None,
+                saved_size: None,
+                minimized_location: None,
+            }
+        }
+        // Plain windowed: nothing to restore.
+        assert!(RetainedManagerState::capture(&entry(&[])).is_none());
+        // Maximized: retained, with the saved location + size.
+        let mut maximized = entry(&[ManagerStateFlag::Maximized]);
+        maximized.saved_location = Some(Point::from((176, 196)));
+        maximized.saved_size = Some(Size::from((800, 300)));
+        let retained = RetainedManagerState::capture(&maximized).expect("maximized retains");
+        assert!(retained.maximized);
+        assert!(!retained.fullscreen);
+        assert!(!retained.minimized);
+        assert_eq!(retained.saved_location, Some(Point::from((176, 196))));
+        assert_eq!(retained.saved_size, Some(Size::from((800, 300))));
+        // Minimized + fullscreen + a minimize hint: retained whole.
+        let mut minimized = entry(&[ManagerStateFlag::Fullscreen]);
+        minimized.minimized = true;
+        minimized.rectangle = Some((10, 20, 30, 40));
+        minimized.minimized_location = Some(Point::from((1, 41)));
+        let retained = RetainedManagerState::capture(&minimized).expect("minimized retains");
+        assert!(retained.fullscreen);
+        assert!(retained.minimized);
+        assert_eq!(retained.rectangle, Some((10, 20, 30, 40)));
+        assert_eq!(retained.minimized_location, Some(Point::from((1, 41))));
+    }
 }

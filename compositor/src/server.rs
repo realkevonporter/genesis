@@ -967,6 +967,34 @@ pub(crate) fn frame_rect_for_client(client: Rectangle<i32, Logical>) -> Rectangl
     )
 }
 
+/// G4: the content size a maximized window is configured to — the
+/// work area minus the frame insets. The frame stays visible around
+/// the content (its top at the work-area origin), so `pending.size`
+/// is a CONTENT size, not the frame-inclusive size the manager sent
+/// before (see `manager_set_maximized`). Clamped to at least 1px per
+/// axis: a work area smaller than the insets must never produce a
+/// zero or negative configure size. Pure function, unit-tested below.
+pub(crate) fn maximized_content_size(work_area: Size<i32, Logical>) -> Size<i32, Logical> {
+    Size::from((
+        (work_area.w - 2 * FRAME_BORDER_WIDTH).max(1),
+        (work_area.h - FRAME_TOP_INSET - FRAME_BORDER_WIDTH).max(1),
+    ))
+}
+
+/// G4: the surface location that puts the frame at `origin` — the
+/// surface sits inside the frame, offset by the left border and the
+/// top inset (see [`frame_rect_for_client`]: the frame rect is the
+/// client rect expanded by the insets, so the client origin is the
+/// frame origin plus the insets). Fullscreen has no frame — the
+/// surface IS at the origin — so this helper is only for the
+/// maximized placement; see `move_for_expanded_state`. Pure
+/// function, unit-tested below.
+pub(crate) fn surface_location_for_frame_origin(
+    origin: Point<i32, Logical>,
+) -> Point<i32, Logical> {
+    Point::from((origin.x + FRAME_BORDER_WIDTH, origin.y + FRAME_TOP_INSET))
+}
+
 /// The frame zone at a point, or `None` when the point is outside
 /// the frame rect. Corners win over edges (the 8px corner square is
 /// both a top/bottom and a left/right edge); the button zone is the
@@ -1488,5 +1516,61 @@ mod tests {
         assert_eq!(zone(802.0, 20.0), None);
         assert_eq!(zone(401.0, -1.0), None);
         assert_eq!(zone(401.0, 342.0), None);
+    }
+
+    #[test]
+    fn maximized_content_size_is_work_area_minus_insets() {
+        // The nested check's output (no exclusive zone, so the work
+        // area IS the output): 1280x800 -> 1278x758 content, the
+        // frame visible around it.
+        assert_eq!(
+            maximized_content_size(Size::from((1280, 800))),
+            Size::from((1278, 758))
+        );
+        // With the shell's 48px exclusive zone the work area is
+        // 1280x752 -> 1278x710.
+        assert_eq!(
+            maximized_content_size(Size::from((1280, 752))),
+            Size::from((1278, 710))
+        );
+        // The maximized content size is the inverse of the frame
+        // size: expanding it by the insets recovers the work area.
+        let content = maximized_content_size(Size::from((1280, 800)));
+        assert_eq!(frame_size_for_client(content), Size::from((1280, 800)));
+    }
+
+    #[test]
+    fn maximized_content_size_never_goes_below_one() {
+        assert_eq!(
+            maximized_content_size(Size::from((1, 1))),
+            Size::from((1, 1))
+        );
+        assert_eq!(
+            maximized_content_size(Size::from((0, 0))),
+            Size::from((1, 1))
+        );
+    }
+
+    #[test]
+    fn surface_location_puts_frame_at_origin() {
+        // Work-area origin (0, 0): the surface sits at (1, 41) so
+        // the frame lands at (0, 0).
+        assert_eq!(
+            surface_location_for_frame_origin(Point::from((0, 0))),
+            Point::from((1, 41))
+        );
+        // A 48px exclusive zone: work-area origin (0, 48), surface
+        // at (1, 89), frame top at the work-area origin.
+        assert_eq!(
+            surface_location_for_frame_origin(Point::from((0, 48))),
+            Point::from((1, 89))
+        );
+        // Round-trip: the frame rect of a client at the computed
+        // location starts at the origin.
+        let origin = Point::from((0, 0));
+        let client_loc = surface_location_for_frame_origin(origin);
+        let rect = frame_rect_for_client(Rectangle::new(client_loc, Size::from((1278, 758))));
+        assert_eq!(rect.loc, origin);
+        assert_eq!(rect.size, Size::from((1280, 800)));
     }
 }
