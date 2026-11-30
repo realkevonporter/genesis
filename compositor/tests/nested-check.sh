@@ -231,8 +231,11 @@ assert_marker "SEVYN SURFACE COMMITTED id=1 size=800x300"
 assert_marker "SEVYN FOCUS KEYBOARD surface=1"
 # Presentation-time feedback reaches the client (Stage 3): the client
 # asked for feedback on its first commit and got a `presented` event.
-grep -q "PRESENTATION presented" "$CLIENT_HARDCODED_LOG" \
-    || fail "client never got presentation-time feedback (PRESENTATION presented)"
+# Wait for it like every other assertion in this script: on a loaded
+# runner the feedback can arrive just past the immediate grep after
+# READY (Weston/swap pacing + llvmpipe), which is a harness race,
+# not a compositor failure — the feedback must still arrive.
+wait_for "$CLIENT_HARDCODED_LOG" "PRESENTATION presented" "presentation-time feedback"
 
 # --- The layer client (window-raise fix) ------------------------------------
 # A fullscreen Background layer surface behind the toplevel: the
