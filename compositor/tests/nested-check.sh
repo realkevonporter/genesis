@@ -31,7 +31,10 @@
 #      title-bar drag moves the window, left/top/corner drags resize
 #      it (all via compositor configures), a title-bar double-click
 #      is detected without a second move grab, a button-zone press
-#      starts no grab, and no frame press reaches the client.
+#      starts no grab, and no frame press reaches the client. (G5:
+#      the startup CURSOR THEME marker, and one CURSOR SHAPE marker
+#      per zone entry — the resize shape, from the theme when
+#      Adwaita is installed, else from the fallback.)
 #  10. (frame buttons, G3) the three frame buttons work via the
 #      manager path — ▢ maximizes (and arms maximized underneath
 #      fullscreen), minimize unmaps, close asks the client to close
@@ -147,6 +150,18 @@ wait_for() {
 
 assert_marker() {
     grep -q -- "$1" "$COMPOSITOR_LOG" || fail "missing compositor marker: $1"
+}
+
+# assert_cursor_shape <shape>: the compositor must have yielded a
+# CURSOR SHAPE marker for <shape> (G5) — from the theme when Adwaita
+# is installed on the runner, from the built-in fallback when it is
+# not. Both are a pass; the marker (shape + source) is what is
+# pinned, not the theme's presence.
+assert_cursor_shape() {
+    local shape="$1"
+    grep -q "SEVYN CURSOR SHAPE shape=$shape source=theme" "$COMPOSITOR_LOG" \
+        || grep -q "SEVYN CURSOR SHAPE shape=$shape source=fallback" "$COMPOSITOR_LOG" \
+        || fail "zone entry did not yield CURSOR SHAPE shape=$shape (theme or fallback)"
 }
 
 [ -x "$COMPOSITOR_BIN" ] || fail "compositor binary not found: $COMPOSITOR_BIN (run cargo build first)"
@@ -265,6 +280,15 @@ echo $! >"$WORK/compositor.pid"
 COMPOSITOR_PID="$(cat "$WORK/compositor.pid")"
 wait_for "$COMPOSITOR_LOG" "SEVYN READY socket=sevyn-nested-test" "compositor READY"
 wait_for "$COMPOSITOR_LOG" "SEVYN FIRST FRAME PRESENTED" "first presented frame"
+
+# --- Cursor theme (G5) -------------------------------------------------------
+# The compositor logs its cursor theme once at startup; the source is
+# theme when Adwaita is installed on the runner, fallback when it is
+# not — both are a pass, the marker is what is pinned.
+assert_marker "SEVYN CURSOR THEME name="
+grep -q "SEVYN CURSOR THEME .* source=theme" "$COMPOSITOR_LOG" \
+    || grep -q "SEVYN CURSOR THEME .* source=fallback" "$COMPOSITOR_LOG" \
+    || fail "CURSOR THEME marker names neither source=theme nor source=fallback"
 
 # --- The client -------------------------------------------------------------
 rm -f "$CLIENT_HARDCODED_LOG"
@@ -550,6 +574,11 @@ xdotool mousemove $((LEFT_X + OFF_X)) $((LEFT_Y + OFF_Y))
 sleep 0.3
 grep -q "FRAME CURSOR shape=EwResize" "$COMPOSITOR_LOG" \
     || fail "left edge hover did not select EwResize"
+# G5: entering the zone also yields the CURSOR SHAPE marker — the
+# focus loss fires cursor_image(Named(Default)) with the zone's
+# shape already selected, so the effective shape is the resize
+# arrow, from the theme when Adwaita is installed, else fallback.
+assert_cursor_shape "EwResize"
 BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
 frame_drag $((LEFT_X + OFF_X)) $((LEFT_Y + OFF_Y)) $((LEFT_X - 50 + OFF_X)) $((LEFT_Y + OFF_Y))
 grep -q "RESIZE GRAB START .* edges=Left" "$COMPOSITOR_LOG" \
@@ -580,6 +609,7 @@ xdotool mousemove $((TOP_X + OFF_X)) $((TOP_Y + OFF_Y))
 sleep 0.3
 grep -q "FRAME CURSOR shape=NsResize" "$COMPOSITOR_LOG" \
     || fail "top edge hover did not select NsResize"
+assert_cursor_shape "NsResize"
 BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
 frame_drag $((TOP_X + OFF_X)) $((TOP_Y + OFF_Y)) $((TOP_X + OFF_X)) $((TOP_Y + 30 + OFF_Y))
 grep -q "RESIZE GRAB START .* edges=Top" "$COMPOSITOR_LOG" \
@@ -602,6 +632,7 @@ xdotool mousemove $((CORNER_X + OFF_X)) $((CORNER_Y + OFF_Y))
 sleep 0.3
 grep -q "FRAME CURSOR shape=NwseResize" "$COMPOSITOR_LOG" \
     || fail "top-left corner hover did not select NwseResize"
+assert_cursor_shape "NwseResize"
 BUTTONS_BEFORE="$(client_buttons "$M1_LOG3")"
 frame_drag $((CORNER_X + OFF_X)) $((CORNER_Y + OFF_Y)) $((CORNER_X + 30 + OFF_X)) $((CORNER_Y + 20 + OFF_Y))
 grep -q "RESIZE GRAB START .* edges=TopLeft" "$COMPOSITOR_LOG" \

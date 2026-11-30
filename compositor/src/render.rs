@@ -29,7 +29,10 @@ use smithay::{
 };
 
 use crate::{
-    cursor::CURSOR_SIZE, frame::FrameElement, rounded::RoundedCornersElement, server::GenesisState,
+    cursor::{resolve_themed_cursor, CURSOR_SIZE},
+    frame::FrameElement,
+    rounded::RoundedCornersElement,
+    server::GenesisState,
 };
 
 // The render-element type for the standalone (DRM) backend: the
@@ -448,23 +451,33 @@ where
     elements.pop()
 }
 
-/// The built-in default cursor element (the 16x16 arrow from
-/// `cursor.rs`), positioned at the pointer location with hotspot
-/// (0, 0). Returns `None` when the cursor is hidden, or when the
-/// caller already rendered a client-set cursor element this frame
-/// (`client_cursor_rendered`) — in both cases the caller draws
-/// nothing else. The fallback (Bug 1): when `cursor_element`
-/// returned `None` for a client-set surface — no committed buffer,
-/// or an import failure — the caller passes
-/// `client_cursor_rendered=false` and this draws the arrow instead
-/// of leaving the scene cursor-less. A set surface that yields no
-/// element must not suppress the arrow: what decides is whether a
-/// client cursor *rendered*, not whether a surface merely exists.
-/// Only the standalone backend calls this; the nested backend
-/// leaves the cursor to the parent compositor.
+/// The default cursor element (G5: the themed shape for the
+/// effective cursor shape, or the built-in 16x16 arrow when the
+/// theme did not load it), positioned at the pointer location minus
+/// the shape's hotspot, at the shape's native size. Returns `None`
+/// when the cursor is hidden, or when the caller already rendered a
+/// client-set cursor element this frame (`client_cursor_rendered`)
+/// — in both cases the caller draws nothing else. The fallback
+/// (Bug 1): when `cursor_element` returned `None` for a client-set
+/// surface — no committed buffer, or an import failure — the caller
+/// passes `client_cursor_rendered=false` and this draws the themed
+/// shape / arrow instead of leaving the scene cursor-less. A set
+/// surface that yields no element must not suppress the cursor:
+/// what decides is whether a client cursor *rendered*, not whether
+/// a surface merely exists.
+///
+/// The shape is selected every frame from the state
+/// (`frame_cursor_shape` > `cursor_named` > themed arrow — see
+/// `cursor.rs`, `resolve_themed_cursor`), not from the last
+/// `cursor_image` call: `cursor_image` does not fire on motion
+/// between frame zones, so a selection made there would leave the
+/// previous zone's arrow on screen. Only the standalone backend
+/// calls this; the nested backend leaves the cursor to the parent
+/// compositor.
 /// Created with [`Kind::Cursor`], so the DRM compositor considers it
-/// for the hardware cursor plane when 16x16 fits the device's cursor
-/// size, and composites it by GL otherwise.
+/// for the hardware cursor plane when the shape's native size fits
+/// the device's cursor size (16x16 always fits; 24x24 themed shapes
+/// fit most planes), and composites it by GL otherwise.
 pub fn default_cursor_element<R: Renderer + ImportAll + ImportMem>(
     state: &GenesisState,
     renderer: &mut R,
@@ -476,19 +489,34 @@ where
     if !default_cursor_needed(state.cursor_hidden, client_cursor_rendered) {
         return None;
     }
-    // The location is the pointer location in logical coordinates,
-    // passed through unchanged — the same convention as
-    // `cursor_element` above; the render path applies the output
-    // scale and transform.
-    let location =
-        Point::<f64, Physical>::from((state.pointer_location.x, state.pointer_location.y));
+    // The themed buffer for the effective shape (or the themed
+    // arrow when the shape did not load); the built-in arrow is the
+    // last resort, with its (0, 0) hotspot and 16x16 size. The
+    // location is the pointer location minus the hotspot, in logical
+    // coordinates — the same convention as `cursor_element` above;
+    // the render path applies the output scale and transform. A
+    // centre-hotspot shape (I-beam, resize arrows) would float
+    // ~11 px off its target if it were drawn at the pointer
+    // location with a (0, 0) hotspot, as the old call did.
+    let (buffer, hotspot, size) = match resolve_themed_cursor(
+        &state.cursor_theme,
+        state.frame_cursor_shape,
+        state.cursor_named,
+    ) {
+        Some(themed) => (&themed.buffer, themed.hotspot, themed.size),
+        None => (&state.default_cursor, (0, 0), (CURSOR_SIZE, CURSOR_SIZE)),
+    };
+    let location = Point::<f64, Physical>::from((
+        state.pointer_location.x - hotspot.0 as f64,
+        state.pointer_location.y - hotspot.1 as f64,
+    ));
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,
         location,
-        &state.default_cursor,
+        buffer,
         None,
         None,
-        Some(Size::<i32, Logical>::from((CURSOR_SIZE, CURSOR_SIZE))),
+        Some(Size::<i32, Logical>::from(size)),
         Kind::Cursor,
     )
     .ok()
