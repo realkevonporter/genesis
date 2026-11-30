@@ -66,6 +66,7 @@ mod render;
 mod rounded;
 mod runtime_bridge;
 mod server;
+mod session_lock;
 mod surface_registry;
 mod xdg_shell;
 

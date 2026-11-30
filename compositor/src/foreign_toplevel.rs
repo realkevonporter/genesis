@@ -768,6 +768,15 @@ impl GenesisState {
             marker!("MANAGER ACTIVATE IGNORED id={surface_id} adopted");
             return;
         }
+        // While locked, a manager activation is refused like any
+        // other activation: the lock surface keeps focus (see
+        // `session_lock.rs`). The guard in `set_keyboard_focus`
+        // would refuse the focus move, but the marker and the raise
+        // must not happen either.
+        if self.is_locked() {
+            marker!("MANAGER ACTIVATE IGNORED id={surface_id} locked");
+            return;
+        }
         let Some(window) = self
             .registry
             .get(surface_id)

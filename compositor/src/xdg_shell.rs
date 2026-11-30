@@ -56,9 +56,13 @@ impl XdgShellHandler for GenesisState {
 
         // The surface starts activated: a new toplevel takes keyboard
         // focus (the Stage 2 default focus policy, see `input.rs`).
-        surface.with_pending_state(|state| {
-            state.states.set(ToplevelState::Activated);
-        });
+        // While locked it does not: the lock surface keeps focus, and
+        // the new toplevel waits behind it (see `session_lock.rs`).
+        if !self.is_locked() {
+            surface.with_pending_state(|state| {
+                state.states.set(ToplevelState::Activated);
+            });
+        }
         surface.send_configure();
 
         self.place_window(&window);
@@ -104,6 +108,14 @@ impl XdgShellHandler for GenesisState {
         // seat (see `grab` below), so the request always targets it.
         // Without this handler Smithay drops the request and the
         // window never moves (SevynOS PR #185 genesis-check).
+        //
+        // While locked, no move grab may start: a grab would route
+        // pointer events to the toplevel behind the lock surface
+        // (see `session_lock.rs`).
+        if self.is_locked() {
+            marker!("MOVE IGNORED locked");
+            return;
+        }
         let Some(window) = self
             .registry
             .for_toplevel(&surface)
@@ -125,6 +137,13 @@ impl XdgShellHandler for GenesisState {
         // via `xdg_toplevel_resize`. Same one-seat note as above;
         // without this handler the request is dropped and the window
         // never resizes (SevynOS PR #185 genesis-check).
+        //
+        // While locked, no resize grab may start, for the same reason
+        // as `move_request` above (see `session_lock.rs`).
+        if self.is_locked() {
+            marker!("RESIZE IGNORED locked");
+            return;
+        }
         if edges == ResizeEdge::None {
             return;
         }
@@ -206,6 +225,14 @@ impl XdgShellHandler for GenesisState {
     fn grab(&mut self, surface: PopupSurface, _seat: WlSeat, serial: Serial) {
         // Stage 2 has exactly one seat, so the grab always targets it.
         // The grab root is the popup's parent toplevel surface.
+        //
+        // While locked, no popup grab may start: a grab would route
+        // pointer events to the popup's toplevel behind the lock
+        // surface (see `session_lock.rs`).
+        if self.is_locked() {
+            marker!("POPUP GRAB IGNORED locked");
+            return;
+        }
         let Some(root) = surface.get_parent_surface() else {
             return;
         };
