@@ -200,8 +200,25 @@ pub struct GenesisState {
     /// The scene. Genesis owns the render list and positions each
     /// surface's element — that is the adoption mechanism (Stage 4).
     pub space: Space<Window>,
-    /// The one output (Stage 2: exactly one).
+    /// The primary output: the internal panel when one is claimed,
+    /// else the first output claimed at startup (the choice is
+    /// inline in `drm.rs` `run_standalone`, step 4). Every
+    /// single-output reader in the
+    /// compositor — the space's layer maps, the pointer clamp, the
+    /// work area, fullscreen/maximized, capture, the lock surface —
+    /// reads this output (or the primary-sized fields below it).
+    /// That is deliberate in P1 (mirror): there is one logical
+    /// output, and the primary IS it. P3 (extend) makes the
+    /// per-output readers take an output parameter.
     pub output: smithay::output::Output,
+    /// All outputs, primary first (`outputs[0]` is always the same
+    /// object as `output`). Additional outputs are added by
+    /// [`GenesisState::add_output`] and removed by
+    /// [`GenesisState::remove_output`], which keep this list, the
+    /// space mapping, and `output` in sync — the primary is never
+    /// removed, and `outputs` is never empty while the compositor
+    /// runs (losing the primary is fatal; see `drm.rs`).
+    pub outputs: Vec<smithay::output::Output>,
     /// The output size in logical pixels (== physical at scale 1).
     pub output_size: Size<i32, Logical>,
     /// The integer output scale (1 in nested mode; `--scale` standalone).
@@ -409,14 +426,58 @@ impl GenesisState {
     ) -> Self {
         let output = output_mod::create_output_with(
             &dh,
-            physical_size,
-            scale,
-            transform,
-            physical_mm,
-            refresh,
-            "Genesis DRM output",
+            output_mod::OutputSpec {
+                physical_size,
+                scale,
+                transform,
+                physical_mm,
+                refresh,
+                model: "Genesis DRM output",
+                name: "SEVYN-1",
+                location: Point::from((0, 0)),
+            },
         );
         Self::new_inner(dh, output, logical_size, scale, transform, physical_size)
+    }
+
+    /// Register an additional output (P1: a connector claimed at
+    /// startup or on hotplug): map it into the space at `location`
+    /// and append it to `outputs`. The primary (`outputs[0]`) is
+    /// created by the constructors, never here. P1 mirror maps every
+    /// output at (0, 0) — one logical output; P3 (extend) will pass
+    /// side-by-side locations.
+    pub fn add_output(&mut self, output: smithay::output::Output, location: Point<i32, Logical>) {
+        debug_assert!(
+            !self.outputs.contains(&output),
+            "add_output: output {} already registered",
+            output.name()
+        );
+        self.space.map_output(&output, location);
+        self.outputs.push(output);
+    }
+
+    /// Release an output (P1: a connector unplugged on hotplug):
+    /// unmap it from the space and drop it from `outputs`. Returns
+    /// `false` (and does nothing) for the primary output or an
+    /// unknown output. The caller drops the output's DRM compositor
+    /// after this returns, which clears the CRTC (see `drm.rs`) and
+    /// drops the last `Output` handle, destroying its `wl_output`
+    /// global — clients see the output go away, which is the
+    /// correct hotplug signal.
+    pub fn remove_output(&mut self, output: &smithay::output::Output) -> bool {
+        if self
+            .outputs
+            .first()
+            .is_some_and(|primary| primary == output)
+        {
+            return false;
+        }
+        let Some(position) = self.outputs.iter().position(|o| o == output) else {
+            return false;
+        };
+        let removed = self.outputs.remove(position);
+        self.space.unmap_output(&removed);
+        true
     }
 
     fn new_inner(
@@ -515,6 +576,11 @@ impl GenesisState {
         }
         let icon_cache = IconCache::new();
 
+        // The outputs list starts with the one output this constructor
+        // was given (the primary); additional outputs join through
+        // `add_output` (see `drm.rs`).
+        let outputs = vec![output.clone()];
+
         Self {
             dh: dh.clone(),
             compositor_state,
@@ -541,6 +607,7 @@ impl GenesisState {
             touch,
             space,
             output,
+            outputs,
             output_size,
             output_scale,
             output_transform,
