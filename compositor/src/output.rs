@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The one output (Stage 2: exactly one).
+//! The outputs (P1: one per claimed connector; mirror puts them all at
+//! (0, 0), extend will place them side by side).
 //!
 //! The nested compositor's output is the winit window it runs in. The
 //! output is advertised to clients as `wl_output` (plus `xdg-output`,
@@ -7,7 +8,8 @@
 //! the size they are rendering into. The standalone backend (Stage 3)
 //! uses [`create_output_with`]: the same one output, but at the panel's
 //! native mode with an integer scale and a static rotation set at
-//! startup. Multi-output stays a follow-up.
+//! startup. Additional outputs (HDMI, P1) use it too, with their own
+//! name (`SEVYN-2`, …) and logical location.
 
 use smithay::{
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
@@ -21,20 +23,22 @@ use crate::server::GenesisState;
 pub fn create_output(dh: &DisplayHandle, size: Size<i32, Logical>) -> Output {
     create_output_with(
         dh,
-        Size::from((size.w, size.h)),
-        1,
-        Transform::Normal,
-        None,
-        60000,
-        "Genesis nested output",
+        OutputSpec {
+            physical_size: Size::from((size.w, size.h)),
+            scale: 1,
+            transform: Transform::Normal,
+            physical_mm: None,
+            refresh: 60000,
+            model: "Genesis nested output",
+            name: "SEVYN-1",
+            location: Point::from((0, 0)),
+        },
     )
 }
 
-/// Create the single output with an explicit physical mode size, integer
-/// scale, and static transform — the standalone backend's output. The
-/// logical size clients see is the physical mode size, transformed by
-/// `transform`, divided by `scale` (derived by the output itself from
-/// the mode, scale, and transform — it is not passed in).
+/// What a new wl output needs: its name, geometry, and logical
+/// position. Bundled so `create_output_with` stays under clippy's
+/// argument limit (and so callers pass one coherent description).
 ///
 /// * `physical_size` — the mode size in physical pixels (the native mode).
 /// * `scale` — integer output scale (Stage 3: integer only).
@@ -43,35 +47,47 @@ pub fn create_output(dh: &DisplayHandle, size: Size<i32, Logical>) -> Output {
 ///   connector reports one; `None` falls back to the ~96 dpi estimate.
 /// * `refresh` — the mode's refresh rate in millihertz.
 /// * `model` — the model string advertised to clients.
-pub fn create_output_with(
-    dh: &DisplayHandle,
-    physical_size: Size<i32, Physical>,
-    scale: i32,
-    transform: Transform,
-    physical_mm: Option<(u32, u32)>,
-    refresh: i32,
-    model: &str,
-) -> Output {
-    let mm = physical_mm.unwrap_or((
-        (physical_size.w * 254 / 960).max(1) as u32,
-        (physical_size.h * 254 / 960).max(1) as u32,
+/// * `name` — the output name advertised to clients (`SEVYN-1` for the
+///   primary, `SEVYN-2`, … for additional outputs).
+/// * `location` — the output's logical position in the space (P1 mirror:
+///   (0, 0) for every output; P3 extend will place them side by side).
+pub struct OutputSpec<'a> {
+    pub physical_size: Size<i32, Physical>,
+    pub scale: i32,
+    pub transform: Transform,
+    pub physical_mm: Option<(u32, u32)>,
+    pub refresh: i32,
+    pub model: &'a str,
+    pub name: &'a str,
+    pub location: Point<i32, Logical>,
+}
+
+/// Create an output with an explicit physical mode size, integer
+/// scale, and static transform — the standalone backend's output. The
+/// logical size clients see is the physical mode size, transformed by
+/// `transform`, divided by `scale` (derived by the output itself from
+/// the mode, scale, and transform — it is not passed in).
+pub fn create_output_with(dh: &DisplayHandle, spec: OutputSpec<'_>) -> Output {
+    let mm = spec.physical_mm.unwrap_or((
+        (spec.physical_size.w * 254 / 960).max(1) as u32,
+        (spec.physical_size.h * 254 / 960).max(1) as u32,
     ));
     let physical = PhysicalProperties {
         size: Size::from((mm.0 as i32, mm.1 as i32)),
         subpixel: Subpixel::Unknown,
         make: "SevynOS".to_string(),
-        model: model.to_string(),
+        model: spec.model.to_string(),
     };
-    let output = Output::new("SEVYN-1".to_string(), physical);
+    let output = Output::new(spec.name.to_string(), physical);
     let mode = Mode {
-        size: physical_size,
-        refresh,
+        size: spec.physical_size,
+        refresh: spec.refresh,
     };
     output.change_current_state(
         Some(mode),
-        Some(transform),
-        Some(Scale::Integer(scale)),
-        Some(Point::from((0, 0))),
+        Some(spec.transform),
+        Some(Scale::Integer(spec.scale)),
+        Some(spec.location),
     );
     output.create_global::<GenesisState>(dh);
     output

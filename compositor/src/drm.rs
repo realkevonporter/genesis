@@ -12,14 +12,35 @@
 //! vsync (DRM page-flip), direct scanout where the hardware allows, and
 //! the hardware cursor plane.
 //!
-//! ## Scope (locked)
+//! ## Scope (P1: multi-output)
 //!
-//! * Single output only: the first connected connector of the first
-//!   usable DRM device. Further devices are logged and ignored; no
-//!   multi-output, no hotplug mode switching.
-//! * Mode setting is the connector's native (preferred, else largest)
-//!   mode at startup. Integer scale (`--scale`, default 1) and static
-//!   rotation (`--rotate`, set at startup) only.
+//! * Multi-output (P1): every connected connector with a mode is
+//!   claimed at startup, on every usable DRM device — the internal
+//!   panel and any external display. The primary output is the
+//!   internal panel when one is claimed, else the first output
+//!   claimed (the choice is inline in `run_standalone`, step 4).
+//!   Each output has its own
+//!   connector, CRTC, mode, and `DrmCompositor` + GBM surface; a
+//!   second DRM device (the HDMI port on the dGPU, if that is where
+//!   it lives) is claimed the same way, with its own GBM device and
+//!   renderer. Further devices are still logged when they yield no
+//!   connected connector.
+//! * Hotplug (P1): a connector becoming connected after startup is
+//!   claimed live, and a connector disconnecting is released live.
+//!   The signal is the udev `Changed` event on the DRM device — the
+//!   kernel sends a DRM uevent with action "change" when a
+//!   connector's status changes, and Smithay's `UdevBackend` maps
+//!   it to `UdevEvent::Changed` (its own source comment: "New
+//!   connector"). The compositor re-probes the device's connectors
+//!   (`get_connector(handle, force_probe = true)`) and diffs them
+//!   against the claimed set; a `Changed` event alone does not name
+//!   the connector, so the re-probe is the source of truth. A newly
+//!   appearing DRM device arrives as `UdevEvent::Added` and is
+//!   claimed the same way as at startup.
+//! * Mode setting is each connector's native (preferred, else
+//!   largest) mode at startup (P2 picks a common mode for mirror).
+//!   Integer scale (`--scale`, default 1) and static rotation
+//!   (`--rotate`, set at startup) only.
 //! * Rendering is the GLES renderer primary
 //!   (`backend::renderer::gles` + `wayland::dmabuf` + GBM allocator)
 //!   with the Pixman renderer as fallback when GLES init fails or when
@@ -50,10 +71,15 @@
 //!   is no `/dev/dri` and no seat, so `--standalone` fails here with
 //!   `no DRM device found` / `failed to open libseat session`; the
 //!   real standalone proof is worker 3's QEMU/KVM run.)
-//! * The claimed output's device is removed while running: the
+//! * The PRIMARY output's device is removed while running: the
 //!   compositor logs `SEVYN DRM OUTPUT LOST`, asks its surfaces to
 //!   close, and exits 1. The supervisor / recovery console owns
 //!   restart (see COMPOSITOR_PLAN.md, "Failure without fallback").
+//!   Losing a SECONDARY output (connector unplug, or its device
+//!   going away) is a soft release: the output is unmapped, its
+//!   compositor is dropped (which clears the CRTC), and the internal
+//!   display continues uninterrupted. An HDMI unplug never kills
+//!   the compositor.
 //! * SIGTERM / SIGINT: clean exit 0 — every surface is asked to close
 //!   first, then the DRM device is dropped, which closes the DRM fd
 //!   and releases DRM master (see "DRM master release" below).
@@ -75,7 +101,7 @@
 //! `SEVYN CRASH ...` to stdout and `/tmp/genesis.log` (plan item 10).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::unix::io::{AsRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     sync::Arc,
@@ -117,6 +143,7 @@ use smithay::{
         udev::{UdevBackend, UdevEvent},
     },
     desktop::space::SpaceRenderElements,
+    output::Output,
     reexports::{
         drm::control::{
             connector, crtc, property, Device as ControlDevice, Mode as DrmMode, ModeTypeFlags,
@@ -125,12 +152,12 @@ use smithay::{
         rustix::fs::OFlags,
         wayland_server::{Client, Display, DisplayHandle},
     },
-    utils::{Logical, Physical, Scale, Size, Transform},
+    utils::{Buffer, Logical, Physical, Point, Scale, Size, Transform},
     wayland::{dmabuf::DmabufFeedbackBuilder, socket::ListeningSocketSource},
 };
 
 use crate::{
-    diag, input as input_mod, marker,
+    diag, input as input_mod, marker, output as output_mod,
     render::{
         adopted_elements, cursor_element, default_cursor_element, lock_surface_elements,
         popup_elements, send_frames, send_presentation_feedback, splice_adopted,
@@ -231,41 +258,61 @@ type DrmExporter = GbmFramebufferExporter<DrmDeviceFd>;
 /// framebuffer exporter, no per-frame user data, GBM on a DRM fd.
 type GenesisDrmCompositor = DrmCompositor<DrmSwapchain, DrmExporter, (), DrmDeviceFd>;
 
-/// The one output: its DRM device, the surface the compositor presents
-/// on, and the GBM/EGL state behind the renderer.
-pub struct DrmOutput {
-    /// The DRM device (modesetting, page-flip events). Dropping it closes
-    /// the DRM fd, which releases DRM master — see the module docs.
-    /// (The GBM device holds its own clone of the fd.)
+/// One claimed DRM device: the `DrmDevice` + the GBM/EGL state behind
+/// it, and the outputs claimed on it.
+///
+/// A device is opened once; outputs are claimed and released on it
+/// over its lifetime (hotplug). The primary device is `devices[0]` in
+/// [`DrmBackend`]; the primary output is its `outputs[0]`.
+struct DrmDeviceState {
+    /// The DRM device (modesetting, page-flip events). Dropping it
+    /// closes the DRM fd, which releases DRM master — see the module
+    /// docs. (The GBM device holds its own clone of the fd.)
     device: DrmDevice,
-    /// The kernel device id, for matching udev remove events.
+    /// The kernel device id, for matching udev events.
     dev_id: libc::dev_t,
-    /// The connector driving the output (for DPMS).
-    connector: connector::Handle,
-    /// The DRM compositor: damage tracking, vsync, scanout, cursor plane.
-    compositor: GenesisDrmCompositor,
-    /// The EGL display the GLES renderer was created from, if any. Never
-    /// read after construction: it is kept alive for as long as the
-    /// renderer lives (the renderer is owned by `GenesisState`; the drop
-    /// order in `StandaloneLoop` drops the state first).
+    /// The DRM fd, kept so the GBM device and the dmabuf import node
+    /// can be built from it. (The GBM device holds its own clone.)
+    device_fd: DrmDeviceFd,
+    /// The GBM device behind this device's swapchains. Shared by
+    /// every output on this device (each output's compositor gets a
+    /// fresh allocator/exporter from it — see `claim_output`).
+    gbm: GbmDevice<DrmDeviceFd>,
+    /// The EGL display the GLES renderer was created from, if any.
+    /// Never read after construction: it is kept alive for as long
+    /// as a GLES renderer lives on this device (the primary device's
+    /// renderer is owned by `GenesisState`; the drop order in
+    /// `StandaloneLoop` drops the state first).
     #[allow(dead_code)]
     egl_display: Option<EGLDisplay>,
-    /// Whether DPMS currently has the panel on.
-    dpms_on: bool,
+    /// The renderer for this device's outputs. `None` on the primary
+    /// device: its renderer lives in `GenesisState.drm_renderer`
+    /// (the dmabuf handler imports client buffers into it).
+    /// Secondary devices keep theirs here; P2 renders the secondary
+    /// output through it.
+    renderer: Option<DrmRenderer>,
+    /// Outputs claimed on this device, primary first within the device.
+    outputs: Vec<DrmOutput>,
+    /// The DRM notifier for this device, until its calloop source is
+    /// inserted (see `drain_pending_notifiers`). `None` once inserted.
+    notifier: Option<DrmDeviceNotifier>,
+    /// The calloop token for this device's DRM notifier source, once
+    /// inserted. `None` before insertion or after removal.
+    notifier_token: Option<RegistrationToken>,
 }
 
-impl DrmOutput {
-    /// Set the DPMS state of this output's connector: `on = true`
-    /// powers the panel on, `on = false` powers it off (DPMS Off).
-    /// This is the hook the idle work calls: `poll_idle` (see
-    /// `idle.rs`) reports a transition once, and the standalone
+impl DrmDeviceState {
+    /// Set the DPMS state of one of this device's outputs:
+    /// `on = true` powers the panel on, `on = false` powers it off
+    /// (DPMS Off). This is the hook the idle work calls: `poll_idle`
+    /// (see `idle.rs`) reports a transition once, and the standalone
     /// loop applies it here. Any input wakes the display by the
     /// caller setting DPMS back on.
-    pub fn set_dpms(&mut self, on: bool) -> Result<(), String> {
+    pub fn set_dpms(&mut self, connector: connector::Handle, on: bool) -> Result<(), String> {
         let wanted = if on { "On" } else { "Off" };
         let properties = self
             .device
-            .get_properties(self.connector)
+            .get_properties(connector)
             .map_err(|err| format!("DPMS: cannot read connector properties: {err}"))?;
         let map = properties
             .as_hashmap(&self.device)
@@ -291,17 +338,47 @@ impl DrmOutput {
             }
         };
         self.device
-            .set_property(self.connector, info.handle(), value)
+            .set_property(connector, info.handle(), value)
             .map_err(|err| format!("DPMS: cannot set DPMS {wanted}: {err}"))?;
-        self.dpms_on = on;
+        if let Some(output) = self.outputs.iter_mut().find(|o| o.connector == connector) {
+            output.dpms_on = on;
+        }
         Ok(())
     }
 
-    /// Whether DPMS currently has the panel on.
+    /// Whether DPMS currently has the given output's panel on.
     #[allow(dead_code)]
-    pub fn dpms_on(&self) -> bool {
-        self.dpms_on
+    pub fn dpms_on(&self, connector: connector::Handle) -> bool {
+        self.outputs
+            .iter()
+            .find(|o| o.connector == connector)
+            .map(|o| o.dpms_on)
+            .unwrap_or(false)
     }
+}
+
+/// One claimed output on a device: its connector, CRTC, and mode, the
+/// wl output it drives, and the DRM compositor presenting on it.
+/// Dropping the compositor drops its surface, which clears the CRTC
+/// (Smithay's `DrmSurface` drop) — releasing an output is a drop.
+pub struct DrmOutput {
+    /// The connector driving the output (for DPMS + the connector name).
+    connector: connector::Handle,
+    /// The CRTC driving the output.
+    crtc: crtc::Handle,
+    /// The output's mode (the connector's native mode, picked at
+    /// claim). Nothing in P1 reads it back — the mode is consumed
+    /// by the surface at claim time — but P2's per-output render
+    /// reads it (frame rate, mode info).
+    #[allow(dead_code)]
+    mode: DrmMode,
+    /// The wl output this DRM output drives (the same object as the
+    /// entry in `GenesisState.outputs`).
+    output: Output,
+    /// The DRM compositor: damage tracking, vsync, scanout, cursor plane.
+    compositor: GenesisDrmCompositor,
+    /// Whether DPMS currently has the panel on.
+    dpms_on: bool,
 }
 
 /// The standalone backend's mutable state, held in the loop data.
@@ -311,13 +388,31 @@ struct DrmBackend {
     /// because dropping the session closes the seat.
     #[allow(dead_code)]
     session: LibSeatSession,
-    /// The one output, once claimed. `None` only before claim (which
-    /// happens before the loop starts) — the loop never runs without
-    /// one, and losing it stops the loop.
-    output: Option<DrmOutput>,
+    /// Claimed DRM devices, in claim order. The primary device is
+    /// `devices[0]`; the primary output is its `outputs[0]`. The loop
+    /// never runs without at least one device and one output, and
+    /// losing the primary output stops the loop (see `run_standalone`).
+    devices: Vec<DrmDeviceState>,
     /// True while the session is paused (VT switched away): rendering
     /// is skipped until activation.
     paused: bool,
+}
+
+impl DrmBackend {
+    /// The primary output's DRM state, if any. The primary output is
+    /// the first output claimed at startup (the internal panel when
+    /// one is claimed — the choice is inline in `run_standalone`,
+    /// step 4).
+    fn primary_output_mut(&mut self) -> Option<&mut DrmOutput> {
+        self.devices.first_mut()?.outputs.first_mut()
+    }
+
+    /// Find a device by kernel device id.
+    fn device_mut(&mut self, dev_id: libc::dev_t) -> Option<&mut DrmDeviceState> {
+        self.devices
+            .iter_mut()
+            .find(|device| device.dev_id == dev_id)
+    }
 }
 
 /// The calloop loop data.
@@ -345,6 +440,21 @@ struct StandaloneLoop {
     /// Keyed by the watch dup's own fd number, which is unique
     /// while the dup lives.
     bridge_sources: HashMap<RawFd, RegistrationToken>,
+    /// DRM device ids whose notifier source still needs inserting.
+    /// A device claimed on a hotplug `Added` event brings a
+    /// notifier, but the udev callback has no loop handle to insert
+    /// it with — so the callback records the device id here and the
+    /// per-round callback (which does have the handle) drains the
+    /// list (see `drain_pending_notifiers`).
+    pending_notifiers: Vec<libc::dev_t>,
+    /// Notifier tokens whose source still needs removing (their
+    /// device was released on a hotplug `Removed` event). Drained
+    /// with `pending_notifiers`.
+    pending_notifier_removals: Vec<RegistrationToken>,
+    /// The number for the next wl output name (`SEVYN-2`,
+    /// `SEVYN-3`, …). The primary is `SEVYN-1`; the counter only
+    /// ever increases, so a name is never reused within a run.
+    next_output_number: u32,
 }
 
 /// Open a DRM device node through the session and wrap it in a
@@ -363,33 +473,101 @@ fn open_drm_device(
     Ok((device, device_fd, notifier))
 }
 
-/// The output pick from `pick_output`: connector, CRTC, native mode,
-/// and the panel's physical size in millimetres, if the connector
-/// reports one.
-type PickedOutput = (connector::Handle, crtc::Handle, DrmMode, Option<(u32, u32)>);
-/// A claimed DRM device with its picked output (device id, device,
-/// device fd, device notifier, then the `PickedOutput` fields, flat).
-type ClaimedDevice = (
-    libc::dev_t,
-    DrmDevice,
-    DrmDeviceFd,
-    DrmDeviceNotifier,
-    connector::Handle,
-    crtc::Handle,
-    DrmMode,
-    Option<(u32, u32)>,
-);
+/// A connected connector with a mode, picked from a device at startup
+/// or on hotplug. `is_internal` names an internal panel
+/// (eDP/LVDS/DSI) — the primary-output candidate (the choice is
+/// inline in `run_standalone`, step 4).
+struct PickedConnector {
+    connector: connector::Handle,
+    crtc: crtc::Handle,
+    mode: DrmMode,
+    physical_mm: Option<(u32, u32)>,
+    is_internal: bool,
+}
 
-/// Pick the output on a device: the first connected connector with at
-/// least one mode, its native (preferred, else largest) mode, and a
-/// CRTC for it. Returns the connector, the CRTC, the mode, and the
-/// panel's physical size in millimetres, if the connector reports one.
-fn pick_output(device: &DrmDevice) -> Result<PickedOutput, String> {
+impl PickedConnector {
+    /// The wl output description for this pick: the mode size and
+    /// refresh from the pick, the caller's name/scale/rotate, and
+    /// the P1 mirror location (0, 0) — P3 extend positions come
+    /// here as `location`.
+    fn output_spec<'a>(
+        &'a self,
+        name: &'a str,
+        scale: i32,
+        rotate: Transform,
+    ) -> output_mod::OutputSpec<'a> {
+        let (mode_w, mode_h) = self.mode.size();
+        output_mod::OutputSpec {
+            physical_size: Size::from((mode_w as i32, mode_h as i32)),
+            scale,
+            transform: rotate,
+            physical_mm: self.physical_mm,
+            refresh: (self.mode.vrefresh() * 1000) as i32,
+            model: "Genesis DRM output",
+            name,
+            location: Point::from((0, 0)),
+        }
+    }
+}
+
+/// A CRTC for a connector: the first encoder's, else the first CRTC on
+/// the device — skipping any CRTC already driving another output. Two
+/// outputs cannot share a CRTC, so the second connector on a device
+/// needs a free pipe (the GF65's Intel GPU has three).
+fn pick_crtc(
+    device: &DrmDevice,
+    crtcs: &[crtc::Handle],
+    info: &connector::Info,
+    used_crtcs: &HashSet<crtc::Handle>,
+) -> Option<crtc::Handle> {
+    let from_encoders = info.encoders().iter().find_map(|encoder| {
+        let crtc = device.get_encoder(*encoder).ok()?.crtc()?;
+        if used_crtcs.contains(&crtc) {
+            None
+        } else {
+            Some(crtc)
+        }
+    });
+    from_encoders.or_else(|| {
+        crtcs
+            .iter()
+            .find(|crtc| !used_crtcs.contains(crtc))
+            .copied()
+    })
+}
+
+/// A connector's native mode: the preferred mode, else the largest by
+/// area (ties: the highest refresh).
+fn native_mode(info: &connector::Info) -> DrmMode {
+    *info
+        .modes()
+        .iter()
+        .max_by_key(|mode| {
+            let (w, h) = mode.size();
+            let preferred = mode.mode_type().contains(ModeTypeFlags::PREFERRED);
+            (preferred, w as u32 * h as u32, mode.vrefresh())
+        })
+        .expect("modes is non-empty")
+}
+
+/// Pick every connected connector with a mode on a device, skipping
+/// CRTCs already in use (by this or another output on the device).
+/// Used at startup (claim all) and on hotplug re-probe (claim the
+/// newly connected ones). `force_probe` re-asks the kernel for the
+/// connector state — `true` on hotplug re-probe (the status may have
+/// changed since the last query), `false` at startup (fresh state).
+fn pick_all_outputs(
+    device: &DrmDevice,
+    used_crtcs: &HashSet<crtc::Handle>,
+    force_probe: bool,
+) -> Result<Vec<PickedConnector>, String> {
     let resources = device
         .resource_handles()
         .map_err(|err| format!("cannot list DRM resources: {err}"))?;
+    let mut picks = Vec::new();
+    let mut used = used_crtcs.clone();
     for handle in resources.connectors() {
-        let info = match device.get_connector(*handle, false) {
+        let info = match device.get_connector(*handle, force_probe) {
             Ok(info) => info,
             Err(err) => {
                 diag!("cannot read connector {handle:?}: {err}");
@@ -403,27 +581,39 @@ fn pick_output(device: &DrmDevice) -> Result<PickedOutput, String> {
             diag!("connector {handle:?} is connected but reports no modes");
             continue;
         }
-        // Native mode: the preferred mode, else the largest by area
-        // (ties: the highest refresh).
-        let mode = *info
-            .modes()
-            .iter()
-            .max_by_key(|mode| {
-                let (w, h) = mode.size();
-                let preferred = mode.mode_type().contains(ModeTypeFlags::PREFERRED);
-                (preferred, w as u32 * h as u32, mode.vrefresh())
-            })
-            .expect("modes is non-empty");
-        // A CRTC: the first encoder's, else the first CRTC on the device.
-        let crtc = info
-            .encoders()
-            .iter()
-            .find_map(|encoder| device.get_encoder(*encoder).ok()?.crtc())
-            .or_else(|| resources.crtcs().first().copied())
-            .ok_or_else(|| "no CRTC available for the connected connector".to_string())?;
-        return Ok((*handle, crtc, mode, info.size()));
+        let Some(crtc) = pick_crtc(device, resources.crtcs(), &info, &used) else {
+            diag!("connector {handle:?} has no free CRTC (all pipes in use)");
+            continue;
+        };
+        used.insert(crtc);
+        let mode = native_mode(&info);
+        let is_internal = matches!(
+            info.interface(),
+            connector::Interface::EmbeddedDisplayPort
+                | connector::Interface::LVDS
+                | connector::Interface::DSI
+        );
+        picks.push(PickedConnector {
+            connector: *handle,
+            crtc,
+            mode,
+            physical_mm: info.size(),
+            is_internal,
+        });
     }
-    Err("no connected connector with a mode on this DRM device".to_string())
+    Ok(picks)
+}
+
+/// An opened DRM device that yielded at least one connected
+/// connector at startup: the device, its fd, its notifier (until
+/// its calloop source is inserted), and its picks.
+struct OpenedDevice {
+    dev_id: libc::dev_t,
+    path: PathBuf,
+    device: DrmDevice,
+    device_fd: DrmDeviceFd,
+    notifier: DrmDeviceNotifier,
+    picks: Vec<PickedConnector>,
 }
 
 /// Create the renderer for a GBM device: GLES primary, Pixman fallback.
@@ -476,7 +666,9 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
         crate::capture::fail_pending_capture(state, "output paused");
         return Ok(false);
     }
-    let Some(output) = drm.output.as_mut() else {
+    // P1 renders the primary output only; secondary outputs are
+    // claimed and modeset (black) until P2 renders the scene on them.
+    let Some(output) = drm.primary_output_mut() else {
         crate::capture::fail_pending_capture(state, "no output");
         return Ok(false);
     };
@@ -886,6 +1078,376 @@ fn sync_bridge_sources(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut Stand
     }
 }
 
+/// The human-readable name of a connector (`HDMI-A-1`, `eDP-1`, …),
+/// for markers and diagnostics.
+fn connector_name(device: &DrmDevice, connector: connector::Handle) -> String {
+    device
+        .get_connector(connector, false)
+        .map(|info| format!("{:?}-{}", info.interface(), info.interface_id()))
+        .unwrap_or_else(|_| format!("connector-{connector:?}"))
+}
+
+impl DrmDeviceState {
+    /// Claim one picked connector on this device: create its wl
+    /// output, register it with the state, modeset its surface, and
+    /// build its DRM compositor. `renderer_formats` / `cursor_size`
+    /// come from this device's renderer (the primary device's live
+    /// in the state — see the caller). The output is NOT rendered
+    /// yet (P2) — the modeset leaves it black until then. The
+    /// caller pushes the returned `DrmOutput` into `self.outputs`.
+    fn claim_output(
+        &mut self,
+        dh: &DisplayHandle,
+        state: &mut GenesisState,
+        pick: &PickedConnector,
+        spec: output_mod::OutputSpec<'_>,
+        renderer_formats: FormatSet,
+        cursor_size: Size<u32, Buffer>,
+    ) -> Result<DrmOutput, String> {
+        let (mode_w, mode_h) = pick.mode.size();
+        let name = spec.name;
+        let wl_output = output_mod::create_output_with(dh, spec);
+        state.add_output(wl_output.clone(), Point::from((0, 0)));
+        let conn_name = connector_name(&self.device, pick.connector);
+        let surface = self
+            .device
+            .create_surface(pick.crtc, pick.mode, &[pick.connector])
+            .map_err(|err| format!("cannot create DRM surface for {conn_name}: {err}"))?;
+        let allocator = GbmAllocator::new(
+            self.gbm.clone(),
+            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+        );
+        let import_node = DrmNode::from_file(self.device_fd.clone()).ok();
+        let exporter = GbmFramebufferExporter::new(self.gbm.clone(), import_node);
+        let compositor = DrmCompositor::new(
+            &wl_output,
+            surface,
+            None,
+            allocator,
+            exporter,
+            [Fourcc::Argb8888, Fourcc::Xrgb8888],
+            renderer_formats,
+            cursor_size,
+            Some(self.gbm.clone()),
+        )
+        .map_err(|err| format!("cannot create DRM compositor for {conn_name}: {err:?}"))?;
+        marker!(
+            "OUTPUT CLAIMED name={name} connector={conn_name} mode={mode_w}x{mode_h}@{}",
+            pick.mode.vrefresh()
+        );
+        Ok(DrmOutput {
+            connector: pick.connector,
+            crtc: pick.crtc,
+            mode: pick.mode,
+            output: wl_output,
+            compositor,
+            dpms_on: true,
+        })
+    }
+}
+
+/// Insert the calloop source for one device's DRM notifier
+/// (page-flip completion + device errors). The closure matches the
+/// VBlank CRTC to the output on that device, so the right
+/// compositor's `frame_submitted` runs. Used at startup and by
+/// `drain_pending_notifiers` for hotplug-added devices.
+fn insert_drm_notifier_source(
+    handle: &LoopHandle<'_, StandaloneLoop>,
+    notifier: DrmDeviceNotifier,
+    dev_id: libc::dev_t,
+) -> Result<RegistrationToken, calloop::InsertError<DrmDeviceNotifier>> {
+    handle.insert_source(
+        notifier,
+        move |event, _, data: &mut StandaloneLoop| match event {
+            DrmEvent::VBlank(crtc) => {
+                if let Some(device) = data.drm.device_mut(dev_id) {
+                    if let Some(output) = device.outputs.iter_mut().find(|o| o.crtc == crtc) {
+                        if let Err(err) = output.compositor.frame_submitted() {
+                            diag!("frame_submitted failed: {err:?}");
+                        }
+                    }
+                }
+            }
+            DrmEvent::Error(err) => diag!("DRM device error: {err}"),
+        },
+    )
+}
+
+/// Drain the pending DRM notifier work (see `StandaloneLoop`): remove
+/// the sources of released devices, then insert the sources of
+/// devices claimed on hotplug. Called from the per-round callback,
+/// which is where the loop handle lives.
+fn drain_pending_notifiers(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut StandaloneLoop) {
+    for token in data.pending_notifier_removals.drain(..) {
+        handle.remove(token);
+    }
+    for dev_id in data.pending_notifiers.drain(..) {
+        let Some(device_state) = data.drm.device_mut(dev_id) else {
+            continue;
+        };
+        let Some(notifier) = device_state.notifier.take() else {
+            continue;
+        };
+        match insert_drm_notifier_source(handle, notifier, dev_id) {
+            Ok(token) => {
+                if let Some(device_state) = data.drm.device_mut(dev_id) {
+                    device_state.notifier_token = Some(token);
+                }
+            }
+            Err(err) => diag!("cannot watch DRM device {dev_id}: {err:?}"),
+        }
+    }
+}
+
+/// Release one output from a device: unmap it from the state and
+/// return its `DrmOutput` for the caller to drop (dropping the
+/// compositor clears the CRTC). Returns `None` when the connector is
+/// not claimed on this device.
+fn release_output(
+    state: &mut GenesisState,
+    device_state: &mut DrmDeviceState,
+    connector: connector::Handle,
+) -> Option<DrmOutput> {
+    let position = device_state
+        .outputs
+        .iter()
+        .position(|o| o.connector == connector)?;
+    let removed = device_state.outputs.remove(position);
+    if !state.remove_output(&removed.output) {
+        diag!(
+            "OUTPUT RELEASED name={} connector={connector:?}: not in state outputs",
+            removed.output.name()
+        );
+    }
+    Some(removed)
+}
+
+/// Claim a newly appearing DRM device (udev `Added`): open it, and if
+/// it has connected connectors, build its device state (GBM +
+/// renderer) and claim its outputs. A device with no connected
+/// connector is logged and ignored. The notifier is recorded for the
+/// per-round drain (`pending_notifiers`).
+#[allow(clippy::too_many_arguments)]
+fn claim_new_device(
+    session: &mut LibSeatSession,
+    devices: &mut Vec<DrmDeviceState>,
+    state: &mut GenesisState,
+    dh: &DisplayHandle,
+    pending_notifiers: &mut Vec<libc::dev_t>,
+    device_id: libc::dev_t,
+    path: &Path,
+    scale: i32,
+    rotate: Transform,
+    no_gles: bool,
+    next_output_number: &mut u32,
+) {
+    let (device, device_fd, notifier) = match open_drm_device(session, path) {
+        Ok(triple) => triple,
+        Err(err) => {
+            diag!("cannot open new DRM device {}: {err}", path.display());
+            return;
+        }
+    };
+    let picks = match pick_all_outputs(&device, &HashSet::new(), false) {
+        Ok(picks) => picks,
+        Err(err) => {
+            diag!(
+                "cannot list connectors on new DRM device {}: {err}",
+                path.display()
+            );
+            return;
+        }
+    };
+    if picks.is_empty() {
+        diag!(
+            "new DRM device {} has no connected connector; ignoring",
+            path.display()
+        );
+        return;
+    }
+    let gbm = match GbmDevice::new(device_fd.clone()) {
+        Ok(gbm) => gbm,
+        Err(err) => {
+            diag!("cannot create GBM device for {}: {err}", path.display());
+            return;
+        }
+    };
+    let (renderer, egl_display) = match create_renderer(&gbm, no_gles) {
+        Ok(pair) => pair,
+        Err(err) => {
+            diag!("no renderer available for {}: {err}", path.display());
+            return;
+        }
+    };
+    let renderer_formats = renderer.dmabuf_formats();
+    let cursor_size = device.cursor_size();
+    let mut device_state = DrmDeviceState {
+        device,
+        dev_id: device_id,
+        device_fd,
+        gbm,
+        egl_display,
+        renderer: Some(renderer),
+        outputs: Vec::new(),
+        notifier: Some(notifier),
+        notifier_token: None,
+    };
+    for pick in &picks {
+        let name = format!("SEVYN-{next_output_number}");
+        *next_output_number += 1;
+        let conn_name = connector_name(&device_state.device, pick.connector);
+        match device_state.claim_output(
+            dh,
+            state,
+            pick,
+            pick.output_spec(&name, scale, rotate),
+            renderer_formats.clone(),
+            cursor_size,
+        ) {
+            Ok(output) => {
+                diag!("OUTPUT CLAIMED name={name} connector={conn_name} (device added)");
+                device_state.outputs.push(output);
+            }
+            Err(err) => {
+                diag!(
+                    "cannot claim output on new DRM device {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+    if device_state.outputs.is_empty() {
+        diag!(
+            "new DRM device {} yielded no claimable output",
+            path.display()
+        );
+        return;
+    }
+    pending_notifiers.push(device_id);
+    devices.push(device_state);
+}
+
+/// Re-probe a known device after a udev `Changed` event and
+/// claim/release the difference. The `Changed` event does not name
+/// the connector, so the re-probe (`force_probe = true`) is the
+/// source of truth. Returns `true` when the primary connector was
+/// lost — the caller takes the fatal path; the primary output is
+/// never released here.
+#[allow(clippy::too_many_arguments)]
+fn reprobe_device(
+    device_state: &mut DrmDeviceState,
+    state: &mut GenesisState,
+    dh: &DisplayHandle,
+    scale: i32,
+    rotate: Transform,
+    primary_connector: Option<connector::Handle>,
+    next_output_number: &mut u32,
+) -> bool {
+    // The renderer formats come from this device's renderer — the
+    // primary device's lives in the state, secondary devices keep
+    // theirs in the device state.
+    let (renderer_formats, cursor_size) = if let Some(renderer) = device_state.renderer.as_ref() {
+        (renderer.dmabuf_formats(), device_state.device.cursor_size())
+    } else {
+        let Some(renderer) = state.drm_renderer.as_ref() else {
+            diag!("no renderer for DRM device {}", device_state.dev_id);
+            return false;
+        };
+        (renderer.dmabuf_formats(), device_state.device.cursor_size())
+    };
+    let mut used: HashSet<crtc::Handle> = device_state.outputs.iter().map(|o| o.crtc).collect();
+    // Re-probe the connector STATES (force_probe = true): which
+    // connectors are connected with modes right now. This is the
+    // source of truth for the release decision — it must NOT go
+    // through `pick_all_outputs`, whose CRTC assignment would drop
+    // an already-claimed connector from the list when no CRTC is
+    // free and falsely report it as disconnected.
+    let resources = match device_state.device.resource_handles() {
+        Ok(resources) => resources,
+        Err(err) => {
+            diag!("cannot re-probe DRM device {}: {err}", device_state.dev_id);
+            return false;
+        }
+    };
+    let mut connected: Vec<(connector::Handle, connector::Info)> = Vec::new();
+    for handle in resources.connectors() {
+        let info = match device_state.device.get_connector(*handle, true) {
+            Ok(info) => info,
+            Err(err) => {
+                diag!("cannot re-probe connector {handle:?}: {err}");
+                continue;
+            }
+        };
+        if info.state() == connector::State::Connected && !info.modes().is_empty() {
+            connected.push((*handle, info));
+        }
+    }
+    // Claim newly connected connectors (skip the ones already claimed).
+    for (handle, info) in &connected {
+        if device_state.outputs.iter().any(|o| o.connector == *handle) {
+            continue;
+        }
+        let Some(crtc) = pick_crtc(&device_state.device, resources.crtcs(), info, &used) else {
+            diag!("hotplugged connector {handle:?} has no free CRTC (all pipes in use)");
+            continue;
+        };
+        let pick = PickedConnector {
+            connector: *handle,
+            crtc,
+            mode: native_mode(info),
+            physical_mm: info.size(),
+            is_internal: matches!(
+                info.interface(),
+                connector::Interface::EmbeddedDisplayPort
+                    | connector::Interface::LVDS
+                    | connector::Interface::DSI
+            ),
+        };
+        let name = format!("SEVYN-{next_output_number}");
+        *next_output_number += 1;
+        let conn_name = connector_name(&device_state.device, pick.connector);
+        match device_state.claim_output(
+            dh,
+            state,
+            &pick,
+            pick.output_spec(&name, scale, rotate),
+            renderer_formats.clone(),
+            cursor_size,
+        ) {
+            Ok(output) => {
+                diag!("OUTPUT CLAIMED name={name} connector={conn_name} (hotplug)");
+                used.insert(pick.crtc);
+                device_state.outputs.push(output);
+            }
+            Err(err) => {
+                diag!("cannot claim hotplugged output: {err}");
+            }
+        }
+    }
+    // Release newly disconnected connectors.
+    let mut primary_lost = false;
+    let released: Vec<connector::Handle> = device_state
+        .outputs
+        .iter()
+        .filter(|o| !connected.iter().any(|(handle, _)| *handle == o.connector))
+        .map(|o| o.connector)
+        .collect();
+    for connector in released {
+        if Some(connector) == primary_connector {
+            primary_lost = true;
+            continue;
+        }
+        if let Some(removed) = release_output(state, device_state, connector) {
+            diag!(
+                "OUTPUT RELEASED name={} connector={connector:?} (unplugged)",
+                removed.output.name()
+            );
+            drop(removed);
+        }
+    }
+    primary_lost
+}
+
 pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error::Error>> {
     let started_at = Instant::now();
     // The panic hook is installed once in `main` (`logging.rs`); it
@@ -917,9 +1479,13 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         .into());
     }
 
-    // 3. First usable device: one that opens and has a connected
-    // connector with a mode. Others are logged and skipped.
-    let mut claimed: Option<ClaimedDevice> = None;
+    // 3. Open every DRM device and enumerate its connected
+    // connectors. A device that fails to open, or yields no
+    // connected connector with a mode, is logged and skipped — it
+    // may still gain one on hotplug (see the udev `Added` handler).
+    // Each entry keeps its notifier until its calloop source is
+    // inserted (step 9).
+    let mut opened: Vec<OpenedDevice> = Vec::new();
     let mut last_error = String::new();
     for (dev_id, path) in &devices {
         let (device, device_fd, notifier) = match open_drm_device(&mut session, path) {
@@ -930,57 +1496,90 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                 continue;
             }
         };
-        match pick_output(&device) {
-            Ok((connector, crtc, mode, physical_mm)) => {
-                claimed = Some((
-                    *dev_id,
+        match pick_all_outputs(&device, &HashSet::new(), false) {
+            Ok(picks) if !picks.is_empty() => {
+                diag!(
+                    "DRM device {} has {} connected connector(s)",
+                    path.display(),
+                    picks.len()
+                );
+                opened.push(OpenedDevice {
+                    dev_id: *dev_id,
+                    path: path.clone(),
                     device,
                     device_fd,
                     notifier,
-                    connector,
-                    crtc,
-                    mode,
-                    physical_mm,
-                ));
-                break;
+                    picks,
+                });
+            }
+            Ok(_) => {
+                diag!(
+                    "DRM device {} has no connected connector with a mode; skipping",
+                    path.display()
+                );
+                last_error = "no connected connector with a mode".to_string();
             }
             Err(err) => {
                 diag!("skipping DRM device {}: {err}", path.display());
                 last_error = err;
-                continue;
             }
         }
     }
-    let Some((dev_id, mut device, device_fd, device_notifier, connector, crtc, mode, physical_mm)) =
-        claimed
-    else {
+    if opened.is_empty() {
         return Err(format!("no usable DRM output on any device: {last_error}").into());
-    };
-    let (mode_w, mode_h) = mode.size();
-    let mode_refresh = mode.vrefresh();
+    }
+
+    // 4. The primary output: the internal panel when one is claimed,
+    // else the first output claimed. The
+    // primary device is moved first and its primary pick first, so
+    // the claim order below is primary-first and the
+    // `devices[0].outputs[0]` invariant holds.
+    let primary_device_idx = opened
+        .iter()
+        .position(|opened_device| opened_device.picks.iter().any(|pick| pick.is_internal))
+        .unwrap_or(0);
+    let primary_pick_idx = opened[primary_device_idx]
+        .picks
+        .iter()
+        .position(|pick| pick.is_internal)
+        .unwrap_or(0);
+    if primary_device_idx != 0 {
+        opened.swap(0, primary_device_idx);
+    }
+    if primary_pick_idx != 0 {
+        opened[0].picks.swap(0, primary_pick_idx);
+    }
+    let primary_pick = &opened[0].picks[0];
+    // The primary pick's fields are copied out here: the primary
+    // surface is created from `opened[0]` below (a mutable borrow),
+    // so no borrow of `opened` may survive past this point.
+    let primary_connector = primary_pick.connector;
+    let primary_crtc = primary_pick.crtc;
+    let primary_mode = primary_pick.mode;
+    let primary_physical_mm = primary_pick.physical_mm;
+    let (mode_w, mode_h) = primary_pick.mode.size();
+    let mode_refresh = primary_pick.mode.vrefresh();
     let mode_size = Size::<i32, Physical>::from((mode_w as i32, mode_h as i32));
     let transformed = config.rotate.transform_size(mode_size);
     let logical_size = Size::<i32, Logical>::from((
         transformed.w / config.scale.max(1),
         transformed.h / config.scale.max(1),
     ));
-    let connector_name = device
-        .get_connector(connector, false)
-        .map(|info| format!("{:?}-{}", info.interface(), info.interface_id()))
-        .unwrap_or_else(|_| format!("connector-{connector:?}"));
+    let primary_name = connector_name(&opened[0].device, primary_pick.connector);
     diag!(
-        "DRM output: {connector_name} native mode {mode_w}x{mode_h}@{mode_refresh} scale={} rotate={:?}",
+        "DRM output: {primary_name} native mode {mode_w}x{mode_h}@{mode_refresh} scale={} rotate={:?}",
         config.scale,
         config.rotate
     );
 
-    // 4. The DRM surface for the output.
-    let surface = device
-        .create_surface(crtc, mode, &[connector])
-        .map_err(|err| format!("cannot create DRM surface for {connector_name}: {err}"))?;
+    // 5. The DRM surface for the primary output.
+    let primary_surface = opened[0]
+        .device
+        .create_surface(primary_crtc, primary_mode, &[primary_connector])
+        .map_err(|err| format!("cannot create DRM surface for {primary_name}: {err}"))?;
 
-    // 5. The Wayland display and the compositor state, with the output
-    // at the native mode / scale / rotation.
+    // 6. The Wayland display and the compositor state, with the
+    // primary output at the native mode / scale / rotation.
     let mut display: Display<GenesisState> = Display::new()?;
     let dh: DisplayHandle = display.handle();
     let mut state = GenesisState::new_standalone(
@@ -989,45 +1588,129 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         mode_size,
         config.scale,
         config.rotate,
-        physical_mm,
+        primary_physical_mm,
         (mode_refresh * 1000) as i32,
     );
 
-    // 6. GBM + renderer + DRM compositor.
-    let gbm = GbmDevice::new(device_fd.clone())
-        .map_err(|err| format!("cannot create GBM device for {connector_name}: {err}"))?;
+    // 7. GBM + renderer + DRM compositor per device, then every
+    // additional claimed output. The primary device's renderer goes
+    // in the state (the dmabuf handler imports into it); secondary
+    // devices keep theirs in the device state (P2 renders through
+    // it). `primary_surface` is consumed by the primary device's
+    // first output.
     let no_gles = config.no_gles
         || std::env::var("SEVYN_NO_GLES")
             .map(|v| v == "1")
             .unwrap_or(false);
-    let (renderer, egl_display) = create_renderer(&gbm, no_gles)
-        .map_err(|err| format!("no renderer available for {connector_name}: {err}"))?;
-    let renderer_kind = renderer.kind();
-    let renderer_formats = renderer.dmabuf_formats();
-    let allocator = GbmAllocator::new(
-        gbm.clone(),
-        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
-    );
-    let import_node = DrmNode::from_file(device_fd.clone()).ok();
-    let exporter = GbmFramebufferExporter::new(gbm.clone(), import_node);
-    let cursor_size = device.cursor_size();
-    let compositor: GenesisDrmCompositor = DrmCompositor::new(
-        &state.output,
-        surface,
-        None,
-        allocator,
-        exporter,
-        [Fourcc::Argb8888, Fourcc::Xrgb8888],
-        renderer_formats,
-        cursor_size,
-        Some(gbm.clone()),
-    )
-    .map_err(|err| format!("cannot create DRM compositor for {connector_name}: {err:?}"))?;
-    state.drm_renderer = Some(renderer);
+    let mut next_output_number = 2u32;
+    let mut primary_surface = Some(primary_surface);
+    let mut renderer_kind = "pixman";
+    let mut devices: Vec<DrmDeviceState> = Vec::new();
+    for (device_idx, opened_device) in opened.into_iter().enumerate() {
+        let OpenedDevice {
+            dev_id,
+            path,
+            device,
+            device_fd,
+            notifier,
+            picks,
+        } = opened_device;
+        let is_primary_device = device_idx == 0;
+        let gbm = GbmDevice::new(device_fd.clone())
+            .map_err(|err| format!("cannot create GBM device for {}: {err}", path.display()))?;
+        let (renderer, egl_display) = create_renderer(&gbm, no_gles)
+            .map_err(|err| format!("no renderer available for {}: {err}", path.display()))?;
+        let renderer_formats = renderer.dmabuf_formats();
+        let cursor_size = device.cursor_size();
+        let mut device_state = DrmDeviceState {
+            device,
+            dev_id,
+            device_fd,
+            gbm,
+            egl_display,
+            renderer: None,
+            outputs: Vec::new(),
+            notifier: Some(notifier),
+            notifier_token: None,
+        };
+        if is_primary_device {
+            renderer_kind = renderer.kind();
+            // The primary compositor, from the surface created in
+            // step 5. (The primary output itself is `state.output`,
+            // created by `new_standalone`.)
+            let surface = primary_surface
+                .take()
+                .expect("primary surface created in step 5");
+            let allocator = GbmAllocator::new(
+                device_state.gbm.clone(),
+                GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+            );
+            let import_node = DrmNode::from_file(device_state.device_fd.clone()).ok();
+            let exporter = GbmFramebufferExporter::new(device_state.gbm.clone(), import_node);
+            let compositor: GenesisDrmCompositor = DrmCompositor::new(
+                &state.output,
+                surface,
+                None,
+                allocator,
+                exporter,
+                [Fourcc::Argb8888, Fourcc::Xrgb8888],
+                renderer_formats.clone(),
+                cursor_size,
+                Some(device_state.gbm.clone()),
+            )
+            .map_err(|err| format!("cannot create DRM compositor for {primary_name}: {err:?}"))?;
+            marker!(
+                "OUTPUT CLAIMED name=SEVYN-1 connector={primary_name} mode={mode_w}x{mode_h}@{}",
+                mode_refresh
+            );
+            state.drm_renderer = Some(renderer);
+            device_state.outputs.push(DrmOutput {
+                connector: primary_connector,
+                crtc: primary_crtc,
+                mode: primary_mode,
+                output: state.output.clone(),
+                compositor,
+                dpms_on: true,
+            });
+            // Additional connectors on the primary device.
+            for pick in picks.iter().skip(1) {
+                let name = format!("SEVYN-{next_output_number}");
+                next_output_number += 1;
+                let output = device_state.claim_output(
+                    &dh,
+                    &mut state,
+                    pick,
+                    pick.output_spec(&name, config.scale, config.rotate),
+                    renderer_formats.clone(),
+                    cursor_size,
+                )?;
+                device_state.outputs.push(output);
+            }
+        } else {
+            // A secondary device: its renderer lives in the device
+            // state (P2 renders through it).
+            device_state.renderer = Some(renderer);
+            for pick in &picks {
+                let name = format!("SEVYN-{next_output_number}");
+                next_output_number += 1;
+                let output = device_state.claim_output(
+                    &dh,
+                    &mut state,
+                    pick,
+                    pick.output_spec(&name, config.scale, config.rotate),
+                    renderer_formats.clone(),
+                    cursor_size,
+                )?;
+                device_state.outputs.push(output);
+            }
+        }
+        devices.push(device_state);
+    }
 
-    // 7. The dmabuf global, so clients can submit zero-copy buffers:
-    // feedback built from this device's formats.
-    let main_device = device_fd
+    // 8. The dmabuf global, so clients can submit zero-copy buffers:
+    // feedback built from the primary device's formats.
+    let main_device = devices[0]
+        .device_fd
         .dev_id()
         .map_err(|err| format!("cannot read DRM device id: {err}"))?;
     let feedback = DmabufFeedbackBuilder::new(
@@ -1099,53 +1782,113 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         input_mod::dispatch_libinput_event(&mut data.state, event);
     })?;
 
-    // Udev: further devices are logged and ignored (single output);
-    // losing the claimed device stops the loop (see module docs).
+    // Udev: device add/change/remove. Hotplug lives here (see the
+    // module docs): `Changed` on a known device re-probes its
+    // connectors and claims/releases the difference; `Added` claims
+    // a newly appearing device; `Removed` releases a secondary
+    // device's outputs, and stops the loop only when the device
+    // holds the primary output.
     let stop_on_output_lost = stop_signal.clone();
+    let scale = config.scale;
+    let rotate = config.rotate;
     loop_handle.insert_source(
         udev_backend,
         move |event, _, data: &mut StandaloneLoop| match event {
             UdevEvent::Added { device_id, path } => {
-                diag!(
-                    "ignoring additional DRM device {} (id {device_id}; single output)",
-                    path.display()
+                let dh = data.display.handle();
+                claim_new_device(
+                    &mut data.drm.session,
+                    &mut data.drm.devices,
+                    &mut data.state,
+                    &dh,
+                    &mut data.pending_notifiers,
+                    device_id,
+                    &path,
+                    scale,
+                    rotate,
+                    no_gles,
+                    &mut data.next_output_number,
                 );
             }
             UdevEvent::Changed { device_id } => {
-                diag!("DRM device changed: id {device_id}");
+                let dh = data.display.handle();
+                let primary_connector = data
+                    .drm
+                    .devices
+                    .first()
+                    .and_then(|device| device.outputs.first())
+                    .map(|output| output.connector);
+                let Some(device_state) = data.drm.device_mut(device_id) else {
+                    diag!("DRM device changed: id {device_id} (not claimed)");
+                    return;
+                };
+                let primary_lost = reprobe_device(
+                    device_state,
+                    &mut data.state,
+                    &dh,
+                    scale,
+                    rotate,
+                    primary_connector,
+                    &mut data.next_output_number,
+                );
+                if primary_lost {
+                    marker!("DRM OUTPUT LOST device={device_id} (primary connector disconnected)");
+                    data.output_lost = true;
+                    stop_on_output_lost.stop();
+                }
             }
             UdevEvent::Removed { device_id } => {
-                let lost = data
+                let Some(position) = data
                     .drm
-                    .output
-                    .as_ref()
-                    .map(|output| output.dev_id == device_id)
-                    .unwrap_or(false);
-                if lost {
+                    .devices
+                    .iter()
+                    .position(|device| device.dev_id == device_id)
+                else {
+                    diag!("unclaimed DRM device removed: id {device_id}");
+                    return;
+                };
+                if position == 0 {
+                    // The primary device is gone: the fatal path, as
+                    // before. (Devices are kept in claim order with
+                    // the primary device first, so position 0 is the
+                    // primary device.)
                     marker!("DRM OUTPUT LOST device={device_id}");
                     data.output_lost = true;
                     stop_on_output_lost.stop();
-                } else {
-                    diag!("unclaimed DRM device removed: id {device_id}");
+                    return;
                 }
+                let removed_device = data.drm.devices.remove(position);
+                if let Some(token) = removed_device.notifier_token {
+                    data.pending_notifier_removals.push(token);
+                }
+                for output in removed_device.outputs {
+                    data.state.remove_output(&output.output);
+                    diag!(
+                        "OUTPUT RELEASED name={} connector={:?} (device removed)",
+                        output.output.name(),
+                        output.connector
+                    );
+                    drop(output);
+                }
+                diag!("DRM device removed: id {device_id} (secondary; session continues)");
             }
         },
     )?;
 
-    // Session: VT switch away pauses the device; switch back resumes.
+    // Session: VT switch away pauses the devices; switch back resumes.
     loop_handle.insert_source(
         session_notifier,
         |event, _, data: &mut StandaloneLoop| match event {
             SessionEvent::PauseSession => {
-                if let Some(output) = data.drm.output.as_mut() {
-                    output.device.pause();
+                for device_state in &mut data.drm.devices {
+                    device_state.device.pause();
                 }
                 data.drm.paused = true;
                 diag!("session paused (VT switch away); rendering suspended");
             }
             SessionEvent::ActivateSession => {
-                if let Some(output) = data.drm.output.as_mut() {
-                    if let Err(err) = output.device.activate(false) {
+                for device_state in &mut data.drm.devices {
+                    if let Err(err) = device_state.device.activate(false) {
                         diag!("failed to re-activate DRM device: {err}");
                     }
                 }
@@ -1156,22 +1899,26 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         },
     )?;
 
-    // DRM page-flip completion: acknowledge the presented frame so the
-    // compositor can submit the next one. The run callback below
-    // renders if anything needs a redraw.
-    loop_handle.insert_source(
-        device_notifier,
-        |event, _, data: &mut StandaloneLoop| match event {
-            DrmEvent::VBlank(_crtc) => {
-                if let Some(output) = data.drm.output.as_mut() {
-                    if let Err(err) = output.compositor.frame_submitted() {
-                        diag!("frame_submitted failed: {err:?}");
-                    }
-                }
-            }
-            DrmEvent::Error(err) => diag!("DRM device error: {err}"),
-        },
-    )?;
+    // DRM page-flip completion, one source per claimed device:
+    // acknowledge the presented frame so the compositor can submit
+    // the next one. The run callback below renders if anything needs
+    // a redraw. (Hotplug-added devices get their source from the
+    // per-round drain — see `drain_pending_notifiers`.)
+    let mut startup_notifiers: Vec<(libc::dev_t, DrmDeviceNotifier)> = devices
+        .iter_mut()
+        .filter_map(|device_state| {
+            device_state
+                .notifier
+                .take()
+                .map(|notifier| (device_state.dev_id, notifier))
+        })
+        .collect();
+    for (dev_id, notifier) in startup_notifiers.drain(..) {
+        let token = insert_drm_notifier_source(&loop_handle, notifier, dev_id)?;
+        if let Some(device_state) = devices.iter_mut().find(|d| d.dev_id == dev_id) {
+            device_state.notifier_token = Some(token);
+        }
+    }
 
     // Signals: SIGTERM / SIGINT stop the loop for a clean shutdown.
     let stop_on_signal = stop_signal.clone();
@@ -1192,14 +1939,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         bridge,
         drm: DrmBackend {
             session,
-            output: Some(DrmOutput {
-                device,
-                dev_id,
-                connector,
-                compositor,
-                egl_display,
-                dpms_on: true,
-            }),
+            devices,
             paused: false,
         },
         clients: Vec::new(),
@@ -1207,13 +1947,16 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         started_at,
         socket_up_at: None,
         bridge_sources: HashMap::new(),
+        pending_notifiers: Vec::new(),
+        pending_notifier_removals: Vec::new(),
+        next_output_number,
     };
 
-    // The READY marker: the socket is up and the output is claimed.
+    // The READY marker: the socket is up and the outputs are claimed.
     let socket_up_ms = started_at.elapsed().as_millis();
     loop_data.socket_up_at = Some(Instant::now());
     marker!(
-        "READY socket={socket_name} bridge={} output={}x{}@{} backend=drm scale={} renderer={renderer_kind} socket_up_ms={socket_up_ms} runtime_pid={}",
+        "READY socket={socket_name} bridge={} output={}x{}@{} backend=drm scale={} renderer={renderer_kind} socket_up_ms={socket_up_ms} runtime_pid={} outputs={}",
         loop_data.bridge.path.display(),
         logical_size.w,
         logical_size.h,
@@ -1222,7 +1965,8 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         config
             .runtime_pid
             .map(|pid| pid.to_string())
-            .unwrap_or_else(|| "(any same-uid)".to_string())
+            .unwrap_or_else(|| "(any same-uid)".to_string()),
+        loop_data.state.outputs.len()
     );
 
     // The first frame goes out immediately (the empty desktop), so the
@@ -1264,11 +2008,22 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         // — the display state is then unknown, and the next transition
         // retries it.
         if let Some(on) = data.state.poll_idle() {
-            if let Some(output) = data.drm.output.as_mut() {
-                match output.set_dpms(on) {
-                    Ok(()) => marker!("DPMS {}", if on { "ON" } else { "OFF" }),
-                    Err(err) => diag!("DPMS set failed (on={on}): {err}"),
+            // DPMS applies to every claimed output, not just the
+            // primary — an idle laptop with HDMI attached powers
+            // both displays off, and input wakes both.
+            let mut applied = false;
+            for device_state in &mut data.drm.devices {
+                let connectors: Vec<connector::Handle> =
+                    device_state.outputs.iter().map(|o| o.connector).collect();
+                for connector in connectors {
+                    match device_state.set_dpms(connector, on) {
+                        Ok(()) => applied = true,
+                        Err(err) => diag!("DPMS set failed (on={on}): {err}"),
+                    }
                 }
+            }
+            if applied {
+                marker!("DPMS {}", if on { "ON" } else { "OFF" });
             }
         }
         if data.state.needs_redraw {
@@ -1287,6 +2042,11 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         // bridge every round for the same reason (see `backend.rs`).
         data.bridge.poll(&mut data.state);
         sync_bridge_sources(&loop_handle, data);
+        // DRM notifier sources for hotplug-added devices (and
+        // removals of released ones) — the udev callback has no
+        // loop handle, so it records the work here (see
+        // `drain_pending_notifiers`).
+        drain_pending_notifiers(&loop_handle, data);
         // Flush after every dispatch round. The display-fd source only
         // flushes when a client SENDS something; without this, events
         // queued outside a client dispatch — pointer/keyboard events
