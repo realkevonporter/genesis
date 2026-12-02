@@ -905,6 +905,10 @@ fn collect_drm_elements_gles(
     // G2: frame elements, same insertion as the nested backend.
     let scale = state.output_scale;
     elements = crate::frame::insert_frame_elements(state, renderer, elements, scale);
+    // M2: the open menu, at the front of the list (topmost), above
+    // the frames. The Pixman fallback (`collect_drm_elements`)
+    // never calls this — it renders square, as the frame does.
+    elements = crate::menu::insert_menu_elements(state, renderer, elements, scale);
     Ok(elements)
 }
 

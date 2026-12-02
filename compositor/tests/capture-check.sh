@@ -24,7 +24,10 @@
 #       "Lock Screen") → the same refusal, never its pixels;
 #   C5. malformed capture requests (bad JSON, wrong version, unknown
 #       op, relative output path) leave the compositor alive and the
-#       last good frame untouched.
+#       last good frame untouched;
+#   C6. the open menu renders above the client window (M2: surface,
+#       label text, separator rule, stacking over subsurface A) and
+#       closing it restores the C1 scene byte-for-byte.
 #
 # The PNG is decoded with a stdlib-only Python decoder (zlib +
 # struct, all five PNG filter types) — no Pillow, no pngcheck — and
@@ -81,6 +84,9 @@ CLIENT_HARDCODED_LOG="/tmp/sevyn-m1-client.log"
 # The --layer client hard-codes its own log path (see test-client.c).
 LAYER_HARDCODED_LOG="/tmp/sevyn-layer-client.log"
 LOCK_CLIENT_LOG="/tmp/sevyn-lock-client.log"
+# The C6 menu holder's log (defined here so fail() can print it even
+# when an earlier case aborts before C6 runs).
+MENU_HOLDER_LOG="$WORK/menu-holder.log"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -110,11 +116,13 @@ fail() {
     cat "$LAYER_HARDCODED_LOG" >&2 || true
     echo "capture-check: --- lock client log ---" >&2
     cat "$LOCK_CLIENT_LOG" >&2 || true
+    echo "capture-check: --- menu holder log ---" >&2
+    cat "$MENU_HOLDER_LOG" >&2 || true
     exit 1
 }
 
 cleanup() {
-    for pid_file in "$WORK"/xvfb.pid "$WORK"/weston.pid "$WORK"/compositor.pid "$WORK"/client.pid "$WORK"/layer-client.pid "$WORK"/lock-client.pid; do
+    for pid_file in "$WORK"/xvfb.pid "$WORK"/weston.pid "$WORK"/compositor.pid "$WORK"/client.pid "$WORK"/layer-client.pid "$WORK"/lock-client.pid "$WORK"/menu-holder.pid; do
         if [ -f "$pid_file" ]; then
             kill "$(cat "$pid_file")" 2>/dev/null || true
         fi
@@ -495,6 +503,131 @@ else
 fi
 HASH_C1="$(sha256sum "$CAPTURE_PNG" 2>/dev/null | cut -d' ' -f1)"
 
+# --- C6: the open menu renders above the client window (M2) ---------------
+# The holder opens one bridge connection, registers the "file" menu
+# (Open / Save / separator / Quit) and opens it at (100,100) — over
+# the M1 client's subsurface A (red) — holds it 15 s, then closes it.
+# The menu is 220x101, so it covers (100,100)-(320,201). The menu
+# surface at (110,105) proves the render AND the stacking (above the
+# window: red underneath would show if the menu were below it); the
+# label text, the separator rule, and the window red just left of the
+# menu pin the rest. After the close, the window red is back where
+# the menu was, and the scene is byte-identical to C1 (the menu left
+# no residue). Runs while the M1 client is alive, between C1 and C2
+# (C2's repeat-capture assertion then re-proves the restored scene).
+cat >"$WORK/menu-holder.py" <<'PYEOF'
+import json
+import os
+import socket
+import sys
+import time
+
+sock_path = sys.argv[1]
+# The session is runtime:<pid> (SO_PEERCRED, see runtime_bridge.rs),
+# so the holder computes its own — the menu is owned by this session.
+session = f"runtime:{os.getpid()}"
+menu = {
+    "id": "file",
+    "title": "File",
+    "items": [
+        {"id": "open", "label": "Open"},
+        {"id": "save", "label": "Save"},
+        {"separator": True},
+        {"id": "quit", "label": "Quit"},
+    ],
+}
+
+
+def send(sock, payload):
+    sock.sendall((json.dumps(payload) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise RuntimeError("EOF (no reply)")
+        buf += chunk
+    reply = json.loads(buf.decode().strip())
+    print(f"reply: {reply}", flush=True)
+    if not reply.get("ok"):
+        raise RuntimeError(f"bridge op failed: {reply}")
+    return reply
+
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(10)
+sock.connect(sock_path)
+send(sock, {"v": 1, "op": "menu-set", "session": session, "menu": menu})
+send(sock, {"v": 1, "op": "menu-open", "session": session, "menu": "file", "x": 100, "y": 100})
+print("MENU OPEN", flush=True)
+time.sleep(15)
+send(sock, {"v": 1, "op": "menu-close", "session": session})
+print("MENU CLOSED", flush=True)
+sock.close()
+PYEOF
+python3 "$WORK/menu-holder.py" "$RUNTIME_DIR/sevyn-compositor.sock" >"$MENU_HOLDER_LOG" 2>&1 &
+echo $! >"$WORK/menu-holder.pid"
+wait_for "$MENU_HOLDER_LOG" "MENU OPEN" "menu open"
+sleep 0.5
+C6_REPLY="$(capture)" || C6_REPLY=""
+C6_OK=1
+echo "$C6_REPLY" | grep -q '"ok":true' || { C6_OK=0; echo "capture-check: C6: capture reply not ok: $C6_REPLY" >&2; }
+if [ -f "$CAPTURE_PNG" ]; then
+    # The menu surface (RGB #1F2937) at (110,105) — inside the menu,
+    # left of the "Open" label, over subsurface A's red: the menu is
+    # above the window.
+    pngcheck "$CAPTURE_PNG" pixel-near 110 105 31 41 55 0 \
+        || { C6_OK=0; echo "capture-check: C6: menu surface pixel wrong" >&2; }
+    # The window red just left of the menu — the window is still
+    # there underneath.
+    pngcheck "$CAPTURE_PNG" pixel-near 90 105 64 32 32 0 \
+        || { C6_OK=0; echo "capture-check: C6: window red left of menu wrong" >&2; }
+    # The "Open" label, pixel-proved: glyphs in the first row's
+    # label area that differ from the surface fill.
+    MENU_LABEL_COUNT="$(pngcheck "$CAPTURE_PNG" count-diff 114 104 180 132 31 41 55 2)" || MENU_LABEL_COUNT=""
+    if [ -n "$MENU_LABEL_COUNT" ] && [ "$MENU_LABEL_COUNT" -ge 20 ]; then
+        echo "capture-check: C6: menu label rendered ($MENU_LABEL_COUNT pixels differ in the label area)" >&2
+    else
+        C6_OK=0; echo "capture-check: C6: menu label missing (only ${MENU_LABEL_COUNT:-?} pixels differ in the label area)" >&2
+    fi
+    # The separator rule (RGB #4B5563) at its row's center (the
+    # separator starts at menu y 160, the rule at y 164).
+    pngcheck "$CAPTURE_PNG" pixel-near 150 164 75 85 99 0 \
+        || { C6_OK=0; echo "capture-check: C6: separator rule pixel wrong" >&2; }
+else
+    C6_OK=0; echo "capture-check: C6: no PNG written at $CAPTURE_PNG" >&2
+fi
+if [ "$C6_OK" = 1 ]; then
+    ledger_pass "C6 menu renders above the window (surface, label, separator, stacking)"
+else
+    ledger_fail "C6" "see failures above"
+fi
+# Wait for the holder to close the menu and exit, then capture the
+# restored scene: the window red is back where the menu was, and the
+# scene is byte-identical to C1 (the menu left no residue).
+deadline=$((SECONDS + TIMEOUT))
+while kill -0 "$(cat "$WORK/menu-holder.pid")" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.2
+done
+kill -0 "$(cat "$WORK/menu-holder.pid")" 2>/dev/null && fail "menu holder did not exit"
+wait_for "$MENU_HOLDER_LOG" "MENU CLOSED" "menu closed"
+sleep 1
+C6B_REPLY="$(capture)" || C6B_REPLY=""
+HASH_C6B="$(sha256sum "$CAPTURE_PNG" 2>/dev/null | cut -d' ' -f1)"
+C6B_OK=1
+echo "$C6B_REPLY" | grep -q '"ok":true' || { C6B_OK=0; echo "capture-check: C6b: capture reply not ok: $C6B_REPLY" >&2; }
+pngcheck "$CAPTURE_PNG" pixel-near 110 105 64 32 32 0 \
+    || { C6B_OK=0; echo "capture-check: C6b: menu did not vanish (pixel not window red)" >&2; }
+if [ "$HASH_C6B" = "$HASH_C1" ]; then
+    echo "capture-check: C6b: scene restored byte-identical to C1" >&2
+else
+    C6B_OK=0; echo "capture-check: C6b: scene not restored (hash $HASH_C6B, was $HASH_C1)" >&2
+fi
+if [ "$C6B_OK" = 1 ]; then
+    ledger_pass "C6b menu close restores the scene (window red back, bytes identical to C1)"
+else
+    ledger_fail "C6b" "see failures above"
+fi
+
 # --- C2: a second capture overwrites the same single file ------------------
 if [ -n "$HASH_C1" ]; then
     C2_REPLY="$(capture)" || C2_REPLY=""
@@ -643,4 +776,4 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "capture-check: FAIL — $FAIL_COUNT case(s) failed" >&2
     exit 1
 fi
-echo "capture-check: PASS — screen capture proven (valid PNG with real pixels, overwrite/no-history, S3 refusal for layer + toplevel, malformed requests harmless)"
+echo "capture-check: PASS — screen capture proven (valid PNG with real pixels, menu render + stacking + clean close, overwrite/no-history, S3 refusal for layer + toplevel, malformed requests harmless)"

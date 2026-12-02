@@ -188,6 +188,10 @@ fn collect_nested_elements(
     // windows). Runs after the rounding swap so a Rounded root is
     // matched by the same surface id. The nested backend is scale 1.
     elements = crate::frame::insert_frame_elements(state, renderer, elements, 1);
+    // M2: the open menu, at the front of the list (topmost), above
+    // the frames. Popups are drawn in a separate call after the
+    // elements, so they stay above the menu.
+    elements = crate::menu::insert_menu_elements(state, renderer, elements, 1);
     let popups = popup_elements(state, renderer, 1.0);
     Ok((elements, popups))
 }

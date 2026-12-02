@@ -83,12 +83,12 @@ use crate::{
     frame::{CachedFrameBuffer, FrameButton},
     icon::IconCache,
     marker,
-    menu::{MenuStore, OpenMenu},
+    menu::{CachedMenuBuffer, MenuStore, OpenMenu},
     output as output_mod,
     runtime_bridge::{self, SessionId},
     session_lock::SessionLock,
     surface_registry::SurfaceRegistry,
-    text::{FrameText, FONT_NAME},
+    text::{FrameText, MenuText, FONT_NAME, MENU_FONT_NAME},
 };
 
 /// Events a client reports through its [`ClientData`]. Drained by the main
@@ -405,6 +405,13 @@ pub struct GenesisState {
     /// bridge event, so the emitter dedupes repeat notifications for
     /// the same focused app (see `menu.rs`).
     pub last_focus_event: Option<(String, String, String)>,
+    /// The rasterized menu buffers, keyed by menu id (M2) — at most
+    /// the open menu's buffer (see `insert_menu_elements` in
+    /// `menu.rs`).
+    pub menu_buffers: HashMap<String, CachedMenuBuffer>,
+    /// The regular-weight font the menu renderer draws with (M2) —
+    /// loaded beside `frame_text` at startup.
+    pub menu_text: MenuText,
 
     /// A pending screen capture, recorded by the bridge `capture` op
     /// and resolved by the backend after the next render (see
@@ -593,6 +600,16 @@ impl GenesisState {
         } else {
             marker!("FRAME TEXT font=missing source=bundled");
         }
+        // M2: parse the bundled regular font once, at startup, for
+        // the menu renderer — the same marker pattern as the title
+        // font, so the log (and the nested check) can tell whether
+        // menu labels can render.
+        let menu_text = MenuText::load();
+        if menu_text.available() {
+            marker!("MENU TEXT font={MENU_FONT_NAME} source=bundled");
+        } else {
+            marker!("MENU TEXT font=missing source=bundled");
+        }
         let icon_cache = IconCache::new();
 
         // The outputs list starts with the one output this constructor
@@ -671,6 +688,8 @@ impl GenesisState {
             menus: MenuStore::new(),
             open_menu: None,
             last_focus_event: None,
+            menu_buffers: HashMap::new(),
+            menu_text,
             capture_request: None,
             capture_reply: None,
         }
