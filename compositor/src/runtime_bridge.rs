@@ -620,9 +620,21 @@ impl BridgeServer {
                 // The connection is gone: its menus go with it (M1).
                 // The session is cloned before the remove so the
                 // clear runs even for a connection that never sent a
-                // menu op (a no-op then).
+                // menu op (a no-op then). M2: a dead owner's menu is
+                // cleared from state but its pixels linger until the
+                // next redraw — the run loop only renders when
+                // `needs_redraw` is set, so a drop that had menus
+                // requests one (a drop with no menus is a no-op).
                 let session = self.connections[index].session.clone();
+                let had_menus = state.menus.contains_key(&session)
+                    || state
+                        .open_menu
+                        .as_ref()
+                        .is_some_and(|open| open.session == session);
                 state.clear_session_menus(&session);
+                if had_menus {
+                    state.needs_redraw = true;
+                }
                 self.connections.remove(index);
             } else {
                 index += 1;

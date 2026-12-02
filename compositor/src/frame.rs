@@ -427,7 +427,9 @@ fn rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
 }
 
 /// AA coverage of a point in a rounded rect (1px edge fade).
-fn rounded_rect_cov(px: f32, py: f32, rect: Rectangle<f32, Buffer>, r: f32) -> f32 {
+/// Shared with the menu rasterizer (`menu.rs`), which paints the
+/// same rounded-rect surface and hover fills.
+pub(crate) fn rounded_rect_cov(px: f32, py: f32, rect: Rectangle<f32, Buffer>, r: f32) -> f32 {
     let d = rounded_rect_sdf(
         px - rect.loc.x,
         py - rect.loc.y,

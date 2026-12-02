@@ -31,6 +31,7 @@ use smithay::{
 use crate::{
     cursor::{resolve_themed_cursor, CURSOR_SIZE},
     frame::FrameElement,
+    menu::MenuElement,
     rounded::RoundedCornersElement,
     server::GenesisState,
 };
@@ -84,6 +85,9 @@ smithay::backend::renderer::element::render_elements! {
     /// outer corners, button glyphs. Only framed windows; see
     /// `frame::insert_frame_elements`.
     Frame=FrameElement,
+    /// The open menu (M2): the rasterized menu surface, above every
+    /// scene element. At most one; see `menu::insert_menu_elements`.
+    Menu=MenuElement,
 }
 
 // The render-element type for the nested (winit) backend: the scene's
@@ -109,6 +113,9 @@ smithay::backend::renderer::element::render_elements! {
     /// outer corners, button glyphs. Only framed windows; see
     /// `frame::insert_frame_elements`.
     Frame=FrameElement,
+    /// The open menu (M2): the rasterized menu surface, above every
+    /// scene element. At most one; see `menu::insert_menu_elements`.
+    Menu=MenuElement,
 }
 
 /// The clipped render elements for every live adoption, one entry per

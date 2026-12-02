@@ -38,10 +38,18 @@ use crate::server::{FRAME_BORDER_WIDTH, FRAME_TITLE_BAR_HEIGHT};
 pub const TITLE_FONT_PX: f32 = 16.0;
 /// The bundled font's name, for the startup marker.
 pub const FONT_NAME: &str = "DejaVuSans-Bold";
+/// The menu font's name, for the startup marker.
+pub const MENU_FONT_NAME: &str = "DejaVuSans";
 
 /// The bundled font bytes (see the module docs for why they are
 /// bundled, and `assets/fonts/LICENSE-DejaVu` for the license).
 static FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf");
+/// The bundled menu font bytes: DejaVu Sans regular — the menu
+/// labels are 14 normal / 13 normal (`type.menuLabel` /
+/// `type.menuShortcut`, manifest §5), and rendering them in bold
+/// would be wrong. Same Bitstream Vera license, same source as the
+/// bold face (`assets/fonts/LICENSE-DejaVu`).
+static MENU_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
 
 /// The frame title font: the bundled DejaVu Sans Bold parsed once at
 /// startup, or `None` when the bundled bytes fail to parse (a bad
@@ -180,7 +188,9 @@ impl FrameText {
     /// pixel, the `frame.rs` convention), at the geometry in `draw`.
     /// The glyph color is blended over the existing pixels at the
     /// coverage alpha; pixels outside the buffer are clipped. A
-    /// no-op when the font is unavailable.
+    /// no-op when the font is unavailable. Shares the glyph-blit
+    /// loop with [`MenuText::draw_line`] (`draw_text_line` below),
+    /// so a coverage-blending change lands in one place.
     pub fn draw_title(
         &self,
         pixels: &mut [u8],
@@ -193,50 +203,217 @@ impl FrameText {
             return;
         };
         let px = TITLE_FONT_PX * draw.scale as f32;
-        let mut pen_x = draw.origin_x as f32 * draw.scale as f32;
+        let pen_x = draw.origin_x as f32 * draw.scale as f32;
+        draw_text_line(
+            font,
+            pixels,
+            buf_w,
+            buf_h,
+            text,
+            px,
+            pen_x,
+            draw.baseline,
+            draw.color,
+        );
+    }
+}
+
+/// The menu label font size (manifest §5: `type.menuLabel` 14 normal).
+pub const MENU_LABEL_PX: f32 = 14.0;
+/// The menu shortcut font size (manifest §5: `type.menuShortcut` 13 normal).
+pub const MENU_SHORTCUT_PX: f32 = 13.0;
+
+/// The regular-weight font the menu renderer draws with (M2). Same
+/// load-once pattern as [`FrameText`], over the regular face
+/// (`MENU_FONT_BYTES`); the menu labels are 14 normal / 13 normal,
+/// and rendering them in the bold face would be wrong.
+pub struct MenuText {
+    font: Option<Font>,
+}
+
+impl MenuText {
+    /// Parse the bundled regular font once, at startup. On parse
+    /// failure the font is `None` and every method below degrades
+    /// (no text, no measurement) rather than panicking — the
+    /// rasterizer still draws the menu chrome.
+    pub fn load() -> Self {
+        Self {
+            font: Font::from_bytes(MENU_FONT_BYTES, FontSettings::default()).ok(),
+        }
+    }
+
+    /// Whether the regular font parsed (a bad commit would fail
+    /// here; pinned by the `menu_font_parses_and_rasterizes` test).
+    pub fn available(&self) -> bool {
+        self.font.is_some()
+    }
+
+    /// The advance width of `text` at `px`, kerning included.
+    /// Returns 0.0 when the font is unavailable.
+    pub fn measure(&self, text: &str, px: f32) -> f32 {
+        let Some(font) = self.font.as_ref() else {
+            return 0.0;
+        };
+        let mut width = 0.0;
         let mut prev: Option<char> = None;
         for ch in text.chars() {
             if let Some(prev) = prev {
-                pen_x += font.horizontal_kern(prev, ch, px).unwrap_or(0.0);
+                width += font.horizontal_kern(prev, ch, px).unwrap_or(0.0);
             }
-            let (metrics, bitmap) = font.rasterize(ch, px);
-            // The bitmap's bottom edge is `ymin` above the baseline
-            // (fontdue `Metrics`: `ymin` may be negative for
-            // descenders), its left edge `xmin` right of the pen.
-            let dst_x0 = pen_x.floor() as i32 + metrics.xmin;
-            let dst_y0 = draw.baseline.round() as i32 - metrics.ymin - metrics.height as i32;
-            for row in 0..metrics.height as i32 {
-                let y = dst_y0 + row;
-                if y < 0 || y >= buf_h {
-                    continue;
-                }
-                for col in 0..metrics.width as i32 {
-                    let x = dst_x0 + col;
-                    if x < 0 || x >= buf_w {
-                        continue;
-                    }
-                    let coverage = bitmap[(row as usize) * metrics.width + col as usize];
-                    if coverage == 0 {
-                        continue;
-                    }
-                    let a = coverage as f32 / 255.0;
-                    let off = ((y * buf_w + x) * 4) as usize;
-                    // Pixels are [B, G, R, A]; the title bar is
-                    // opaque here, so only the color is blended.
-                    pixels[off] = blend_channel(draw.color[2], a, pixels[off]);
-                    pixels[off + 1] = blend_channel(draw.color[1], a, pixels[off + 1]);
-                    pixels[off + 2] = blend_channel(draw.color[0], a, pixels[off + 2]);
-                }
-            }
-            pen_x += metrics.advance_width;
+            width += font.metrics(ch, px).advance_width;
             prev = Some(ch);
         }
+        width
+    }
+
+    /// The baseline (relative to the top of a row of `row_height`)
+    /// that centers the line box in the row. Falls back to the
+    /// row's middle when the font is unavailable. (fontdue's
+    /// `descent` is the signed descender — negative — so the line
+    /// height is `ascent - descent`, as the frame's `baseline`.)
+    pub fn baseline_offset(&self, px: f32, row_height: f32) -> f32 {
+        let Some(font) = self.font.as_ref() else {
+            return row_height / 2.0;
+        };
+        let (ascent, descent) = match font.horizontal_line_metrics(px) {
+            Some(m) => (m.ascent, m.descent),
+            None => (px * 0.8, -px * 0.2),
+        };
+        (row_height - (ascent - descent)) / 2.0 + ascent
+    }
+
+    /// Truncate `text` to fit `max_width` at `px`, appending "…"
+    /// (the same contract as [`FrameText::truncate`]: the whole
+    /// string when it fits, the longest fitting prefix + "…" when
+    /// it does not, the empty string when even the ellipsis does
+    /// not fit). The whole string when the font is unavailable.
+    pub fn truncate(&self, text: &str, max_width: f32, px: f32) -> String {
+        if self.measure(text, px) <= max_width || text.is_empty() {
+            return text.to_string();
+        }
+        let Some(font) = self.font.as_ref() else {
+            return text.to_string();
+        };
+        let ellipsis_w = font.metrics('…', px).advance_width;
+        if ellipsis_w > max_width {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut width = 0.0;
+        let mut prev: Option<char> = None;
+        for ch in text.chars() {
+            if let Some(prev) = prev {
+                width += font.horizontal_kern(prev, ch, px).unwrap_or(0.0);
+            }
+            let advance = font.metrics(ch, px).advance_width;
+            if width + advance + ellipsis_w > max_width {
+                break;
+            }
+            width += advance;
+            out.push(ch);
+            prev = Some(ch);
+        }
+        out.push('…');
+        out
+    }
+
+    /// Rasterize one glyph at `px` size, if the font is available.
+    /// Test-only: the menu rasterizer depends on `✓`, `›`, and `…`
+    /// having real bitmaps in this face (see
+    /// `menu_glyphs_rasterize`).
+    #[cfg(test)]
+    pub fn rasterize(&self, ch: char, px: f32) -> Option<(Metrics, Vec<u8>)> {
+        self.font.as_ref().map(|font| font.rasterize(ch, px))
+    }
+
+    /// Draw one line of menu text into a `[B, G, R, A]` buffer at
+    /// the given buffer-pixel origin and baseline, in `color`. A
+    /// no-op when the font is unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line(
+        &self,
+        pixels: &mut [u8],
+        buf_w: i32,
+        buf_h: i32,
+        text: &str,
+        px: f32,
+        origin_x: f32,
+        baseline: f32,
+        color: [u8; 3],
+    ) {
+        let Some(font) = self.font.as_ref() else {
+            return;
+        };
+        draw_text_line(
+            font, pixels, buf_w, buf_h, text, px, origin_x, baseline, color,
+        );
+    }
+}
+
+/// Blit one line of text into a `[B, G, R, A]` buffer at the given
+/// buffer-pixel pen origin and baseline, in `color` (the shared
+/// glyph-blit loop for [`FrameText::draw_title`] and
+/// [`MenuText::draw_line`]). The glyph color is blended over the
+/// existing pixels at the coverage alpha; pixels outside the buffer
+/// are clipped. (Nine arguments: the blit geometry is the function's
+/// whole job, and bundling it into a struct would be churn — the
+/// same allowance as the DRM helpers in `drm.rs`.)
+#[allow(clippy::too_many_arguments)]
+fn draw_text_line(
+    font: &Font,
+    pixels: &mut [u8],
+    buf_w: i32,
+    buf_h: i32,
+    text: &str,
+    px: f32,
+    origin_x: f32,
+    baseline: f32,
+    color: [u8; 3],
+) {
+    let mut pen_x = origin_x;
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(prev) = prev {
+            pen_x += font.horizontal_kern(prev, ch, px).unwrap_or(0.0);
+        }
+        let (metrics, bitmap) = font.rasterize(ch, px);
+        // The bitmap's bottom edge is `ymin` above the baseline
+        // (fontdue `Metrics`: `ymin` may be negative for
+        // descenders), its left edge `xmin` right of the pen.
+        let dst_x0 = pen_x.floor() as i32 + metrics.xmin;
+        let dst_y0 = baseline.round() as i32 - metrics.ymin - metrics.height as i32;
+        for row in 0..metrics.height as i32 {
+            let y = dst_y0 + row;
+            if y < 0 || y >= buf_h {
+                continue;
+            }
+            for col in 0..metrics.width as i32 {
+                let x = dst_x0 + col;
+                if x < 0 || x >= buf_w {
+                    continue;
+                }
+                let coverage = bitmap[(row as usize) * metrics.width + col as usize];
+                if coverage == 0 {
+                    continue;
+                }
+                let a = coverage as f32 / 255.0;
+                let off = ((y * buf_w + x) * 4) as usize;
+                // Pixels are [B, G, R, A]; the surface is opaque
+                // here, so only the color is blended.
+                pixels[off] = blend_channel(color[2], a, pixels[off]);
+                pixels[off + 1] = blend_channel(color[1], a, pixels[off + 1]);
+                pixels[off + 2] = blend_channel(color[0], a, pixels[off + 2]);
+            }
+        }
+        pen_x += metrics.advance_width;
+        prev = Some(ch);
     }
 }
 
 /// Blend one channel of a foreground color over a background channel
-/// at coverage `a` (0..1).
-fn blend_channel(fg: u8, a: f32, bg: u8) -> u8 {
+/// at coverage `a` (0..1). Shared with the menu rasterizer (`menu.rs`),
+/// which blends the edge ring and the hover fill the same way.
+pub(crate) fn blend_channel(fg: u8, a: f32, bg: u8) -> u8 {
     (fg as f32 * a + bg as f32 * (1.0 - a)).round() as u8
 }
 
@@ -290,5 +467,55 @@ mod tests {
         assert!(cut.ends_with('…'), "cut {cut}");
         assert!(text.measure(&cut) <= 40.0, "cut width");
         assert_eq!(text.truncate(title, 1.0), "");
+    }
+
+    #[test]
+    fn menu_font_parses_and_rasterizes() {
+        let text = MenuText::load();
+        assert!(text.available(), "bundled DejaVuSans failed to parse");
+        // 'A' at 14px has a real bitmap (not an empty .notdef).
+        let (metrics, bitmap) = text.rasterize('A', MENU_LABEL_PX).unwrap();
+        assert!(metrics.width > 0 && metrics.height > 0);
+        assert!(bitmap.iter().any(|&c| c > 0));
+    }
+
+    #[test]
+    fn menu_glyphs_rasterize() {
+        // The menu rasterizer depends on these three glyphs having
+        // real bitmaps in the regular face: the checkmark, the
+        // submenu arrow, and the truncation ellipsis.
+        let text = MenuText::load();
+        for ch in ['✓', '›', '…'] {
+            let (metrics, bitmap) = text
+                .rasterize(ch, MENU_LABEL_PX)
+                .unwrap_or_else(|| panic!("no raster for {ch:?}"));
+            assert!(metrics.width > 0 && metrics.height > 0, "{ch:?}");
+            assert!(bitmap.iter().any(|&c| c > 0), "{ch:?} is blank");
+        }
+    }
+
+    #[test]
+    fn menu_measure_and_truncate() {
+        let text = MenuText::load();
+        let label = "Open";
+        let width = text.measure(label, MENU_LABEL_PX);
+        // 4 chars at 14px regular: ~7px each.
+        assert!(width > 20.0 && width < 45.0, "width {width}");
+        assert_eq!(text.truncate(label, width + 1.0, MENU_LABEL_PX), label);
+        let long = "A very long menu label that will not fit";
+        let cut = text.truncate(long, 60.0, MENU_LABEL_PX);
+        assert!(cut.ends_with('…'), "cut {cut}");
+        assert!(text.measure(&cut, MENU_LABEL_PX) <= 60.0, "cut width");
+        assert_eq!(text.truncate(long, 1.0, MENU_LABEL_PX), "");
+    }
+
+    #[test]
+    fn menu_baseline_centers_the_line_box() {
+        let text = MenuText::load();
+        // DejaVu Sans 14px: ascent ~13.0, descent ~-3.3, so the
+        // line box is ~16.3px and the baseline sits at
+        // (28 - 16.3)/2 + 13.0 ≈ 18.9 in a 28px row.
+        let baseline = text.baseline_offset(MENU_LABEL_PX, 28.0);
+        assert!((15.0..23.0).contains(&baseline), "baseline {baseline}");
     }
 }
