@@ -980,11 +980,24 @@ where
     R::Error: 'static,
     E: RenderElement<R>,
 {
+    // The cursor is compositor-owned (S1 removed the host's setCursor)
+    // and is drawn as the topmost element of the framebuffer scene —
+    // or on the hardware cursor plane when Smithay assigns it there.
+    // Overlay-plane scanout must stay OFF: an app window promoted to
+    // an overlay plane sits above the primary plane, so a cursor
+    // composited into the framebuffer is hidden underneath it. That
+    // is exactly the GF65 symptom after S1 (cursor visible over the
+    // desktop/dock, invisible over every app window): the window
+    // covers the cursor. Keeping every element in the primary plane
+    // costs direct scanout for fullscreen video, but a missing
+    // pointer makes the desktop unusable. Revisit only with a
+    // cursor-plane guarantee (the cursor on the hardware plane is
+    // above every overlay plane).
     let frame = compositor.render_frame(
         renderer,
         elements,
         Color32F::new(0.05, 0.05, 0.08, 1.0),
-        FrameFlags::DEFAULT,
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT,
     )?;
     if frame.is_empty {
         return Ok(false);
