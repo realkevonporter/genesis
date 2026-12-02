@@ -82,7 +82,9 @@ use crate::{
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
     frame::{CachedFrameBuffer, FrameButton},
     icon::IconCache,
-    marker, output as output_mod,
+    marker,
+    menu::{MenuStore, OpenMenu},
+    output as output_mod,
     runtime_bridge::{self, SessionId},
     session_lock::SessionLock,
     surface_registry::SurfaceRegistry,
@@ -387,6 +389,23 @@ pub struct GenesisState {
     /// `GenesisState::adopt`).
     pub runtime_degraded: bool,
 
+    // --- Menus (M1: bridge protocol + menu model, see `menu.rs`).
+    /// Live menus, keyed by menu id, per bridge connection (session).
+    /// The connection is the owner: when a bridge connection drops,
+    /// its menus are discarded with it (see `BridgeServer::poll`).
+    /// One entry per top-level menu (File, Edit, View, …) plus the
+    /// shell's `"system"` menu. M1 is the store + protocol only —
+    /// rendering (M2) and input (M3) read it.
+    pub menus: MenuStore,
+    /// The currently open menu, if any: which menu and where it was
+    /// anchored, plus hover/pressed state (M3). At most one menu
+    /// (plus its submenu chain) is open at a time.
+    pub open_menu: Option<OpenMenu>,
+    /// The last (session, app_id, title) emitted as a `focus-changed`
+    /// bridge event, so the emitter dedupes repeat notifications for
+    /// the same focused app (see `menu.rs`).
+    pub last_focus_event: Option<(String, String, String)>,
+
     /// A pending screen capture, recorded by the bridge `capture` op
     /// and resolved by the backend after the next render (see
     /// `capture.rs`). At most one is ever pending; a second request
@@ -649,6 +668,9 @@ impl GenesisState {
             adoptions: Vec::new(),
             pending_bridge_events: Vec::new(),
             runtime_degraded: false,
+            menus: MenuStore::new(),
+            open_menu: None,
+            last_focus_event: None,
             capture_request: None,
             capture_reply: None,
         }
@@ -1271,6 +1293,11 @@ impl SeatHandler for GenesisState {
             "FOCUS KEYBOARD surface={}",
             label.unwrap_or_else(|| "(none)".to_string())
         );
+        // M1: queue the `focus-changed` bridge event — the active-app
+        // feed the top bar needs. This callback is the one place every
+        // keyboard-focus change funnels through (every focus path calls
+        // `keyboard.set_focus`).
+        self.queue_focus_changed_event(focused);
     }
 
     fn cursor_image(

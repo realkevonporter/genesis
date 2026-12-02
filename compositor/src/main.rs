@@ -63,6 +63,7 @@ mod icon;
 mod idle;
 mod input;
 mod logging;
+mod menu;
 mod output;
 mod render;
 mod rounded;
