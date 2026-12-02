@@ -28,6 +28,11 @@
 #   C6. the open menu renders above the client window (M2: surface,
 #       label text, separator rule, stacking over subsurface A) and
 #       closing it restores the C1 scene byte-for-byte.
+#   C7. the macOS window look (item 5): the radius-10 corners render
+#       (corner pixels are desktop, never frame fill; a pixel just
+#       inside the arc is fill) and the drop shadow darkens the
+#       desktop just outside the frame and fades back to clear
+#       before its edge.
 #
 # The PNG is decoded with a stdlib-only Python decoder (zlib +
 # struct, all five PNG filter types) — no Pillow, no pngcheck — and
@@ -502,6 +507,42 @@ else
     ledger_fail "C1" "no PNG written at $CAPTURE_PNG"
 fi
 HASH_C1="$(sha256sum "$CAPTURE_PNG" 2>/dev/null | cut -d' ' -f1)"
+
+# --- C7: macOS window look — radius-10 corners + drop shadow (item 5) ----
+# The frame sits at (0,0), 802x342, neutral fill (31,41,55) over the
+# desktop clear colour (13,13,20). The corner pixels are (shadowed)
+# desktop, never frame fill — a square corner would read as fill
+# here — while a pixel just inside the arc is fill. The shadow
+# darkens the desktop just outside the frame (right and bottom
+# strips differ from clear) and fades back to clear before its edge.
+C7_OK=1
+C7_CORNER="$(pngcheck "$CAPTURE_PNG" count-diff 0 0 2 2 31 41 55 2)" || C7_CORNER=""
+if [ "$C7_CORNER" = "4" ]; then
+    echo "capture-check: C7: corner pixels are desktop, not frame fill (radius renders)" >&2
+else
+    C7_OK=0; echo "capture-check: C7: corner pixels wrong (count-diff=$C7_CORNER, want 4)" >&2
+fi
+pngcheck "$CAPTURE_PNG" pixel-near 9 9 31 41 55 0 \
+    || { C7_OK=0; echo "capture-check: C7: inside-arc pixel not frame fill" >&2; }
+C7_SHADOW_R="$(pngcheck "$CAPTURE_PNG" count-diff 803 100 810 300 13 13 20 2)" || C7_SHADOW_R=""
+if [ -n "$C7_SHADOW_R" ] && [ "$C7_SHADOW_R" -ge 100 ]; then
+    echo "capture-check: C7: shadow darkens the desktop right of the frame ($C7_SHADOW_R pixels differ)" >&2
+else
+    C7_OK=0; echo "capture-check: C7: no shadow right of the frame (count-diff=$C7_SHADOW_R, want >= 100)" >&2
+fi
+C7_SHADOW_B="$(pngcheck "$CAPTURE_PNG" count-diff 100 343 700 350 13 13 20 2)" || C7_SHADOW_B=""
+if [ -n "$C7_SHADOW_B" ] && [ "$C7_SHADOW_B" -ge 100 ]; then
+    echo "capture-check: C7: shadow darkens the desktop below the frame ($C7_SHADOW_B pixels differ)" >&2
+else
+    C7_OK=0; echo "capture-check: C7: no shadow below the frame (count-diff=$C7_SHADOW_B, want >= 100)" >&2
+fi
+pngcheck "$CAPTURE_PNG" pixel-near 828 200 13 13 20 2 \
+    || { C7_OK=0; echo "capture-check: C7: shadow did not fade by (828,200)" >&2; }
+if [ "$C7_OK" = 1 ]; then
+    ledger_pass "C7 macOS window look (radius-10 corners render, drop shadow with falloff)"
+else
+    ledger_fail "C7" "see failures above"
+fi
 
 # --- C6: the open menu renders above the client window (M2) ---------------
 # The holder opens one bridge connection, registers the "file" menu

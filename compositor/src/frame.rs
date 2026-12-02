@@ -2,11 +2,19 @@
 //! Server-side window frames (SCOPE.md §1 G2, manifest §3, D2(a)).
 //!
 //! Every toplevel renders with a compositor-drawn frame: a 40px title
-//! bar in the window's app color, a 1px edge ring (D5(a), the dock's
-//! `#ffffff14` hairline), radius-10 outer corners, and the three
+//! bar in the window's app color, a 1px edge ring (D5(a) — a dark
+//! hairline, macOS-style, replacing the earlier white hairline that
+//! vanished on light fills), radius-10 outer corners, and the three
 //! window buttons (minimize —, maximize ▢, close ✕) as geometry at
 //! the right end, the 20px app icon, and the title in 16 bold
-//! (D1(a) — see below).
+//! (D1(a) — see below). A macOS-style drop shadow sits under every
+//! normal-state window (see [`ShadowElement`]): a soft blurred
+//! rounded-rect halo, biased downward, stronger on the active
+//! window — the shadow is what separates a window from the desktop,
+//! so it is part of the frame, not an effect. Maximized windows get
+//! no shadow (they touch the screen edges, as on macOS) but keep
+//! their rounded corners (macOS keeps a zoomed window's corners
+//! rounded; see `rounded.rs::is_roundable`).
 //!
 //! How it is drawn. The frame is a [`MemoryRenderBuffer`] rasterized
 //! on the CPU once per frame state and cached on the state (see
@@ -121,10 +129,12 @@ const HOVER_FILL: [u8; 3] = [0x37, 0x41, 0x51];
 /// Button pressed fill: the hover token darkened 25%. No pressed
 /// token exists in the manifest; the hover token is the anchor.
 const PRESSED_FILL: [u8; 3] = [0x29, 0x31, 0x3D];
-/// The 1px edge ring (D5(a)): the dock's glass edge
-/// (`DOCK_GLASS_EDGE`), the manifest dark `borderHairline`.
-const RING_RGB: [u8; 3] = [0xFF, 0xFF, 0xFF];
-const RING_ALPHA: f32 = 0x14 as f32 / 255.0;
+/// The 1px edge ring (D5(a)): a dark hairline, as macOS draws it —
+/// black at 20% reads on light and saturated fills (where the old
+/// white 8% hairline vanished) and stays subtle on dark fills. The
+/// shadow carries most of the separation; the ring is the crisp edge.
+const RING_RGB: [u8; 3] = [0x00, 0x00, 0x00];
+const RING_ALPHA: f32 = 51.0 / 255.0;
 
 /// Window button size (manifest token `window.controlSize`).
 pub const BUTTON_SIZE: i32 = 28;
@@ -163,6 +173,37 @@ pub fn icon_rect() -> Rectangle<i32, Logical> {
 /// The title's left edge (frame-relative, logical pixels): after the
 /// icon plus the gap.
 pub const TITLE_X: i32 = FRAME_BORDER_WIDTH + TITLE_LEFT_PAD + ICON_SIZE + TITLE_ICON_GAP;
+
+/// The macOS-style drop shadow (item 5): the shadow rect is the
+/// frame rect expanded by these margins — wider at the bottom than
+/// the top, so the shadow sits low, as on macOS. The blur (see
+/// `rasterize_shadow`) spreads the mask a further ~24 logical px,
+/// so the visible halo fades out well inside the buffer.
+pub const SHADOW_PAD_X: i32 = 28;
+pub const SHADOW_PAD_TOP: i32 = 16;
+pub const SHADOW_PAD_BOTTOM: i32 = 40;
+/// One box-blur pass radius, in logical pixels. Three separable
+/// passes of this radius approximate a Gaussian with sigma ~8px —
+/// the soft macOS falloff, not a hard offset copy.
+pub const SHADOW_BLUR_RADIUS: i32 = 8;
+/// Peak shadow alpha: active windows cast the full shadow, inactive
+/// windows a lighter one (macOS dims the inactive window's shadow
+/// with the window).
+pub const SHADOW_ALPHA_ACTIVE: u8 = 115;
+pub const SHADOW_ALPHA_INACTIVE: u8 = 72;
+
+/// The shadow rect for a frame rect (frame-relative output
+/// coordinates are the frame's own origin; the caller adds the
+/// frame's location): the frame expanded by the shadow margins.
+pub fn shadow_rect(frame: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    Rectangle::new(
+        Point::from((frame.loc.x - SHADOW_PAD_X, frame.loc.y - SHADOW_PAD_TOP)),
+        Size::from((
+            frame.size.w + 2 * SHADOW_PAD_X,
+            frame.size.h + SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM,
+        )),
+    )
+}
 
 /// The three window buttons, left to right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -285,6 +326,284 @@ pub struct CachedFrameBuffer {
     key: FrameKey,
 }
 
+/// Everything one window's shadow depends on. The shadow is a pure
+/// function of the frame size and the active state (the mask is the
+/// frame's rounded rect, blurred) — it does not depend on the frame
+/// color, the title, or the buttons, so hover/pressed rebuilds of
+/// the frame never re-raster the shadow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShadowKey {
+    size: (i32, i32),
+    scale: i32,
+    active: bool,
+}
+
+/// One window's rasterized shadow buffer, cached on the state
+/// (`GenesisState::shadow_buffers`, keyed by registry id).
+pub struct CachedShadowBuffer {
+    buffer: MemoryRenderBuffer,
+    key: ShadowKey,
+}
+
+/// One box-blur pass over an alpha channel, horizontal when
+/// `horizontal` is true, vertical otherwise. A prefix-sum sliding
+/// window (edges clamped by replication): O(w*h) per pass, no
+/// per-pixel window sum. `scratch` is reused across calls (at least
+/// `max(w, h) + 1` entries).
+fn blur_pass(
+    src: &[u8],
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+    radius: usize,
+    horizontal: bool,
+    scratch: &mut Vec<u32>,
+) {
+    if horizontal {
+        for y in 0..h {
+            let row = &src[y * w..(y + 1) * w];
+            scratch.clear();
+            scratch.push(0);
+            for x in 0..w {
+                scratch.push(scratch[x] + row[x] as u32);
+            }
+            let out = &mut dst[y * w..(y + 1) * w];
+            for (x, slot) in out.iter_mut().enumerate() {
+                let x0 = x.saturating_sub(radius);
+                let x1 = (x + radius + 1).min(w);
+                *slot = ((scratch[x1] - scratch[x0]) / (x1 - x0) as u32) as u8;
+            }
+        }
+    } else {
+        for x in 0..w {
+            scratch.clear();
+            scratch.push(0);
+            for y in 0..h {
+                scratch.push(scratch[y] + src[y * w + x] as u32);
+            }
+            for y in 0..h {
+                let y0 = y.saturating_sub(radius);
+                let y1 = (y + radius + 1).min(h);
+                dst[y * w + x] = ((scratch[y1] - scratch[y0]) / (y1 - y0) as u32) as u8;
+            }
+        }
+    }
+}
+
+/// Rasterize one window's shadow to ARGB8888 bytes (`[B, G, R, A]`
+/// per pixel): the frame's rounded-rect mask, blurred three times
+/// (a box-blur triple approximates a Gaussian — the soft macOS
+/// falloff), then scaled to the active/inactive peak alpha. Black
+/// everywhere the mask is; fully transparent outside the blur's
+/// reach. The buffer is the shadow rect (see [`shadow_rect`]) at
+/// the output scale, so the blur radius scales with it.
+fn rasterize_shadow(frame_size: Size<i32, Logical>, scale: i32, active: bool) -> Vec<u8> {
+    let rect = shadow_rect(Rectangle::new(Point::from((0, 0)), frame_size));
+    let w = (rect.size.w * scale).max(0) as usize;
+    let h = (rect.size.h * scale).max(0) as usize;
+    let mut pixels = vec![0u8; w * h * 4];
+    if w == 0 || h == 0 {
+        return pixels;
+    }
+    let radius = CORNER_RADIUS_LOGICAL * scale as f32;
+    let blur_r = (SHADOW_BLUR_RADIUS * scale).max(0) as usize;
+    // The mask in shadow-buffer pixels: the frame rect sits at
+    // (SHADOW_PAD_X, SHADOW_PAD_TOP) inside the shadow rect. The
+    // SDF runs only in the band the blur can reach (the blur's
+    // support is 3 * radius); deep interior is opaque mask, far
+    // exterior is zero — the same fast-path shape as the frame
+    // raster, for the same reason (this runs on resize drags).
+    let support = (3 * blur_r + 1) as f32;
+    let mask_x0 = SHADOW_PAD_X as f32 * scale as f32;
+    let mask_y0 = SHADOW_PAD_TOP as f32 * scale as f32;
+    let mask_w = frame_size.w as f32 * scale as f32;
+    let mask_h = frame_size.h as f32 * scale as f32;
+    let mut alpha = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            // Cheap inside/outside tests first: well inside the
+            // mask rect (inset by radius + support) is opaque; well
+            // outside it (expanded by support) is zero.
+            let inside = px >= mask_x0 + radius + support
+                && px < mask_x0 + mask_w - radius - support
+                && py >= mask_y0 + radius + support
+                && py < mask_y0 + mask_h - radius - support;
+            if inside {
+                alpha[y * w + x] = 255;
+                continue;
+            }
+            let outside = px < mask_x0 - support
+                || px >= mask_x0 + mask_w + support
+                || py < mask_y0 - support
+                || py >= mask_y0 + mask_h + support;
+            if outside {
+                continue;
+            }
+            let d = rounded_rect_sdf(px - mask_x0, py - mask_y0, mask_w, mask_h, radius);
+            let cov = 1.0 - smoothstep(0.0, 1.0, d);
+            if cov > 0.0 {
+                alpha[y * w + x] = (cov * 255.0).round() as u8;
+            }
+        }
+    }
+    // Three separable box-blur passes (horizontal + vertical each)
+    // approximate the Gaussian falloff.
+    let mut tmp = vec![0u8; w * h];
+    let mut scratch: Vec<u32> = Vec::with_capacity(w.max(h) + 1);
+    for _ in 0..3 {
+        blur_pass(&alpha, &mut tmp, w, h, blur_r, true, &mut scratch);
+        blur_pass(&tmp, &mut alpha, w, h, blur_r, false, &mut scratch);
+    }
+    let peak = if active {
+        SHADOW_ALPHA_ACTIVE
+    } else {
+        SHADOW_ALPHA_INACTIVE
+    } as u32;
+    for (i, a) in alpha.iter().enumerate() {
+        pixels[i * 4 + 3] = ((*a as u32 * peak + 127) / 255) as u8;
+    }
+    pixels
+}
+
+/// A window's shadow element: a [`MemoryRenderBufferRenderElement`]
+/// wrapper, GLES-only like [`FrameElement`] (the Pixman path never
+/// constructs one — it renders square and shadowless, as it renders
+/// frameless). The wrapper exists so the shadow has its own variant
+/// in the GLES element enums.
+pub struct ShadowElement {
+    inner: MemoryRenderBufferRenderElement<GlesRenderer>,
+}
+
+impl ShadowElement {
+    fn new(inner: MemoryRenderBufferRenderElement<GlesRenderer>) -> Self {
+        Self { inner }
+    }
+}
+
+impl Element for ShadowElement {
+    fn id(&self) -> &Id {
+        self.inner.id()
+    }
+
+    fn current_commit(&self) -> smithay::backend::renderer::utils::CommitCounter {
+        self.inner.current_commit()
+    }
+
+    fn src(&self) -> Rectangle<f64, Buffer> {
+        self.inner.src()
+    }
+
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.inner.geometry(scale)
+    }
+
+    fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
+        self.inner.location(scale)
+    }
+
+    fn transform(&self) -> Transform {
+        self.inner.transform()
+    }
+
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<smithay::backend::renderer::utils::CommitCounter>,
+    ) -> smithay::backend::renderer::utils::DamageSet<i32, Physical> {
+        self.inner.damage_since(scale, commit)
+    }
+
+    fn opaque_regions(
+        &self,
+        _scale: Scale<f64>,
+    ) -> smithay::backend::renderer::utils::OpaqueRegions<i32, Physical> {
+        // The shadow never reaches full opacity (peak alpha < 1),
+        // so it claims nothing opaque.
+        smithay::backend::renderer::utils::OpaqueRegions::default()
+    }
+
+    fn alpha(&self) -> f32 {
+        self.inner.alpha()
+    }
+
+    fn kind(&self) -> Kind {
+        self.inner.kind()
+    }
+}
+
+impl RenderElement<GlesRenderer> for ShadowElement {
+    fn draw(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        self.inner.draw(frame, src, dst, damage, opaque_regions)
+    }
+}
+
+/// Build (or reuse from the cache) one window's shadow element, or
+/// `None` when the window is maximized (no shadow — it touches the
+/// screen edges) or the buffer import fails. The caller keeps
+/// rendering without the shadow that frame and retries next frame.
+fn shadow_element(
+    state: &mut GenesisState,
+    renderer: &mut GlesRenderer,
+    spec: &FrameSpec,
+    scale: i32,
+) -> Option<ShadowElement> {
+    if spec.maximized {
+        return None;
+    }
+    let key = ShadowKey {
+        size: (spec.rect.size.w, spec.rect.size.h),
+        scale,
+        active: spec.active,
+    };
+    let rect = shadow_rect(spec.rect);
+    let buffer = match state.shadow_buffers.get(&spec.record_id) {
+        Some(cached) if cached.key == key => cached.buffer.clone(),
+        _ => {
+            let pixels = rasterize_shadow(spec.rect.size, scale, spec.active);
+            let buffer = MemoryRenderBuffer::from_slice(
+                &pixels,
+                Fourcc::Argb8888,
+                Size::from((rect.size.w * scale, rect.size.h * scale)),
+                scale,
+                Transform::Normal,
+                None,
+            );
+            state.shadow_buffers.insert(
+                spec.record_id,
+                CachedShadowBuffer {
+                    buffer: buffer.clone(),
+                    key,
+                },
+            );
+            buffer
+        }
+    };
+    let location = Point::<f64, Physical>::from((
+        rect.loc.x as f64 * scale as f64,
+        rect.loc.y as f64 * scale as f64,
+    ));
+    MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        location,
+        &buffer,
+        None,
+        None,
+        Some(rect.size),
+        Kind::Unspecified,
+    )
+    .ok()
+    .map(ShadowElement::new)
+}
+
 /// One window's frame, as the collect sites need it.
 struct FrameSpec {
     /// The window root element's id (the toplevel surface's
@@ -295,6 +614,10 @@ struct FrameSpec {
     rect: Rectangle<i32, Logical>,
     color: [u8; 3],
     active: bool,
+    /// Whether the window is maximized: maximized windows keep
+    /// their frame and their rounded corners but get no shadow
+    /// (they touch the screen edges, as on macOS).
+    maximized: bool,
     hover: Option<FrameButton>,
     pressed: Option<FrameButton>,
     /// The display title (`FrameText::display_title` of the record's
@@ -362,6 +685,9 @@ fn frame_specs(state: &GenesisState) -> Vec<FrameSpec> {
         if fullscreen {
             continue;
         }
+        let maximized = record
+            .toplevel
+            .with_pending_state(|pending| pending.states.contains(ToplevelState::Maximized));
         let (button_hover, button_pressed) = match hover {
             Some((id, button)) if id == record.id => {
                 let pressed = match pressed {
@@ -382,6 +708,7 @@ fn frame_specs(state: &GenesisState) -> Vec<FrameSpec> {
             rect,
             color: app_frame_color(&record.app_id),
             active: state.keyboard_focus_id == Some(record.id),
+            maximized,
             hover: button_hover,
             pressed: button_pressed,
             title: FrameText::display_title(&record.title, &record.app_id),
@@ -836,10 +1163,13 @@ fn frame_element(
 /// Insert every framed window's frame element into the scene's
 /// element list, immediately after its window's root element (below
 /// the client surface in draw order — first in the list is topmost —
-/// and above everything below the window). Follows the
+/// and above everything below the window), with the window's shadow
+/// immediately after the frame (below the frame, above everything
+/// below the window). Follows the
 /// `RoundedCornersElement` insertion pattern: the same pass runs in
 /// `collect_nested_elements` and `collect_drm_elements_gles`, and
-/// the Pixman path never calls it (renders square, as today).
+/// the Pixman path never calls it (renders square and shadowless, as
+/// today).
 /// `scale` is the backend's integer output scale (1 nested).
 pub fn insert_frame_elements<E>(
     state: &mut GenesisState,
@@ -848,7 +1178,7 @@ pub fn insert_frame_elements<E>(
     scale: i32,
 ) -> Vec<E>
 where
-    E: Element + From<FrameElement>,
+    E: Element + From<FrameElement> + From<ShadowElement>,
 {
     let specs = frame_specs(state);
     if specs.is_empty() {
@@ -858,21 +1188,35 @@ where
     state
         .frame_buffers
         .retain(|id, _| specs.iter().any(|spec| spec.record_id == *id));
+    state
+        .shadow_buffers
+        .retain(|id, _| specs.iter().any(|spec| spec.record_id == *id));
     let mut by_id: HashMap<Id, FrameElement> = HashMap::new();
+    let mut shadows: HashMap<Id, ShadowElement> = HashMap::new();
     for spec in &specs {
         if let Some(element) = frame_element(state, renderer, spec, scale) {
             by_id.insert(spec.id.clone(), element);
+            // The shadow rides with the frame: a frame that failed
+            // to import this frame gets no shadow either, so a
+            // shadow never floats under an invisible window.
+            if let Some(shadow) = shadow_element(state, renderer, spec, scale) {
+                shadows.insert(spec.id.clone(), shadow);
+            }
         }
     }
     if by_id.is_empty() {
         return elements;
     }
-    let mut out = Vec::with_capacity(elements.len() + by_id.len());
+    let mut out = Vec::with_capacity(elements.len() + by_id.len() + shadows.len());
     for element in elements {
         let frame = by_id.remove(element.id());
+        let shadow = frame.as_ref().and_then(|_| shadows.remove(element.id()));
         out.push(element);
         if let Some(frame) = frame {
             out.push(E::from(frame));
+        }
+        if let Some(shadow) = shadow {
+            out.push(E::from(shadow));
         }
     }
     out
@@ -889,6 +1233,7 @@ mod tests {
             rect: Rectangle::new(Point::from((0, 0)), Size::from((802, 342))),
             color: app_frame_color("terminal"),
             active: true,
+            maximized: false,
             hover: None,
             pressed: None,
             title: "Terminal".to_string(),
@@ -1054,14 +1399,14 @@ mod tests {
     }
 
     #[test]
-    fn edge_ring_blends_white_over_the_fill() {
+    fn edge_ring_blends_dark_over_the_fill() {
         let spec = terminal_spec();
         let pixels = frame_pixels(&spec, 1);
-        // Left edge, mid-height: white at 0x14 over #111827.
-        // r = 255*20/255 + 17*235/255 = 36, g = 42, b = 56.
-        assert_eq!(pixel(&pixels, 802, 0, 200), [56, 42, 36, 255]);
+        // Left edge, mid-height: black at 20% over #111827.
+        // r = 17*0.8 = 14, g = 24*0.8 = 19, b = 39*0.8 = 31.
+        assert_eq!(pixel(&pixels, 802, 0, 200), [31, 19, 14, 255]);
         // Top edge, mid-width: the same ring.
-        assert_eq!(pixel(&pixels, 802, 400, 0), [56, 42, 36, 255]);
+        assert_eq!(pixel(&pixels, 802, 400, 0), [31, 19, 14, 255]);
     }
 
     #[test]
@@ -1210,5 +1555,84 @@ mod tests {
         // Title glyphs render at 32px in the doubled title band.
         let glyphs = count_color(&pixels, 802 * 2, 82, 16, 260, 66, [250, 250, 250, 255]);
         assert!(glyphs > 50, "scaled glyph pixels: {glyphs}");
+    }
+
+    fn shadow_alpha(pixels: &[u8], w: i32, x: i32, y: i32) -> u8 {
+        pixel(pixels, w, x, y)[3]
+    }
+
+    #[test]
+    fn shadow_rect_expands_frame_with_downward_bias() {
+        let frame = Rectangle::new(Point::from((0, 0)), Size::from((802, 342)));
+        assert_eq!(
+            shadow_rect(frame),
+            Rectangle::new(Point::from((-28, -16)), Size::from((858, 398)))
+        );
+        // The shadow sits lower than it sits high (macOS bias).
+        assert!(SHADOW_PAD_BOTTOM > SHADOW_PAD_TOP);
+    }
+
+    #[test]
+    fn box_blur_preserves_flat_fields() {
+        // A flat 255 field stays 255, a flat 0 field stays 0 — the
+        // blur neither invents nor destroys alpha.
+        let mut scratch = Vec::new();
+        let mut src = vec![255u8; 10 * 6];
+        let mut dst = vec![0u8; 10 * 6];
+        blur_pass(&src, &mut dst, 10, 6, 2, true, &mut scratch);
+        blur_pass(&dst, &mut src, 10, 6, 2, false, &mut scratch);
+        assert!(src.iter().all(|a| *a == 255));
+        let mut src = vec![0u8; 10 * 6];
+        blur_pass(&src, &mut dst, 10, 6, 2, true, &mut scratch);
+        blur_pass(&dst, &mut src, 10, 6, 2, false, &mut scratch);
+        assert!(src.iter().all(|a| *a == 0));
+    }
+
+    #[test]
+    fn box_blur_fades_a_step_edge() {
+        // Left half opaque, right half clear: after a blur the
+        // pixels near the edge are strictly between, and the falloff
+        // is symmetric about the edge.
+        let mut scratch = Vec::new();
+        let mut src = vec![0u8; 40 * 4];
+        for y in 0..4 {
+            for x in 0..20 {
+                src[y * 40 + x] = 255;
+            }
+        }
+        let mut dst = vec![0u8; 40 * 4];
+        blur_pass(&src, &mut dst, 40, 4, 2, true, &mut scratch);
+        // Just left of the edge: faded, not full. Just right of it:
+        // present, not zero. Far from the edge: untouched.
+        assert!(dst[2 * 40 + 19] > 0 && dst[2 * 40 + 19] < 255);
+        assert!(dst[2 * 40 + 20] > 0 && dst[2 * 40 + 20] < 255);
+        assert_eq!(dst[2 * 40 + 0], 255);
+        assert_eq!(dst[2 * 40 + 39], 0);
+        assert_eq!(dst[2 * 40 + 19] + dst[2 * 40 + 20], 255);
+    }
+
+    #[test]
+    fn shadow_raster_alpha_profile() {
+        // Frame 802x342 at scale 1: the shadow buffer is 858x398.
+        let pixels = rasterize_shadow(Size::from((802, 342)), 1, true);
+        assert_eq!(pixels.len(), 858 * 398 * 4);
+        // Deep under the window: the active peak alpha.
+        assert_eq!(shadow_alpha(&pixels, 858, 429, 187), SHADOW_ALPHA_ACTIVE);
+        // Far outside the blur's reach: fully transparent.
+        assert_eq!(shadow_alpha(&pixels, 858, 0, 0), 0);
+        assert_eq!(shadow_alpha(&pixels, 858, 857, 197), 0);
+        // Just outside the frame's right edge: faded, not full and
+        // not zero — the soft falloff, not a hard copy.
+        let edge = shadow_alpha(&pixels, 858, 836, 187);
+        assert!(edge > 0 && edge < SHADOW_ALPHA_ACTIVE, "edge alpha: {edge}");
+        // The falloff is symmetric left/right (the downward bias is
+        // vertical only).
+        assert_eq!(shadow_alpha(&pixels, 858, 21, 187), edge);
+        // The shadow is black everywhere (RGB 0); only alpha varies.
+        let centre = pixel(&pixels, 858, 429, 187);
+        assert_eq!([centre[0], centre[1], centre[2]], [0, 0, 0]);
+        // Inactive windows cast the lighter shadow.
+        let pixels = rasterize_shadow(Size::from((802, 342)), 1, false);
+        assert_eq!(shadow_alpha(&pixels, 858, 429, 187), SHADOW_ALPHA_INACTIVE);
     }
 }

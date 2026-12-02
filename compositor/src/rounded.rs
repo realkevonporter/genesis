@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Rounded toplevel windows (layout manifest §3, polish surface (b)).
 //!
-//! Genesis rounds the corners of normal-state toplevel windows with a
-//! 10px radius (all four corners — the confirmed mockup rounds all four;
-//! the manifest text says "10 top corners" and the wording gap is noted
-//! in the PR body, not silently reinterpreted). Smithay has no built-in
+//! Genesis rounds the corners of normal-state and maximized
+//! toplevel windows with a 10px radius (all four corners — the
+//! confirmed mockup rounds all four; the manifest text says "10 top
+//! corners" and the wording gap is noted in the PR body, not
+//! silently reinterpreted). Fullscreen windows fill the output and
+//! stay square. Smithay has no built-in
 //! rounded corners, so this is a custom texture shader: the stock
 //! `texture.frag` plus a signed-distance rounded-rect edge fade, driven
 //! by two uniforms (`u_size`, the texture size in buffer pixels, and
@@ -123,11 +125,15 @@ pub fn corner_radius_buffer_px(buffer_scale: f32) -> f32 {
     CORNER_RADIUS_LOGICAL * buffer_scale
 }
 
-/// Whether a toplevel in this state gets rounded corners: only the
-/// normal state. Maximized windows fill the work area and fullscreen
-/// windows fill the output — neither is rounded.
-pub fn is_roundable(maximized: bool, fullscreen: bool) -> bool {
-    !maximized && !fullscreen
+/// Whether a toplevel in this state gets rounded corners: the
+/// normal state and the maximized state — macOS keeps a zoomed
+/// window's corners rounded (the desktop shows through the corner
+/// gaps), and a maximized SevynOS window was reading as square
+/// because the square client surface covered the frame's rounded
+/// corners (the 2026-11-29 Calculator diagnosis). Fullscreen
+/// windows fill the output and are not rounded.
+pub fn is_roundable(_maximized: bool, fullscreen: bool) -> bool {
+    !fullscreen
 }
 
 /// Compile the rounded-corner program once (lazily, on the first frame
@@ -157,8 +163,8 @@ pub fn ensure_rounded_program(state: &mut GenesisState, renderer: &mut GlesRende
 }
 
 /// The toplevel root surfaces that get rounded this frame: id → surface,
-/// for every registry record whose pending state is normal (neither
-/// maximized nor fullscreen). The pending state is what the compositor
+/// for every registry record whose pending state is not fullscreen
+/// (normal and maximized both round — see `is_roundable`). The pending state is what the compositor
 /// itself tracks.
 pub fn roundable_windows(state: &GenesisState) -> HashMap<Id, WlSurface> {
     state
@@ -349,9 +355,10 @@ mod tests {
     }
 
     #[test]
-    fn only_normal_state_rounds() {
+    fn only_fullscreen_stays_square() {
         assert!(is_roundable(false, false));
-        assert!(!is_roundable(true, false));
+        // macOS keeps a zoomed window's corners rounded.
+        assert!(is_roundable(true, false));
         assert!(!is_roundable(false, true));
         assert!(!is_roundable(true, true));
     }
