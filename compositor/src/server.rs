@@ -80,7 +80,7 @@ use crate::{
     cursor::{build_default_cursor_buffer, effective_shape, CursorTheme},
     drm::DrmRenderer,
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
-    frame::{CachedFrameBuffer, FrameButton},
+    frame::{CachedFrameBuffer, CachedShadowBuffer, FrameButton},
     icon::IconCache,
     marker,
     menu::{CachedMenuBuffer, MenuStore, OpenMenu},
@@ -298,6 +298,12 @@ pub struct GenesisState {
     /// pruned when the window goes away. The Pixman fallback never
     /// uses them and renders square.
     pub frame_buffers: HashMap<u64, CachedFrameBuffer>,
+    /// The rasterized window shadows (see `frame.rs`), one per
+    /// framed window, keyed by registry id. Rebuilt only when the
+    /// shadow's key (frame size / active / scale) changes; pruned
+    /// when the window goes away. The Pixman fallback never uses
+    /// them and renders square, shadowless.
+    pub shadow_buffers: HashMap<u64, CachedShadowBuffer>,
     /// The frame button the pointer is currently pressing, as
     /// (registry id, button) — set by `input.rs` `pointer_button`
     /// on a press over a frame button, cleared on release (see
@@ -661,6 +667,7 @@ impl GenesisState {
             rounded_program: None,
             rounded_program_failed: false,
             frame_buffers: HashMap::new(),
+            shadow_buffers: HashMap::new(),
             frame_button_pressed: None,
             frame_text,
             icon_cache,

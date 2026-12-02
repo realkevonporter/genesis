@@ -30,7 +30,7 @@ use smithay::{
 
 use crate::{
     cursor::{resolve_themed_cursor, CURSOR_SIZE},
-    frame::FrameElement,
+    frame::{FrameElement, ShadowElement},
     menu::MenuElement,
     rounded::RoundedCornersElement,
     server::GenesisState,
@@ -85,6 +85,10 @@ smithay::backend::renderer::element::render_elements! {
     /// outer corners, button glyphs. Only framed windows; see
     /// `frame::insert_frame_elements`.
     Frame=FrameElement,
+    /// A toplevel window's drop shadow (macOS look): the blurred
+    /// rounded-rect halo under the frame. Only normal-state framed
+    /// windows; see `frame::insert_frame_elements`.
+    Shadow=ShadowElement,
     /// The open menu (M2): the rasterized menu surface, above every
     /// scene element. At most one; see `menu::insert_menu_elements`.
     Menu=MenuElement,
@@ -113,6 +117,10 @@ smithay::backend::renderer::element::render_elements! {
     /// outer corners, button glyphs. Only framed windows; see
     /// `frame::insert_frame_elements`.
     Frame=FrameElement,
+    /// A toplevel window's drop shadow (macOS look): the blurred
+    /// rounded-rect halo under the frame. Only normal-state framed
+    /// windows; see `frame::insert_frame_elements`.
+    Shadow=ShadowElement,
     /// The open menu (M2): the rasterized menu surface, above every
     /// scene element. At most one; see `menu::insert_menu_elements`.
     Menu=MenuElement,
