@@ -41,6 +41,11 @@
 //!   request. When a sensitive surface is visible the op refuses
 //!   outright (`{"ok": false, "error": "refused: sensitive surface"}`)
 //!   and writes nothing, leaving the last good frame untouched.
+//!   Menus add `menu-set` / `menu-clear` / `menu-open` / `menu-close`
+//!   (see `menu.rs`): one menu per op, the bridge's 4 KB line cap
+//!   forcing the shape. The events `menu-picked` / `menu-dismissed` /
+//!   `focus-changed` ride the `chromium_died` unsolicited-event
+//!   pattern (`pending_bridge_events`, drained by `poll`).
 //!   The session lock adds the `lock-status` op (see
 //!   `session_lock.rs`): `{"v": 1, "op": "lock-status"}` replies
 //!   `{"ok": true, "op": "lock-status", "locked": <bool>}` — the
@@ -201,6 +206,17 @@ struct BridgeRequest {
     /// The output path, for `capture` only (absolute; the default is
     /// [`crate::capture::DEFAULT_CAPTURE_PATH`]).
     path: Option<String>,
+    /// The menu object (`menu-set`) or menu id string (`menu-open` by
+    /// id). A `serde_json::Value` because the field is an object for
+    /// `menu-set` and a string for `menu-open` — one field name, two
+    /// shapes, interpreted per op (see `menu.rs`).
+    menu: Option<serde_json::Value>,
+    /// Inline items (`menu-open` for an ad-hoc popup).
+    items: Option<Vec<crate::menu::MenuItem>>,
+    /// The anchor (`menu-open` only).
+    x: Option<i32>,
+    /// The anchor (`menu-open` only).
+    y: Option<i32>,
 }
 
 /// One bridge response (one JSON object per line).
@@ -305,6 +321,11 @@ struct BridgeConnection {
     stream: UnixStream,
     incoming: Vec<u8>,
     outgoing: Vec<u8>,
+    /// The session this connection speaks for, derived from its pid at
+    /// accept time (the same `runtime:<pid>` derivation the bridge ops
+    /// use). When the connection drops, its menus are discarded with
+    /// it (see `poll`).
+    session: SessionId,
     /// A dup of the stream's fd, kept so the standalone backend can
     /// watch the connection for readability (see
     /// [`BridgeServer::connection_watch_fds`]). It is a separate fd
@@ -495,6 +516,14 @@ impl BridgeServer {
                         );
                     }
                     self.had_connection = true;
+                    // The peer's session id, derived from its pid at
+                    // accept time (the same derivation the bridge ops
+                    // use): when this connection drops, its menus are
+                    // discarded with it. `cred` is always `Some` past
+                    // the allow check above; pid 0 is the unreachable
+                    // fallback (no real peer has pid 0).
+                    let session =
+                        SessionId::for_client_pid(cred.map(|cred| cred.pid as u32).unwrap_or(0));
                     // A dup of the stream's fd for the standalone
                     // backend to watch (see `connection_watch_fds`).
                     // The dup is taken here, at accept, so its number
@@ -510,6 +539,7 @@ impl BridgeServer {
                         stream,
                         incoming: Vec::new(),
                         outgoing: Vec::new(),
+                        session,
                         watch_fd,
                     });
                 }
@@ -587,6 +617,12 @@ impl BridgeServer {
                 }
             }
             if drop_connection {
+                // The connection is gone: its menus go with it (M1).
+                // The session is cloned before the remove so the
+                // clear runs even for a connection that never sent a
+                // menu op (a no-op then).
+                let session = self.connections[index].session.clone();
+                state.clear_session_menus(&session);
                 self.connections.remove(index);
             } else {
                 index += 1;
@@ -747,6 +783,153 @@ fn handle_bridge_request(state: &mut GenesisState, line: &[u8]) -> Option<Bridge
                 Err(error) => Some(BridgeResponse::err("release", error)),
             }
         }
+        // Menus (M1, see `menu.rs`): one menu per op — the bridge's
+        // 4 KB incoming-line cap forces one `menu-set` per top-level
+        // menu. A `menu-set` from a session that has no surface is
+        // accepted (the shell registers the system menu before any app
+        // window exists).
+        "menu-set" => {
+            let Some(session) = request.session else {
+                return Some(BridgeResponse::err("menu-set", "malformed request"));
+            };
+            let Some(menu_value) = request.menu else {
+                return Some(BridgeResponse::err("menu-set", "malformed request"));
+            };
+            let menu: crate::menu::Menu = match serde_json::from_value(menu_value) {
+                Ok(menu) => menu,
+                Err(_) => return Some(BridgeResponse::err("menu-set", "malformed request")),
+            };
+            if let Err(error) = menu.validate() {
+                return Some(BridgeResponse::err("menu-set", error));
+            }
+            state.register_menu(&SessionId(session.clone()), menu);
+            state.needs_redraw = true;
+            Some(BridgeResponse::ok("menu-set", Some(session)))
+        }
+        "menu-clear" => {
+            let Some(session) = request.session else {
+                return Some(BridgeResponse::err("menu-clear", "malformed request"));
+            };
+            state.clear_session_menus(&SessionId(session.clone()));
+            state.needs_redraw = true;
+            Some(BridgeResponse::ok("menu-clear", Some(session)))
+        }
+        "menu-open" => {
+            let (Some(session), Some(x), Some(y)) = (request.session, request.x, request.y) else {
+                return Some(BridgeResponse::err("menu-open", "malformed request"));
+            };
+            let session_id = SessionId(session.clone());
+            match (&request.menu, &request.items) {
+                (Some(menu_value), None) => {
+                    let Some(menu_id) = menu_value.as_str() else {
+                        return Some(BridgeResponse::err("menu-open", "malformed request"));
+                    };
+                    match state.open_menu_by_id(&session_id, menu_id, x, y) {
+                        Ok(()) => {
+                            state.needs_redraw = true;
+                            Some(BridgeResponse::ok("menu-open", Some(session)))
+                        }
+                        Err(error) => Some(BridgeResponse::err("menu-open", error)),
+                    }
+                }
+                (None, Some(items)) => {
+                    if items.is_empty() {
+                        return Some(BridgeResponse::err("menu-open", "malformed request"));
+                    }
+                    for item in items {
+                        if let Err(error) = item.validate() {
+                            return Some(BridgeResponse::err("menu-open", error));
+                        }
+                    }
+                    state.open_menu_inline(&session_id, items.clone(), x, y);
+                    state.needs_redraw = true;
+                    Some(BridgeResponse::ok("menu-open", Some(session)))
+                }
+                // Both or neither: ambiguous.
+                _ => Some(BridgeResponse::err("menu-open", "malformed request")),
+            }
+        }
+        "menu-close" => {
+            let Some(session) = request.session else {
+                return Some(BridgeResponse::err("menu-close", "malformed request"));
+            };
+            state.close_open_menu(&SessionId(session.clone()));
+            state.needs_redraw = true;
+            Some(BridgeResponse::ok("menu-close", Some(session)))
+        }
         _ => Some(BridgeResponse::err(&request.op, "unknown op")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> BridgeRequest {
+        serde_json::from_slice(line.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn menu_set_parses_a_menu_object() {
+        let request = parse(
+            r#"{"v":1,"op":"menu-set","session":"runtime:123","menu":{"id":"file","title":"File","items":[{"id":"open","label":"Open"},{"separator":true},{"id":"quit","label":"Quit","shortcut":"⌘Q"}]}}"#,
+        );
+        assert_eq!(request.op, "menu-set");
+        assert_eq!(request.session.as_deref(), Some("runtime:123"));
+        let menu: crate::menu::Menu = serde_json::from_value(request.menu.unwrap()).unwrap();
+        assert_eq!(menu.id, "file");
+        assert_eq!(menu.items.len(), 3);
+        assert!(menu.validate().is_ok());
+        assert!(request.items.is_none());
+    }
+
+    #[test]
+    fn menu_open_by_id_parses_a_string_menu() {
+        let request = parse(
+            r#"{"v":1,"op":"menu-open","session":"runtime:123","menu":"file","x":120,"y":32}"#,
+        );
+        assert_eq!(request.op, "menu-open");
+        assert_eq!(request.menu.as_ref().unwrap().as_str(), Some("file"));
+        assert_eq!(request.x, Some(120));
+        assert_eq!(request.y, Some(32));
+        assert!(request.items.is_none());
+    }
+
+    #[test]
+    fn menu_open_inline_parses_items() {
+        let request = parse(
+            r#"{"v":1,"op":"menu-open","session":"runtime:123","items":[{"id":"copy","label":"Copy"}],"x":400,"y":300}"#,
+        );
+        assert_eq!(request.op, "menu-open");
+        assert!(request.menu.is_none());
+        let items = request.items.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "copy");
+        assert!(items[0].validate().is_ok());
+    }
+
+    #[test]
+    fn menu_clear_and_close_parse_without_a_menu() {
+        let clear = parse(r#"{"v":1,"op":"menu-clear","session":"runtime:123"}"#);
+        assert_eq!(clear.op, "menu-clear");
+        assert!(clear.menu.is_none());
+        assert!(clear.items.is_none());
+        let close = parse(r#"{"v":1,"op":"menu-close","session":"runtime:123"}"#);
+        assert_eq!(close.op, "menu-close");
+        assert!(close.menu.is_none());
+    }
+
+    #[test]
+    fn old_ops_still_parse() {
+        let ping = parse(r#"{"v":1,"op":"ping"}"#);
+        assert_eq!(ping.op, "ping");
+        assert!(ping.menu.is_none());
+        assert!(ping.items.is_none());
+        let adopt = parse(
+            r#"{"v":1,"op":"adopt","session":"runtime:123","chromium_pid":456,"rect":{"x":0,"y":0,"w":800,"h":600}}"#,
+        );
+        assert_eq!(adopt.op, "adopt");
+        assert_eq!(adopt.chromium_pid, Some(456));
+        assert_eq!(adopt.rect.unwrap().w, 800);
     }
 }
