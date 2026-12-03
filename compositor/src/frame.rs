@@ -5,31 +5,33 @@
 //! bar in the window's app color, a 1px edge ring (D5(a) — a dark
 //! hairline, macOS-style, replacing the earlier white hairline that
 //! vanished on light fills), radius-10 outer corners, and the three
-//! window buttons (minimize —, maximize ▢, close ✕) as geometry at
-//! the right end, the 20px app icon, and the title in 16 bold
-//! (D1(a) — see below). A macOS-style drop shadow sits under every
-//! normal-state window (see [`ShadowElement`]): a soft blurred
-//! rounded-rect halo, biased downward, stronger on the active
-//! window — the shadow is what separates a window from the desktop,
-//! so it is part of the frame, not an effect. Maximized windows get
-//! no shadow (they touch the screen edges, as on macOS) but keep
-//! their rounded corners (macOS keeps a zoomed window's corners
-//! rounded; see `rounded.rs::is_roundable`).
+//! window buttons as macOS traffic-light circles at the right end
+//! (red close, yellow minimize, green maximize — item 6, Kevon's
+//! 2026-12-02 call: traffic lights on the RIGHT, the left-side
+//! macOS position is not wanted), the 20px app icon, and the title
+//! in 16 bold (D1(a) — see below). A macOS-style drop shadow sits
+//! under every normal-state window (see [`ShadowElement`]): a soft
+//! blurred rounded-rect halo, biased downward, stronger on the
+//! active window — the shadow is what separates a window from the
+//! desktop, so it is part of the frame, not an effect. Maximized
+//! windows get no shadow (they touch the screen edges, as on macOS)
+//! but keep their rounded corners (macOS keeps a zoomed window's
+//! corners rounded; see `rounded.rs::is_roundable`).
 //!
 //! How it is drawn. The frame is a [`MemoryRenderBuffer`] rasterized
 //! on the CPU once per frame state and cached on the state (see
 //! [`CachedFrameBuffer`]): the raster is a full rounded-rect fill of
 //! the app color over the whole frame rect, with the 1px ring along
-//! its outline and the button glyphs in the title bar. It is inserted
-//! into the element list immediately AFTER its window's root element
-//! — below the client surface in draw order (first in the list is
-//! topmost), above everything below the window — and popups stay
-//! above it (separate draw call in the nested backend, overlay planes
-//! on DRM). The fill must sit below the client: it is opaque over
-//! the whole frame rect, so above the client it would cover the
-//! content. Below the client it shows exactly where the client does
-//! not — the title bar, the ring, and the corner gaps the client's
-//! own rounding leaves (see below).
+//! its outline and the traffic-light circles in the title bar. It is
+//! inserted into the element list immediately AFTER its window's
+//! root element — below the client surface in draw order (first in
+//! the list is topmost), above everything below the window — and
+//! popups stay above it (separate draw call in the nested backend,
+//! overlay planes on DRM). The fill must sit below the client: it is
+//! opaque over the whole frame rect, so above the client it would
+//! cover the content. Below the client it shows exactly where the
+//! client does not — the title bar, the ring, and the corner gaps
+//! the client's own rounding leaves (see below).
 //!
 //! Title text + app icon (D1(a)). After the fill/buttons pass, a
 //! second pass composites the 20px app icon and the 16-bold title
@@ -37,10 +39,10 @@
 //! image's `title/<app-id>.png`, or the monogram fallback), the title
 //! from [`crate::text`] (the bundled DejaVu Sans Bold, or the
 //! title-cased app id when the client set no title). The title dims
-//! to secondary on an inactive window, like the glyphs; the icon does
-//! not dim — it is the app mark, like the dock tile. The second pass
-//! runs only on cache-miss rebuilds, so the fast path below is
-//! untouched.
+//! to secondary on an inactive window; the traffic-light circles go
+//! gray (macOS); the icon does not dim — it is the app mark, like
+//! the dock tile. The second pass runs only on cache-miss rebuilds,
+//! so the fast path below is untouched.
 //!
 //! Why the client keeps its rounding. The frame owns the outer
 //! radius, but the frame's 1px ring does NOT cover the client
@@ -64,23 +66,24 @@
 //! prefix is stripped) fall back to the neutral surface color.
 //!
 //! States. Active is the keyboard-focused window
-//! (`keyboard_focus_id`); inactive windows dim their button glyphs
-//! and title text to secondary (manifest §3; the fill and the ring
-//! stay, so per-app header colors keep matching). The icon does not
-//! dim (see above). Hover is derived at collect time from
+//! (`keyboard_focus_id`); inactive windows show gray traffic lights
+//! and dim their title text to secondary (manifest §3; the fill and
+//! the ring stay, so per-app header colors keep matching). The icon
+//! does not dim (see above). Hover is derived at collect time from
 //! `pointer_location` — the topmost window whose frame zone is
 //! `Button` owns it — and pointer motion already requests a redraw
-//! every move, so hover fills track the pointer. Pressed is tracked
-//! by `input.rs` `pointer_button` on `GenesisState`
-//! (`frame_button_pressed`): Smithay's `PointerHandle` exposes no
-//! pressed-button query, so the press has to be recorded there — a
-//! press over a frame button arms it, a release clears it, and the
-//! fill shows only while the pointer still hovers that button. The
-//! press/release hook also requests the redraw the fill needs, since
-//! a button press on an already-focused window requests no redraw
-//! on its own. Touch never arms the pressed fill (touch presses do
-//! not go through `pointer_button`); G3's button actions are the
-//! pointer path, and the touch path can arm it when it lands.
+//! every move, so hover darkening + the hover glyph track the
+//! pointer. Pressed is tracked by `input.rs` `pointer_button` on
+//! `GenesisState` (`frame_button_pressed`): Smithay's
+//! `PointerHandle` exposes no pressed-button query, so the press has
+//! to be recorded there — a press over a frame button arms it, a
+//! release clears it, and the darkening shows only while the pointer
+//! still hovers that button. The press/release hook also requests
+//! the redraw the darkening needs, since a button press on an
+//! already-focused window requests no redraw on its own. Touch never
+//! arms the pressed darkening (touch presses do not go through
+//! `pointer_button`); G3's button actions are the pointer path, and
+//! the touch path can arm it when it lands.
 //! Fullscreen windows get no frame (fullscreen is a mode, not a
 //! maximize — G4); normal and maximized windows do (a maximized
 //! window's frame is correct once G4 configures content sizes;
@@ -124,11 +127,35 @@ const GLYPH_ACTIVE: [u8; 3] = [0xFA, 0xFA, 0xFA];
 /// Button glyph color on an inactive window (manifest dark
 /// `textSecondary` — inactive dims title + controls to secondary).
 const GLYPH_INACTIVE: [u8; 3] = [0xD1, 0xD5, 0xDB];
-/// Button hover fill (manifest dark `hover` token).
-const HOVER_FILL: [u8; 3] = [0x37, 0x41, 0x51];
-/// Button pressed fill: the hover token darkened 25%. No pressed
-/// token exists in the manifest; the hover token is the anchor.
-const PRESSED_FILL: [u8; 3] = [0x29, 0x31, 0x3D];
+/// The macOS traffic-light colors (item 6): close red, minimize
+/// yellow, maximize green. Inactive windows show all three gray,
+/// as on macOS.
+const TRAFFIC_CLOSE: [u8; 3] = [0xFF, 0x5F, 0x57];
+const TRAFFIC_MINIMIZE: [u8; 3] = [0xFE, 0xBC, 0x2E];
+const TRAFFIC_MAXIMIZE: [u8; 3] = [0x28, 0xC8, 0x40];
+const TRAFFIC_INACTIVE: [u8; 3] = [0xD6, 0xD6, 0xD6];
+/// The traffic-light circle diameter, in logical pixels (macOS
+/// 12pt). The circles sit centered in the 28px button rects — the
+/// rects are the hit targets (G3) and do not move, so the circles
+/// read 28px apart (16px gaps) rather than macOS's 20px pitch;
+/// moving the circles to macOS pitch would decouple the drawn
+/// circle from its hit rect, so the pitch stays with the rects.
+pub const TRAFFIC_LIGHT_DIAMETER: i32 = 12;
+/// The traffic-light glyph box, in logical pixels: the glyphs span
+/// ~7px inside the 12px circle, as on macOS.
+const TRAFFIC_GLYPH_BOX: f32 = 7.0;
+/// The traffic-light glyph stroke, in logical pixels.
+const TRAFFIC_GLYPH_STROKE: f32 = 1.5;
+/// The traffic-light glyph alpha: macOS draws the glyphs dark and
+/// translucent over the colored circle, and only on hover/press.
+const TRAFFIC_GLYPH_ALPHA: f32 = 0.55;
+/// How much a hovered / pressed traffic light darkens (toward
+/// black): hover shows the glyph and darkens slightly, pressed
+/// darkens further.
+const TRAFFIC_HOVER_DARKEN: f32 = 0.12;
+const TRAFFIC_PRESSED_DARKEN: f32 = 0.25;
+/// How much the circle's outer 1px rim darkens (macOS's subtle rim).
+const TRAFFIC_RIM_DARKEN: f32 = 0.15;
 /// The 1px edge ring (D5(a)): a dark hairline, as macOS draws it —
 /// black at 20% reads on light and saturated fills (where the old
 /// white 8% hairline vanished) and stays subtle on dark fills. The
@@ -138,17 +165,29 @@ const RING_ALPHA: f32 = 51.0 / 255.0;
 
 /// Window button size (manifest token `window.controlSize`).
 pub const BUTTON_SIZE: i32 = 28;
-/// Window button corner radius (manifest token
-/// `window.controlRadius`).
-pub const BUTTON_RADIUS: i32 = 6;
 /// Right padding of the button row (manifest token
 /// `window.titleBarPadRight`).
 pub const BUTTON_RIGHT_PAD: i32 = 12;
-/// Glyph bounding box inside a button, in logical pixels (the host
-/// renders — at 16px, ▢ at 14px, the close symbol at 16px).
-const GLYPH_BOX: i32 = 12;
-/// Glyph stroke width, in logical pixels.
-const GLYPH_STROKE: i32 = 2;
+/// AA coverage of a point in a circle (1px edge fade).
+fn circle_cov(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    let dx = px - cx;
+    let dy = py - cy;
+    let d = (dx * dx + dy * dy).sqrt() - r;
+    1.0 - smoothstep(0.0, 1.0, d)
+}
+
+/// The traffic-light fill for a button: macOS red/yellow/green on
+/// the active window, gray on an inactive one.
+fn traffic_light_color(button: FrameButton, active: bool) -> [u8; 3] {
+    if !active {
+        return TRAFFIC_INACTIVE;
+    }
+    match button {
+        FrameButton::Minimize => TRAFFIC_MINIMIZE,
+        FrameButton::Maximize => TRAFFIC_MAXIMIZE,
+        FrameButton::Close => TRAFFIC_CLOSE,
+    }
+}
 
 /// Title-bar content layout (D1(a), manifest §3): the 20px icon sits
 /// 12px in from the left border (mirroring the 12px right pad of the
@@ -775,22 +814,32 @@ fn rect_cov(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
 }
 
 /// AA coverage of a button glyph at a point (buffer pixels). The
-/// glyphs are geometry, as the scope requires: a horizontal bar for
-/// minimize, a hollow square for maximize, two diagonal bars for
-/// close — each in a 12-logical-px box centered in the button.
-fn glyph_cov(button: FrameButton, px: f32, py: f32, rect: Rectangle<i32, Buffer>) -> f32 {
+/// glyphs are geometry: a horizontal bar for minimize, a hollow
+/// square for maximize (the ▢ ruling — ▢ maximizes, it never meant
+/// fullscreen, so the traffic-light green keeps the ▢, not macOS's
+/// fullscreen arrows), two diagonal bars for close — each in a
+/// `glyph_box`-logical-px box centered in the button, drawn with a
+/// `stroke`-logical-px stroke.
+fn glyph_cov(
+    button: FrameButton,
+    px: f32,
+    py: f32,
+    rect: Rectangle<i32, Buffer>,
+    glyph_box: f32,
+    stroke: f32,
+) -> f32 {
     let scale = rect.size.w as f32 / BUTTON_SIZE as f32;
     let cx = rect.loc.x as f32 + rect.size.w as f32 * 0.5;
     let cy = rect.loc.y as f32 + rect.size.h as f32 * 0.5;
-    let g = GLYPH_BOX as f32 * scale * 0.5;
-    let half_stroke = GLYPH_STROKE as f32 * scale * 0.5;
+    let g = glyph_box * scale * 0.5;
+    let half_stroke = stroke * scale * 0.5;
     match button {
         FrameButton::Minimize => {
             rect_cov(px, py, cx - g, cy - half_stroke, cx + g, cy + half_stroke)
         }
         FrameButton::Maximize => {
             let outer = rect_cov(px, py, cx - g, cy - g, cx + g, cy + g);
-            let inner_g = g - GLYPH_STROKE as f32 * scale;
+            let inner_g = g - stroke * scale;
             let inner = rect_cov(
                 px,
                 py,
@@ -825,8 +874,9 @@ fn blend(fg: [u8; 3], a: f32, bg: [u8; 3]) -> [u8; 3] {
 /// Rasterize one frame to ARGB8888 bytes (`[B, G, R, A]` per pixel,
 /// the cursor's convention — see `cursor.rs`). The fill is the app
 /// color over the whole rounded rect; the ring blends along the
-/// outer 1-logical-px band; button hover/pressed fills and glyphs
-/// paint over the title bar. A second pass then composites the 20px
+/// outer 1-logical-px band; the traffic-light circles (with their
+/// hover/pressed darkening and hover glyphs) paint over the title
+/// bar. A second pass then composites the 20px
 /// app icon and the 16-bold title into the title bar (D1(a)) — after
 /// the main loop, so the fast path above is untouched.
 fn rasterize_frame(spec: &FrameSpec, scale: i32, text: &FrameText, icon: &Icon) -> Vec<u8> {
@@ -895,31 +945,50 @@ fn rasterize_frame(spec: &FrameSpec, scale: i32, text: &FrameText, icon: &Icon) 
                 };
             if px >= btn_x0 && px < btn_x1 && py >= btn_y0 && py < btn_y1 {
                 for (rect, button) in buttons.iter().zip(button_kinds) {
-                    // The button's hover/pressed fill, if any.
-                    let fill = if spec.pressed == Some(button) {
-                        Some(PRESSED_FILL)
+                    // The traffic-light circle (item 6): a 12px
+                    // circle centered in the 28px hit rect. The
+                    // rects are the hit targets (G3) and do not
+                    // move — only the drawn shape changes.
+                    let bscale = rect.size.w as f32 / BUTTON_SIZE as f32;
+                    let cx = rect.loc.x as f32 + rect.size.w as f32 * 0.5;
+                    let cy = rect.loc.y as f32 + rect.size.h as f32 * 0.5;
+                    let cr = TRAFFIC_LIGHT_DIAMETER as f32 * bscale * 0.5;
+                    let ccov = circle_cov(px, py, cx, cy, cr);
+                    if ccov <= 0.0 {
+                        continue;
+                    }
+                    let mut fill = traffic_light_color(button, spec.active);
+                    // Hover darkens slightly, pressed further (the
+                    // glyph appears with both — macOS shows the
+                    // glyph only on hover/press).
+                    let show_glyph = if spec.pressed == Some(button) {
+                        fill = blend([0, 0, 0], TRAFFIC_PRESSED_DARKEN, fill);
+                        true
                     } else if spec.hover == Some(button) {
-                        Some(HOVER_FILL)
+                        fill = blend([0, 0, 0], TRAFFIC_HOVER_DARKEN, fill);
+                        true
                     } else {
-                        None
+                        false
                     };
-                    if let Some(fill) = fill {
-                        let bcov = rounded_rect_cov(
+                    // The outer 1px rim darkens (macOS's subtle rim).
+                    let dist = ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt();
+                    let rim = smoothstep(cr - bscale, cr, dist);
+                    if rim > 0.0 {
+                        fill = blend([0, 0, 0], TRAFFIC_RIM_DARKEN * rim, fill);
+                    }
+                    rgb = blend(fill, ccov, rgb);
+                    if show_glyph {
+                        let gcov = glyph_cov(
+                            button,
                             px,
                             py,
-                            Rectangle::new(
-                                Point::from((rect.loc.x as f32, rect.loc.y as f32)),
-                                Size::from((rect.size.w as f32, rect.size.h as f32)),
-                            ),
-                            BUTTON_RADIUS as f32 * scale as f32,
+                            *rect,
+                            TRAFFIC_GLYPH_BOX,
+                            TRAFFIC_GLYPH_STROKE,
                         );
-                        if bcov > 0.0 {
-                            rgb = blend(fill, bcov, rgb);
+                        if gcov > 0.0 {
+                            rgb = blend([0, 0, 0], gcov * TRAFFIC_GLYPH_ALPHA, rgb);
                         }
-                    }
-                    let gcov = glyph_cov(button, px, py, *rect);
-                    if gcov > 0.0 {
-                        rgb = blend(glyph, gcov, rgb);
                     }
                 }
             }
@@ -1410,30 +1479,59 @@ mod tests {
     }
 
     #[test]
-    fn close_glyph_renders_white_when_active() {
+    fn traffic_lights_render_mac_colors_when_active() {
         let spec = terminal_spec();
         let pixels = frame_pixels(&spec, 1);
-        // The close button's centre (775, 21): both diagonals cross.
-        // The active glyph is the manifest textPrimary #FAFAFA
-        // (250, not pure white 255).
-        assert_eq!(pixel(&pixels, 802, 775, 21), [250, 250, 250, 255]);
-        // The minimize bar's centre (719, 21).
-        assert_eq!(pixel(&pixels, 802, 719, 21), [250, 250, 250, 255]);
-        // The maximize outline's top edge centre (747, 15).
-        assert_eq!(pixel(&pixels, 802, 747, 15), [250, 250, 250, 255]);
-        // The maximize outline's hollow centre stays title color.
-        assert_eq!(pixel(&pixels, 802, 747, 21), [0x27, 0x18, 0x11, 255]);
-        // Inside a button but off every glyph: title color.
+        // No hover: the circle centres are the plain macOS colors,
+        // no glyph — minimize yellow, maximize green, close red
+        // (stored [B, G, R, A]).
+        assert_eq!(pixel(&pixels, 802, 719, 21), [0x2E, 0xBC, 0xFE, 255]);
+        assert_eq!(pixel(&pixels, 802, 747, 21), [0x40, 0xC8, 0x28, 255]);
+        assert_eq!(pixel(&pixels, 802, 775, 21), [0x57, 0x5F, 0xFF, 255]);
+        // The maximize glyph is hidden without hover: the ▢ top edge
+        // (747, 17) is plain green.
+        assert_eq!(pixel(&pixels, 802, 747, 17), [0x40, 0xC8, 0x28, 255]);
+        // Between the circles, and outside them: the title color —
+        // the circles do not touch.
+        assert_eq!(pixel(&pixels, 802, 733, 21), [0x27, 0x18, 0x11, 255]);
         assert_eq!(pixel(&pixels, 802, 770, 10), [0x27, 0x18, 0x11, 255]);
     }
 
     #[test]
-    fn inactive_glyphs_dim_to_secondary() {
+    fn traffic_light_glyphs_appear_on_hover() {
+        // Close, hovered: the ✕ centre is black at 55% over the
+        // hover-darkened red (224,84,77) → (101,38,35).
+        let mut spec = terminal_spec();
+        spec.hover = Some(FrameButton::Close);
+        let pixels = frame_pixels(&spec, 1);
+        assert_eq!(pixel(&pixels, 802, 775, 21), [35, 38, 101, 255]);
+        // Minimize, hovered: the − centre is black at 55% over the
+        // hover-darkened yellow (224,165,40) — at 75% coverage
+        // (the 1.5px bar's edge passes 0.25px from this pixel's
+        // centre) → (132,97,24).
+        spec.hover = Some(FrameButton::Minimize);
+        let pixels = frame_pixels(&spec, 1);
+        assert_eq!(pixel(&pixels, 802, 719, 21), [24, 97, 132, 255]);
+        // Maximize, hovered: the ▢ top edge (747, 17) carries the
+        // glyph at 50% coverage over the hover-darkened green
+        // (35,176,56) → (25,128,41).
+        spec.hover = Some(FrameButton::Maximize);
+        let pixels = frame_pixels(&spec, 1);
+        assert_eq!(pixel(&pixels, 802, 747, 17), [41, 128, 25, 255]);
+        // The other buttons stay their plain colors under a hover.
+        assert_eq!(pixel(&pixels, 802, 719, 21), [0x2E, 0xBC, 0xFE, 255]);
+        assert_eq!(pixel(&pixels, 802, 775, 21), [0x57, 0x5F, 0xFF, 255]);
+    }
+
+    #[test]
+    fn inactive_traffic_lights_are_gray() {
         let mut spec = terminal_spec();
         spec.active = false;
         let pixels = frame_pixels(&spec, 1);
-        // Close glyph centre: #D1D5DB as [B, G, R, A].
-        assert_eq!(pixel(&pixels, 802, 775, 21), [0xDB, 0xD5, 0xD1, 255]);
+        // All three circles gray (#D6D6D6), as on macOS.
+        assert_eq!(pixel(&pixels, 802, 719, 21), [0xD6, 0xD6, 0xD6, 255]);
+        assert_eq!(pixel(&pixels, 802, 747, 21), [0xD6, 0xD6, 0xD6, 255]);
+        assert_eq!(pixel(&pixels, 802, 775, 21), [0xD6, 0xD6, 0xD6, 255]);
         // The fill itself stays the app color (the checks keep
         // matching per-app header colors on inactive windows too) —
         // past the title text, which ends ~x=111.
@@ -1441,18 +1539,20 @@ mod tests {
     }
 
     #[test]
-    fn hover_and_pressed_fills() {
+    fn traffic_light_hover_and_pressed_darken() {
+        // Inside the close circle but off the ✕ (775, 16): hover
+        // darkens the red 12% → (224,84,77); pressed darkens it
+        // 25% → (191,71,65).
         let mut spec = terminal_spec();
         spec.hover = Some(FrameButton::Close);
         let pixels = frame_pixels(&spec, 1);
-        // Inside the close button, off the glyph: hover fill #374151.
-        assert_eq!(pixel(&pixels, 802, 770, 10), [0x51, 0x41, 0x37, 255]);
-        // The other buttons stay title color.
-        assert_eq!(pixel(&pixels, 802, 714, 10), [0x27, 0x18, 0x11, 255]);
+        assert_eq!(pixel(&pixels, 802, 775, 16), [77, 84, 224, 255]);
+        // The other buttons stay their plain colors.
+        assert_eq!(pixel(&pixels, 802, 719, 21), [0x2E, 0xBC, 0xFE, 255]);
         spec.hover = None;
         spec.pressed = Some(FrameButton::Close);
         let pixels = frame_pixels(&spec, 1);
-        assert_eq!(pixel(&pixels, 802, 770, 10), [0x3D, 0x31, 0x29, 255]);
+        assert_eq!(pixel(&pixels, 802, 775, 16), [65, 71, 191, 255]);
     }
 
     #[test]
