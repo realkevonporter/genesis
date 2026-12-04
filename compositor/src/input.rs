@@ -110,8 +110,8 @@
 use smithay::{
     backend::{
         input::{
-            AbsolutePositionEvent, Axis, AxisRelativeDirection, ButtonState, Event, InputEvent,
-            KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
+            AbsolutePositionEvent, Axis, AxisRelativeDirection, ButtonState, Event, InputBackend,
+            InputEvent, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
             PointerMotionEvent, TouchEvent, TouchSlot,
         },
         libinput::LibinputInputBackend,
@@ -183,12 +183,15 @@ enum HitTarget {
     Lock(WlSurface),
 }
 
-/// What a hit-test found: a leaf surface (toplevel or layer), or a
-/// window frame zone. A frame hit has no leaf surface — a press on
-/// the frame never reaches a client (see [`hit_test`]).
+/// What a hit-test found: a leaf surface (toplevel or layer), a
+/// window frame zone, or the open menu (M3). A frame hit has no leaf
+/// surface — a press on the frame never reaches a client (see
+/// [`hit_test`]); a menu hit likewise never reaches a client — the
+/// menu grab owns the pointer while the menu is open.
 enum Hit {
     Surface(HitTarget, WlSurface, Point<i32, Logical>),
     Frame(Window, FrameZone),
+    Menu,
 }
 
 impl Hit {
@@ -197,7 +200,7 @@ impl Hit {
     fn surface_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
         match self {
             Hit::Surface(_, surface, origin) => Some((surface.clone(), origin.to_f64())),
-            Hit::Frame(..) => None,
+            Hit::Frame(..) | Hit::Menu => None,
         }
     }
 }
@@ -297,6 +300,15 @@ fn hit_test(state: &GenesisState, location: Point<f64, Logical>) -> Option<Hit> 
                 Point::<i32, Logical>::from((0, 0)),
             )
         });
+    }
+
+    // The open menu is topmost (M3, design §5.2): a point inside any
+    // level of its chain hits the menu, before Overlay/Top layers.
+    // A menu hit focuses no surface — the menu grab owns the pointer
+    // while the menu is open, and a press outside the menu dismisses
+    // it there (see `MenuGrab`).
+    if state.menu_contains_point(location) {
+        return Some(Hit::Menu);
     }
 
     // Layers above windows first.
@@ -584,167 +596,182 @@ pub fn pointer_button(
         state.needs_redraw = true;
     }
     if button_state == ButtonState::Pressed {
-        let hit = hit_test(state, state.pointer_location);
-        // Re-sync the pointer (dispatch) focus to the surface
-        // actually under the pointer at press time, when it
-        // disagrees with the motion focus. The dispatch focus is
-        // set by motion events only, so after a drag/resize it
-        // can be stale: the pointer rests on the window but the
-        // focus still points at the shell (it flipped to the
-        // shell mid-drag, while the window was still growing
-        // under the pointer, and no motion event re-ran the hit
-        // test after the drag ended — the pointer did not move).
-        // The press would then go to the shell and the window
-        // would never see it: no resize grab on an edge
-        // drag-back, no move grab, no double-click. A press must
-        // go to the surface under the pointer, so update the
-        // focus from this press-time hit test before dispatching
-        // — the same focus `pointer_motion` would compute at this
-        // location. A no-op when the focus already agrees.
-        let (focus_id, focus_layer, focus_lock) = focus_id_and_layer(state, &hit);
-        if focus_id != state.pointer_focus_id
-            || focus_layer != state.pointer_focus_layer
-            || focus_lock != state.pointer_focus_lock
-        {
-            state.pointer_focus_id = focus_id;
-            state.pointer_focus_layer = focus_layer.clone();
-            state.pointer_focus_lock = focus_lock;
-            marker!(
-                "POINTER FOCUS surface={} x={} y={}",
-                focus_id
-                    .map(|id| id.to_string())
-                    .or_else(|| focus_layer.map(|namespace| format!("layer={namespace}")))
-                    .or_else(|| focus_lock.then_some("lock".to_string()))
-                    .unwrap_or_else(|| "(none)".to_string()),
-                state.pointer_location.x as i32,
-                state.pointer_location.y as i32
-            );
-            let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
-            let motion = MotionEvent {
-                location: state.pointer_location,
-                serial,
-                time,
-            };
-            state.pointer.clone().motion(state, focus, &motion);
-        }
-        match hit {
-            Some(Hit::Surface(HitTarget::Window(window), _surface, _location)) => {
-                let (raise, adopted) = focus_target(state, &window);
-                state.space.raise_element(&raise, true);
-                match adopted {
-                    Some(chromium) => state.focus_adopted(&raise, &chromium),
-                    None => state.set_keyboard_focus(Some(&raise)),
-                }
-            }
-            Some(Hit::Surface(HitTarget::Layer(layer), surface, _))
-                if layer.can_receive_keyboard_focus() =>
+        // A menu is open: the menu grab owns the press (pick /
+        // submenu-open / click-away dismiss — see `MenuGrab`). The
+        // normal press handling below (raise + click-to-focus, frame
+        // grabs) must NOT run: a click-away dismisses the menu
+        // without raising or focusing the window behind it, and a
+        // click on a row must not reach a client. The fall-through
+        // to `pointer.button` still runs — it dispatches to the grab.
+        if state.open_menu.is_none() {
+            let hit = hit_test(state, state.pointer_location);
+            // Re-sync the pointer (dispatch) focus to the surface
+            // actually under the pointer at press time, when it
+            // disagrees with the motion focus. The dispatch focus is
+            // set by motion events only, so after a drag/resize it
+            // can be stale: the pointer rests on the window but the
+            // focus still points at the shell (it flipped to the
+            // shell mid-drag, while the window was still growing
+            // under the pointer, and no motion event re-ran the hit
+            // test after the drag ended — the pointer did not move).
+            // The press would then go to the shell and the window
+            // would never see it: no resize grab on an edge
+            // drag-back, no move grab, no double-click. A press must
+            // go to the surface under the pointer, so update the
+            // focus from this press-time hit test before dispatching
+            // — the same focus `pointer_motion` would compute at this
+            // location. A no-op when the focus already agrees.
+            let (focus_id, focus_layer, focus_lock) = focus_id_and_layer(state, &hit);
+            if focus_id != state.pointer_focus_id
+                || focus_layer != state.pointer_focus_layer
+                || focus_lock != state.pointer_focus_lock
             {
-                state.set_keyboard_focus_layer(Some(&surface));
+                state.pointer_focus_id = focus_id;
+                state.pointer_focus_layer = focus_layer.clone();
+                state.pointer_focus_lock = focus_lock;
+                marker!(
+                    "POINTER FOCUS surface={} x={} y={}",
+                    focus_id
+                        .map(|id| id.to_string())
+                        .or_else(|| focus_layer.map(|namespace| format!("layer={namespace}")))
+                        .or_else(|| focus_lock.then_some("lock".to_string()))
+                        .unwrap_or_else(|| "(none)".to_string()),
+                    state.pointer_location.x as i32,
+                    state.pointer_location.y as i32
+                );
+                let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
+                let motion = MotionEvent {
+                    location: state.pointer_location,
+                    serial,
+                    time,
+                };
+                state.pointer.clone().motion(state, focus, &motion);
             }
-            // A layer that never wants keys: the press still goes to
-            // the layer surface (via pointer focus), but keyboard
-            // focus stays where it is.
-            Some(Hit::Surface(HitTarget::Layer(..), _, _)) => {}
-            // A press on the lock surface focuses it (never raises:
-            // it is not in the `Space`). While locked this is the
-            // only hit possible (see `hit_test`).
-            Some(Hit::Surface(HitTarget::Lock(surface), _, _)) => {
-                state.set_keyboard_focus_lock(&surface);
-            }
-            // A press on the frame never reaches a client: the
-            // window still raises + focuses (click-to-focus), then
-            // the zone decides the grab. The title bar moves (a
-            // double-click toggles fullscreen, G3); edges/corners
-            // resize, all eight; buttons fire their manager action
-            // on press (G3). The press itself is not forwarded
-            // below: falling through to `pointer.button` routes it
-            // to the just-set grab (or to no focus when no grab
-            // started).
-            Some(Hit::Frame(window, zone)) => {
-                let (raise, adopted) = focus_target(state, &window);
-                state.space.raise_element(&raise, true);
-                match adopted {
-                    Some(chromium) => state.focus_adopted(&raise, &chromium),
-                    None => state.set_keyboard_focus(Some(&raise)),
+            match hit {
+                Some(Hit::Surface(HitTarget::Window(window), _surface, _location)) => {
+                    let (raise, adopted) = focus_target(state, &window);
+                    state.space.raise_element(&raise, true);
+                    match adopted {
+                        Some(chromium) => state.focus_adopted(&raise, &chromium),
+                        None => state.set_keyboard_focus(Some(&raise)),
+                    }
                 }
-                match zone {
-                    FrameZone::TitleBar => {
-                        let window_id = state
-                            .registry
-                            .records()
-                            .iter()
-                            .find(|record| record.window == window)
-                            .map(|record| record.id);
-                        let double_click =
-                            is_title_bar_double_click(state.last_title_press, window_id, time);
-                        if double_click {
-                            state.last_title_press = None;
-                            if let Some(id) = window_id {
-                                marker!("FRAME DOUBLE CLICK id={id}");
-                                // G3: toggle fullscreen for this
-                                // window — the #219 swap, now
-                                // compositor-side (▢ is maximize).
-                                state.manager_toggle_fullscreen(id);
+                Some(Hit::Surface(HitTarget::Layer(layer), surface, _))
+                    if layer.can_receive_keyboard_focus() =>
+                {
+                    state.set_keyboard_focus_layer(Some(&surface));
+                }
+                // A layer that never wants keys: the press still goes to
+                // the layer surface (via pointer focus), but keyboard
+                // focus stays where it is.
+                Some(Hit::Surface(HitTarget::Layer(..), _, _)) => {}
+                // A press on the lock surface focuses it (never raises:
+                // it is not in the `Space`). While locked this is the
+                // only hit possible (see `hit_test`).
+                Some(Hit::Surface(HitTarget::Lock(surface), _, _)) => {
+                    state.set_keyboard_focus_lock(&surface);
+                }
+                // A press on the frame never reaches a client: the
+                // window still raises + focuses (click-to-focus), then
+                // the zone decides the grab. The title bar moves (a
+                // double-click toggles fullscreen, G3); edges/corners
+                // resize, all eight; buttons fire their manager action
+                // on press (G3). The press itself is not forwarded
+                // below: falling through to `pointer.button` routes it
+                // to the just-set grab (or to no focus when no grab
+                // started).
+                Some(Hit::Frame(window, zone)) => {
+                    let (raise, adopted) = focus_target(state, &window);
+                    state.space.raise_element(&raise, true);
+                    match adopted {
+                        Some(chromium) => state.focus_adopted(&raise, &chromium),
+                        None => state.set_keyboard_focus(Some(&raise)),
+                    }
+                    match zone {
+                        FrameZone::TitleBar => {
+                            let window_id = state
+                                .registry
+                                .records()
+                                .iter()
+                                .find(|record| record.window == window)
+                                .map(|record| record.id);
+                            let double_click =
+                                is_title_bar_double_click(state.last_title_press, window_id, time);
+                            if double_click {
+                                state.last_title_press = None;
+                                if let Some(id) = window_id {
+                                    marker!("FRAME DOUBLE CLICK id={id}");
+                                    // G3: toggle fullscreen for this
+                                    // window — the #219 swap, now
+                                    // compositor-side (▢ is maximize).
+                                    state.manager_toggle_fullscreen(id);
+                                }
+                            } else {
+                                state.last_title_press = window_id.map(|id| (id, time));
+                                start_move_grab(state, window, serial);
                             }
-                        } else {
-                            state.last_title_press = window_id.map(|id| (id, time));
-                            start_move_grab(state, window, serial);
                         }
-                    }
-                    FrameZone::Top
-                    | FrameZone::Bottom
-                    | FrameZone::Left
-                    | FrameZone::Right
-                    | FrameZone::TopLeft
-                    | FrameZone::TopRight
-                    | FrameZone::BottomLeft
-                    | FrameZone::BottomRight => {
-                        if let (Some(toplevel), Some(edge)) =
-                            (window.toplevel().cloned(), resize_edge_for_zone(zone))
-                        {
-                            start_resize_grab(state, window, toplevel, edge, serial);
-                        }
-                    }
-                    // G2: the press arms this button's pressed fill
-                    // (see `frame.rs` `frame_specs`); the release
-                    // clears it at the top of this function. G3: the
-                    // press also fires the button's action, via the
-                    // manager path — minimize minimizes, ▢ toggles
-                    // ONLY the maximized bit in every state (arming
-                    // maximized underneath fullscreen), close asks
-                    // the client to close. The action fires on
-                    // press, like the host's old RN buttons
-                    // (`onPress`): a press-drag-off still triggers.
-                    // The button is swallowed either way — the press
-                    // never reaches a client (no grab starts, and
-                    // the fall-through below routes to no focus).
-                    FrameZone::Button => {
-                        let target = state
-                            .registry
-                            .records()
-                            .iter()
-                            .find(|record| record.window == window)
-                            .map(|record| record.id);
-                        if let (Some(id), Some(rect)) = (target, state.frame_rect(&window)) {
-                            if let Some(button) =
-                                crate::frame::button_at(rect, state.pointer_location)
+                        FrameZone::Top
+                        | FrameZone::Bottom
+                        | FrameZone::Left
+                        | FrameZone::Right
+                        | FrameZone::TopLeft
+                        | FrameZone::TopRight
+                        | FrameZone::BottomLeft
+                        | FrameZone::BottomRight => {
+                            if let (Some(toplevel), Some(edge)) =
+                                (window.toplevel().cloned(), resize_edge_for_zone(zone))
                             {
-                                state.frame_button_pressed = Some((id, button));
-                                state.needs_redraw = true;
-                                match button {
-                                    FrameButton::Minimize => state.manager_set_minimized(id, true),
-                                    FrameButton::Maximize => state.manager_toggle_maximized(id),
-                                    FrameButton::Close => state.manager_close(id),
+                                start_resize_grab(state, window, toplevel, edge, serial);
+                            }
+                        }
+                        // G2: the press arms this button's pressed fill
+                        // (see `frame.rs` `frame_specs`); the release
+                        // clears it at the top of this function. G3: the
+                        // press also fires the button's action, via the
+                        // manager path — minimize minimizes, ▢ toggles
+                        // ONLY the maximized bit in every state (arming
+                        // maximized underneath fullscreen), close asks
+                        // the client to close. The action fires on
+                        // press, like the host's old RN buttons
+                        // (`onPress`): a press-drag-off still triggers.
+                        // The button is swallowed either way — the press
+                        // never reaches a client (no grab starts, and
+                        // the fall-through below routes to no focus).
+                        FrameZone::Button => {
+                            let target = state
+                                .registry
+                                .records()
+                                .iter()
+                                .find(|record| record.window == window)
+                                .map(|record| record.id);
+                            if let (Some(id), Some(rect)) = (target, state.frame_rect(&window)) {
+                                if let Some(button) =
+                                    crate::frame::button_at(rect, state.pointer_location)
+                                {
+                                    state.frame_button_pressed = Some((id, button));
+                                    state.needs_redraw = true;
+                                    match button {
+                                        FrameButton::Minimize => {
+                                            state.manager_set_minimized(id, true)
+                                        }
+                                        FrameButton::Maximize => state.manager_toggle_maximized(id),
+                                        FrameButton::Close => state.manager_close(id),
+                                    }
                                 }
                             }
                         }
+                        // Content never reaches this arm: `hit_test`
+                        // only returns non-content frame zones.
+                        FrameZone::Content => {}
                     }
-                    // Content never reaches this arm: `hit_test`
-                    // only returns non-content frame zones.
-                    FrameZone::Content => {}
                 }
+                // A menu hit never reaches the match: the guard above
+                // skips the whole press handling while a menu is open
+                // (the grab owns the press). Unreachable in practice.
+                Some(Hit::Menu) => {}
+                None => {}
             }
-            None => {}
         }
     }
     let surface_label = state
@@ -774,6 +801,26 @@ pub fn pointer_button(
     let pointer = state.pointer.clone();
     pointer.button(state, &event);
     pointer.frame(state);
+}
+
+/// The scroll amounts for an axis event, in lines: the continuous
+/// amount when the backend supplies one, else the discrete (v120)
+/// amount as lines (120 = one wheel notch). Smithay's winit backend
+/// reports `amount() == None` for a discrete wheel click
+/// (`LineDelta`), so without the v120 fallback a wheel click
+/// arrives as 0.0 and nothing scrolls — the menu scroll (M3) is
+/// what exposed it (the libinput backend reports a continuous
+/// amount for wheels, so the DRM path was already fine). Both
+/// dispatch sites below use this, so clients get real wheel amounts
+/// too (previously 0.0 in nested mode).
+fn axis_amounts<B: InputBackend>(event: &impl PointerAxisEvent<B>) -> (f64, f64) {
+    let amount = |axis: Axis| {
+        event
+            .amount(axis)
+            .or_else(|| event.amount_v120(axis).map(|v120| v120 / 120.0))
+            .unwrap_or(0.0)
+    };
+    (amount(Axis::Horizontal), amount(Axis::Vertical))
 }
 
 /// Route a pointer axis (scroll) event to the surface under the pointer.
@@ -875,8 +922,7 @@ pub fn dispatch_input_event(state: &mut GenesisState, event: InputEvent<WinitInp
         }
         InputEvent::PointerAxis { event } => {
             let time = event.time_msec();
-            let horizontal = event.amount(Axis::Horizontal).unwrap_or(0.0);
-            let vertical = event.amount(Axis::Vertical).unwrap_or(0.0);
+            let (horizontal, vertical) = axis_amounts(&event);
             pointer_axis(state, horizontal, vertical, time);
         }
         _ => {}
@@ -897,6 +943,13 @@ pub fn touch_down(
     time: u32,
 ) {
     state.note_input_activity();
+    // A menu is open: the touch is the menu's (tap a row to pick,
+    // tap outside to dismiss) — it never reaches a client. The
+    // press fires on down, like the pointer's press-to-fire.
+    if state.open_menu.is_some() {
+        state.menu_pointer_press(location);
+        return;
+    }
     let hit = hit_test(state, location);
     match &hit {
         Some(Hit::Surface(HitTarget::Window(window), _, _)) => {
@@ -931,6 +984,9 @@ pub fn touch_down(
                 None => state.set_keyboard_focus(Some(&raise)),
             }
         }
+        // A menu hit never reaches the match: the guard above
+        // routes the touch to the menu machine while a menu is open.
+        Some(Hit::Menu) => {}
         None => {}
     }
     let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
@@ -951,6 +1007,7 @@ pub fn touch_down(
                     Some(format!("layer={}", layer.namespace())),
                 Hit::Surface(HitTarget::Lock(_), _, _) => Some("lock".to_string()),
                 Hit::Frame(_, zone) => Some(format!("frame:{zone:?}")),
+                Hit::Menu => Some("menu".to_string()),
             })
             .unwrap_or_else(|| "(none)".to_string())
     );
@@ -978,6 +1035,12 @@ pub fn touch_motion(
     time: u32,
 ) {
     state.note_input_activity();
+    // A menu is open: a touch drag tracks the hover like a pointer
+    // drag, and never reaches a client.
+    if state.open_menu.is_some() {
+        state.menu_pointer_motion(location);
+        return;
+    }
     let focus = hit_test(state, location).and_then(|hit| hit.surface_focus());
     let event = TouchMotion {
         slot,
@@ -992,6 +1055,12 @@ pub fn touch_motion(
 /// Route a touch-up event, then frame the sequence to the client.
 pub fn touch_up(state: &mut GenesisState, slot: TouchSlot, serial: Serial, time: u32) {
     state.note_input_activity();
+    // A menu is open: the up only clears the pressed fill (the
+    // press fired on down) — it never reaches a client.
+    if state.open_menu.is_some() {
+        state.menu_pointer_release();
+        return;
+    }
     let event = UpEvent { slot, serial, time };
     let touch = state.touch.clone();
     touch.up(state, &event);
@@ -1064,8 +1133,7 @@ pub fn dispatch_libinput_event(state: &mut GenesisState, event: InputEvent<Libin
         }
         InputEvent::PointerAxis { event } => {
             let time = event.time_msec();
-            let horizontal = event.amount(Axis::Horizontal).unwrap_or(0.0);
-            let vertical = event.amount(Axis::Vertical).unwrap_or(0.0);
+            let (horizontal, vertical) = axis_amounts(&event);
             pointer_axis(state, horizontal, vertical, time);
         }
         InputEvent::TouchDown { event } => {

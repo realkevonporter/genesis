@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Menus (M1: bridge protocol + menu model; M2: rendering).
+//! Menus (M1: bridge protocol + menu model; M2: rendering;
+//! M3: input + dispatch).
 //!
 //! Genesis owns the menus (Kevon, voice call 2026-11-30 ~02:35 EST):
 //! the compositor draws the menu-bar dropdowns and popup menus, and the
-//! shell/app only supplies the menu contents. This module is the M1+M2
+//! shell/app only supplies the menu contents. This module is the M1+M2+M3
 //! piece of that program (see `~/workspace/sevynos-genesis-menus/
 //! DESIGN.md`): the menu data model, the bridge ops that carry it, the
-//! state that keeps it, and (M2) the CPU rasterizer that paints the
-//! open menu into a [`MemoryRenderBuffer`]. No input routing (M3)
-//! lives here — the pixels land first and are testable on their own.
+//! state that keeps it, (M2) the CPU rasterizer that paints the
+//! open menu into a [`MemoryRenderBuffer`], and (M3) the input routing
+//! that makes the menu usable — hit-testing, the pointer/keyboard grab
+//! (see `grabs.rs` `MenuGrab` / `MenuKeyboardGrab`), hover/pressed,
+//! pick → `menu-picked`, dismiss → `menu-dismissed`, submenu
+//! hover-open, and scrolling.
 //!
 //! The protocol (option (b) in the design): menu data flows as JSON
 //! documents over the existing runtime bridge socket (see
@@ -33,17 +37,29 @@
 //! menu sits above every scene element (z 700; only dialogs 800 and
 //! the lock 900 sit above it — those are separate paths, and the
 //! lock suppresses the menu outright). The placed rect is computed
-//! from the open menu's anchor (clamp + flip, `place_menu`); the
-//! submenu chain is never rendered in M2 (the chain is always `None`
-//! — M3 extends the render to walk it), and the menu is capped at
-//! 70% of the output height with rows rendered from the top (scroll
-//! offset 0 — M3 adds the scroll offset).
+//! from the open menu's anchor (clamp + flip, `place_menu`); (M3)
+//! the submenu chain renders as one element per level, each placed
+//! by `place_submenu`, and a menu taller than its placed height
+//! scrolls from the level's scroll offset instead of cutting at
+//! the bottom edge.
+//!
+//! How it is used (M3). While a menu is open, Genesis holds a
+//! pointer grab + a keyboard grab (see `grabs.rs`): pointer motion
+//! tracks the hovered row, a press on a row picks it (or opens its
+//! submenu), a press outside dismisses, the wheel scrolls a tall
+//! menu, and Down/Up/Left/Right/Enter/Space/Esc/Tab navigate,
+//! pick, or dismiss — the keys never reach the app behind the menu,
+//! and `keyboard_focus_id` does not change while the menu is open.
+//! The dispatch is the state machine in this module
+//! (`menu_pointer_motion` / `menu_pointer_press` / `menu_key` /
+//! `poll_menu_hover` on `GenesisState`); the grabs are thin adapters
+//! over it, so the machine is unit-testable without a seat.
 //!
 //! Ownership: the bridge connection is the owner. Menus are keyed by
 //! session (`runtime:<pid>`); when a connection drops, its menus are
 //! discarded with it (see `BridgeServer::poll`).
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 
 use serde::{Deserialize, Serialize};
 use smithay::{
@@ -62,6 +78,7 @@ use smithay::{
 };
 
 use crate::{
+    marker,
     runtime_bridge::SessionId,
     server::GenesisState,
     text::{MenuText, MENU_LABEL_PX, MENU_SHORTCUT_PX},
@@ -108,9 +125,7 @@ pub const MENU_MAX_HEIGHT_FRACTION: f64 = 0.7;
 /// Submenu hover-open delay, milliseconds. The manifest says submenus
 /// "open on hover (HIG)" with no number; the (d) recon proposed 300 ms
 /// (consistent with the 180 ms menu-open motion). Recorded as a
-/// constant, not a magic number (M3 reads it).
-// M3 reads this (submenu hover-open); M1 only carries the model.
-#[allow(dead_code)]
+/// constant, not a magic number — read by `poll_menu_hover` (M3).
 pub const MENU_SUBMENU_HOVER_MS: u64 = 300;
 
 /// The synthetic menu id for an ad-hoc popup opened with inline items
@@ -273,10 +288,22 @@ pub struct OpenMenu {
     pub hover: Option<usize>,
     /// The pressed row index, if any (M3).
     pub pressed: Option<usize>,
-    /// The open submenu chain (M3). M2 never renders it — the chain
-    /// is always `None` in M2, so the field is dead until M3 walks it.
-    #[allow(dead_code)]
+    /// The open submenu chain (M3): the child of the hovered
+    /// submenu row, once its hover delay has elapsed (see
+    /// `poll_menu_hover`). Each level carries its own hover /
+    /// pressed / scroll state.
     pub submenu: Option<Box<OpenMenu>>,
+    /// Scroll offset in logical pixels (M3): 0 until the menu is
+    /// taller than its placed height, then the wheel (and keyboard
+    /// navigation keeping the hovered row visible) moves it, clamped
+    /// to `content_height - placed_height`.
+    pub scroll_offset: i32,
+    /// The submenu row the pointer is hovering, and when the hover
+    /// started (M3): the 300 ms hover-open timer. `None` when the
+    /// hovered row has no submenu, or the submenu is already open
+    /// for it. Read by `poll_menu_hover` and by the backends'
+    /// per-round timer arming (see `drm.rs`).
+    pub submenu_hover: Option<(usize, Instant)>,
 }
 
 // --- Bridge events (Genesis → host) --------------------------------------
@@ -288,8 +315,7 @@ pub struct OpenMenu {
 
 /// The user picked an item. Sent on the connection that registered
 /// the menu (or opened it inline). The `item` is the dispatch key.
-// Called by M3 on a pick; M1 only carries the builder.
-#[allow(dead_code)]
+// Called by M3 on a pick (`menu_pick`).
 pub fn menu_picked_event(session: &SessionId, menu_id: &str, item_id: &str) -> String {
     serde_json::json!({
         "v": 1,
@@ -303,9 +329,8 @@ pub fn menu_picked_event(session: &SessionId, menu_id: &str, item_id: &str) -> S
 
 /// The open menu closed without a pick (click-away, Esc, Tab). Lets
 /// the host clear its "menu open" state.
-// Called by M3 on click-away / Esc / pointer-leave; a `menu-close`
-// op emits nothing (the requester already knows).
-#[allow(dead_code)]
+// Called by M3 on click-away / Esc / Tab (`menu_dismiss`); a
+// `menu-close` op emits nothing (the requester already knows).
 pub fn menu_dismissed_event(session: &SessionId, menu_id: &str) -> String {
     serde_json::json!({
         "v": 1,
@@ -349,8 +374,8 @@ impl GenesisState {
     /// Remove all menus registered by a session (bridge `menu-clear`,
     /// and a dropped bridge connection — see `BridgeServer::poll`). An
     /// open menu owned by the session closes with them, and its
-    /// rasterized buffer is dropped with it (M2: the cache holds at
-    /// most the open menu's buffer — see `insert_menu_elements`).
+    /// rasterized buffers are dropped with it (M3: the cache holds
+    /// one buffer per open chain level — see `insert_menu_elements`).
     pub fn clear_session_menus(&mut self, session: &SessionId) {
         self.menus.remove(session);
         if self
@@ -359,7 +384,7 @@ impl GenesisState {
             .is_some_and(|open| &open.session == session)
         {
             if let Some(open) = self.open_menu.take() {
-                self.menu_buffers.remove(&open.menu_id);
+                Self::drop_menu_buffers(&mut self.menu_buffers, &open);
             }
         }
     }
@@ -390,6 +415,8 @@ impl GenesisState {
             hover: None,
             pressed: None,
             submenu: None,
+            scroll_offset: 0,
+            submenu_hover: None,
         });
         Ok(())
     }
@@ -407,6 +434,8 @@ impl GenesisState {
             hover: None,
             pressed: None,
             submenu: None,
+            scroll_offset: 0,
+            submenu_hover: None,
         });
     }
 
@@ -414,8 +443,8 @@ impl GenesisState {
     /// the session that opened it may close it; a close for another
     /// session's menu is a no-op. No event is emitted: the requester
     /// already knows (the click-away/Esc paths of M3 emit
-    /// `menu-dismissed` instead). The rasterized buffer is dropped
-    /// with the menu (M2).
+    /// `menu-dismissed` instead). The rasterized buffers are dropped
+    /// with the menu (M3: one per open chain level).
     pub fn close_open_menu(&mut self, session: &SessionId) {
         if self
             .open_menu
@@ -423,7 +452,7 @@ impl GenesisState {
             .is_some_and(|open| &open.session == session)
         {
             if let Some(open) = self.open_menu.take() {
-                self.menu_buffers.remove(&open.menu_id);
+                Self::drop_menu_buffers(&mut self.menu_buffers, &open);
             }
         }
     }
@@ -452,6 +481,660 @@ impl GenesisState {
         self.last_focus_event = Some(current);
         self.pending_bridge_events
             .push(focus_changed_event(&session, &app_id, &title));
+    }
+}
+
+// --- M3: input + dispatch -----------------------------------------------
+//
+// The menu state machine. The grabs in `grabs.rs` are thin adapters:
+// pointer motion → [`GenesisState::menu_pointer_motion`], press →
+// [`GenesisState::menu_pointer_press`], release →
+// [`GenesisState::menu_pointer_release`], wheel →
+// [`GenesisState::menu_pointer_axis`], keys →
+// [`GenesisState::menu_key`]. The backends call
+// [`GenesisState::poll_menu_hover`] once per iteration for the
+// 300 ms submenu hover-open timer. Every path that closes the menu
+// funnels through `take_open_menu` (which drops the chain's raster
+// buffers); pick/dismiss queue their bridge events first.
+// `keyboard_focus_id` never changes here — the menu is a grab, not
+// a focus change — and the previously focused app regains the keys
+// when the grab unsets.
+
+/// One level of the open menu chain: its items, placed rect, and
+/// live hover / pressed / scroll state. Top-first; the submenu
+/// levels inherit the top level's width (`rect.size.w`).
+struct MenuLevel {
+    items: Vec<MenuItem>,
+    rect: Rectangle<i32, Logical>,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    scroll_offset: i32,
+    cache_key: String,
+}
+
+/// The open chain's levels, top-first. Empty when no menu is open
+/// or the registered menu is gone (it was cleared after the open —
+/// the menu renders nothing that frame, and input has nothing to
+/// hit). Each submenu's rect is placed from its parent row
+/// (`place_submenu`); a submenu whose owning row is no longer
+/// hovered ends the chain (the machine keeps the invariant that
+/// an open child always belongs to its parent's hovered row).
+fn menu_levels(state: &GenesisState, open: &OpenMenu) -> Vec<MenuLevel> {
+    let Some((items, width)) = resolved_menu(state, open) else {
+        return Vec::new();
+    };
+    let content_height = menu_content_height(&items);
+    let rect = place_menu(
+        Point::from((open.x, open.y)),
+        width,
+        content_height,
+        state.output_size,
+    );
+    let mut levels = vec![MenuLevel {
+        items,
+        rect,
+        hover: open.hover,
+        pressed: open.pressed,
+        scroll_offset: open.scroll_offset,
+        cache_key: menu_level_cache_key(&open.menu_id, 0),
+    }];
+    let mut parent = open;
+    let mut depth = 0;
+    while let Some(child) = parent.submenu.as_deref() {
+        depth += 1;
+        let Some(hover) = parent.hover else {
+            break;
+        };
+        let (parent_items, parent_rect, parent_scroll) = {
+            let parent_level = &levels[depth - 1];
+            (
+                parent_level.items.clone(),
+                parent_level.rect,
+                parent_level.scroll_offset,
+            )
+        };
+        let Some(row_item) = parent_items.get(hover) else {
+            break;
+        };
+        let Some(sub_items) = row_item.submenu.clone() else {
+            break;
+        };
+        let Some(row_rect) = menu_row_rect(parent_rect, &parent_items, parent_scroll, hover) else {
+            break;
+        };
+        let content_height = menu_content_height(&sub_items);
+        let rect = place_submenu(
+            parent_rect,
+            row_rect.loc.y,
+            width,
+            content_height,
+            state.output_size,
+        );
+        levels.push(MenuLevel {
+            items: sub_items,
+            rect,
+            hover: child.hover,
+            pressed: child.pressed,
+            scroll_offset: child.scroll_offset,
+            cache_key: menu_level_cache_key(&open.menu_id, depth),
+        });
+        parent = child;
+    }
+    levels
+}
+
+/// The first enabled (non-separator, non-disabled) row at or after
+/// `from`, wrapping once. `None` when the menu has no enabled row.
+fn next_enabled(items: &[MenuItem], from: usize) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    for step in 0..items.len() {
+        let i = (from + step) % items.len();
+        if !items[i].separator && !items[i].disabled {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The first enabled row at or before `from`, wrapping once.
+/// `None` when the menu has no enabled row.
+fn prev_enabled(items: &[MenuItem], from: usize) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    for step in 0..items.len() {
+        let i = (from + items.len() - step) % items.len();
+        if !items[i].separator && !items[i].disabled {
+            return Some(i);
+        }
+    }
+    None
+}
+
+impl GenesisState {
+    /// Drop the raster buffers of an open chain (the top id plus one
+    /// `"{id}~{depth}"` key per submenu level — see
+    /// `menu_level_cache_key`).
+    fn drop_menu_buffers(buffers: &mut HashMap<String, CachedMenuBuffer>, open: &OpenMenu) {
+        buffers.remove(&menu_level_cache_key(&open.menu_id, 0));
+        let mut depth = 0;
+        let mut level = open.submenu.as_deref();
+        while let Some(child) = level {
+            depth += 1;
+            buffers.remove(&menu_level_cache_key(&open.menu_id, depth));
+            level = child.submenu.as_deref();
+        }
+    }
+
+    /// Take the open menu (if any) and drop its buffers. The shared
+    /// close path for pick / dismiss; op closes (`menu-close`,
+    /// `menu-clear`, session drop) take it the same way through
+    /// `close_open_menu` / `clear_session_menus`.
+    fn take_open_menu(&mut self) -> Option<OpenMenu> {
+        let open = self.open_menu.take()?;
+        Self::drop_menu_buffers(&mut self.menu_buffers, &open);
+        Some(open)
+    }
+
+    /// The open chain's levels, top-first (see `menu_levels`).
+    /// Empty when no menu is open.
+    fn open_menu_levels(&self) -> Vec<MenuLevel> {
+        let Some(open) = self.open_menu.clone() else {
+            return Vec::new();
+        };
+        menu_levels(self, &open)
+    }
+
+    /// Whether a point is inside any level of the open menu chain
+    /// (M3). The hit-test's menu arm (see `input.rs`): the menu is
+    /// topmost, so a point inside it hits the menu before any layer
+    /// or window.
+    pub fn menu_contains_point(&self, location: Point<f64, Logical>) -> bool {
+        let point = Point::from((location.x as i32, location.y as i32));
+        self.open_menu_levels()
+            .iter()
+            .any(|level| level.rect.contains(point))
+    }
+
+    /// The open chain's level at `depth`, mutably. `None` when the
+    /// chain is shorter.
+    fn open_menu_level_mut(&mut self, depth: usize) -> Option<&mut OpenMenu> {
+        let mut level = self.open_menu.as_mut()?;
+        for _ in 0..depth {
+            level = level.submenu.as_deref_mut()?;
+        }
+        Some(level)
+    }
+
+    /// Queue a `menu-picked` event and close the menu. The `item`
+    /// is the dispatch key; Genesis never executes actions (design
+    /// §6.2). No-op when no menu is open.
+    fn menu_pick(&mut self, item_id: &str) {
+        let Some(open) = self.take_open_menu() else {
+            return;
+        };
+        marker!("MENU PICKED menu={} item={}", open.menu_id, item_id);
+        self.pending_bridge_events
+            .push(menu_picked_event(&open.session, &open.menu_id, item_id));
+        self.needs_redraw = true;
+    }
+
+    /// Queue a `menu-dismissed` event and close the menu (click-away,
+    /// Esc, Tab). No-op when no menu is open.
+    fn menu_dismiss(&mut self) {
+        let Some(open) = self.take_open_menu() else {
+            return;
+        };
+        marker!("MENU DISMISSED menu={}", open.menu_id);
+        self.pending_bridge_events
+            .push(menu_dismissed_event(&open.session, &open.menu_id));
+        self.needs_redraw = true;
+    }
+
+    /// Open the submenu of `level`'s `row` (replacing any child it
+    /// already has): the child carries the row's items as inline
+    /// items, at the row's anchor. The parent's hover stays on the
+    /// row; the child's hover starts unset (keyboard navigation
+    /// sets it — see `menu_key`). No-op when the row has no submenu.
+    fn open_submenu_at(&mut self, depth: usize, row: usize) {
+        // Resolve everything from immutable state first: the row's
+        // submenu items, the level's session/id, and the anchor
+        // (parent rect + row rect).
+        let levels = self.open_menu_levels();
+        let Some(level) = levels.get(depth) else {
+            return;
+        };
+        let Some(sub_items) = level.items.get(row).and_then(|item| item.submenu.clone()) else {
+            return;
+        };
+        let Some((session, menu_id)) = ({
+            let mut node = self.open_menu.as_ref();
+            for _ in 0..depth {
+                node = node.and_then(|open| open.submenu.as_deref());
+            }
+            node.map(|open| (open.session.clone(), open.menu_id.clone()))
+        }) else {
+            return;
+        };
+        let anchor: Point<i32, Logical> = levels
+            .get(depth)
+            .and_then(|level| {
+                menu_row_rect(level.rect, &level.items, level.scroll_offset, row).map(|row_rect| {
+                    Point::from((level.rect.loc.x + level.rect.size.w, row_rect.loc.y))
+                })
+            })
+            .unwrap_or(Point::from((
+                levels[depth].rect.loc.x,
+                levels[depth].rect.loc.y,
+            )));
+        let top_menu_id = self
+            .open_menu
+            .as_ref()
+            .map(|open| open.menu_id.clone())
+            .unwrap_or_default();
+        if let Some(level) = self.open_menu_level_mut(depth) {
+            level.hover = Some(row);
+            level.submenu_hover = None;
+            level.submenu = Some(Box::new(OpenMenu {
+                menu_id,
+                session,
+                x: anchor.x,
+                y: anchor.y,
+                inline_items: Some(sub_items),
+                hover: None,
+                pressed: None,
+                submenu: None,
+                scroll_offset: 0,
+                submenu_hover: None,
+            }));
+        }
+        marker!("MENU SUBMENU menu={top_menu_id} row={row}");
+        self.needs_redraw = true;
+    }
+
+    /// Close the submenu chain at `depth` and below (the level at
+    /// `depth` keeps its own state). No-op when the chain is
+    /// shorter.
+    fn close_submenu_at(&mut self, depth: usize) {
+        let had_submenu = match self.open_menu_level_mut(depth) {
+            Some(level) => {
+                let had = level.submenu.take().is_some();
+                level.submenu_hover = None;
+                had
+            }
+            None => false,
+        };
+        if had_submenu {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Route pointer motion over the open menu: update the hovered
+    /// row on the level under the pointer (deepest first — the
+    /// submenu is above its parent), arm the 300 ms hover-open
+    /// timer on a submenu row, and close a submenu when the pointer
+    /// moves to another row of its parent (or onto a separator /
+    /// the padding strip). The pointer leaving the menu entirely
+    /// clears the hover but keeps the menu open — only a press,
+    /// Esc, or Tab dismisses.
+    pub fn menu_pointer_motion(&mut self, location: Point<f64, Logical>) {
+        let levels = self.open_menu_levels();
+        if levels.is_empty() {
+            return;
+        }
+        let point = Point::from((location.x as i32, location.y as i32));
+        let mut hit: Option<(usize, MenuZone)> = None;
+        for (depth, level) in levels.iter().enumerate().rev() {
+            if let Some(zone) =
+                menu_zone_for_rect(level.rect, &level.items, level.scroll_offset, point)
+            {
+                hit = Some((depth, zone));
+                break;
+            }
+        }
+        let mut changed = false;
+        match hit {
+            Some((depth, MenuZone::Row(row) | MenuZone::SubmenuArrow(row))) => {
+                // The hover moves to this level: deeper levels keep
+                // their state only when this row owns the child.
+                let child_row = levels
+                    .get(depth)
+                    .and_then(|level| level.hover)
+                    .filter(|_| depth + 1 < levels.len());
+                if depth + 1 < levels.len() && child_row != Some(row) {
+                    // Moved to a different row of the parent: the
+                    // open submenu belongs to another row — close it.
+                    self.close_submenu_at(depth);
+                    changed = true;
+                }
+                // Clear the hover on levels deeper than the hit
+                // (the pointer is back on an ancestor — its submenu
+                // keeps rendering, but no row is highlighted there).
+                // The ancestors' hover is NEVER cleared here: the
+                // hovered row of a parent owns its open submenu,
+                // and clearing it would drop the child from the
+                // chain (see `menu_levels`).
+                for d in depth + 1..levels.len() {
+                    if let Some(level) = self.open_menu_level_mut(d) {
+                        if level.hover.take().is_some() {
+                            changed = true;
+                        }
+                    }
+                }
+                let has_submenu = levels[depth].items[row].submenu.is_some();
+                let disabled = levels[depth].items[row].disabled;
+                if let Some(level) = self.open_menu_level_mut(depth) {
+                    if level.hover != Some(row) {
+                        level.hover = Some(row);
+                        changed = true;
+                    }
+                    // Arm the hover-open timer on an enabled submenu
+                    // row with no child open for it; disarm it
+                    // everywhere else (a disabled row never opens).
+                    if has_submenu && !disabled && level.submenu.is_none() {
+                        if level.submenu_hover.map(|(r, _)| r) != Some(row) {
+                            level.submenu_hover = Some((row, Instant::now()));
+                        }
+                    } else if level.submenu_hover.take().is_some() {
+                        changed = true;
+                    }
+                }
+            }
+            Some((depth, MenuZone::Separator | MenuZone::Outside)) => {
+                // A divider / the padding strip: no row is hovered
+                // here, and a submenu owned by this level closes
+                // (the pointer moved off its row).
+                if depth + 1 < levels.len() {
+                    self.close_submenu_at(depth);
+                    changed = true;
+                }
+                if let Some(level) = self.open_menu_level_mut(depth) {
+                    if level.hover.take().is_some() {
+                        changed = true;
+                    }
+                    if level.submenu_hover.take().is_some() {
+                        changed = true;
+                    }
+                }
+            }
+            None => {
+                // Outside every level: clear the hover everywhere
+                // and disarm the timer, but keep the menu open.
+                for d in 0..levels.len() {
+                    if let Some(level) = self.open_menu_level_mut(d) {
+                        if level.hover.take().is_some() {
+                            changed = true;
+                        }
+                        if level.submenu_hover.take().is_some() {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Route a pointer press over the open menu. Returns true when
+    /// the menu closed (pick or click-away dismiss) — the grab
+    /// unsets itself then. A press on a row picks it (press-to-fire,
+    /// like the frame buttons: a press-drag-off still picks); a
+    /// press on a submenu row opens it instead (no pick); a press
+    /// on a disabled row, a divider, or the padding strip does
+    /// nothing; a press outside every level dismisses without a pick.
+    pub fn menu_pointer_press(&mut self, location: Point<f64, Logical>) -> bool {
+        let levels = self.open_menu_levels();
+        if levels.is_empty() {
+            return false;
+        }
+        let point = Point::from((location.x as i32, location.y as i32));
+        for (depth, level) in levels.iter().enumerate().rev() {
+            let Some(zone) =
+                menu_zone_for_rect(level.rect, &level.items, level.scroll_offset, point)
+            else {
+                continue;
+            };
+            match zone {
+                MenuZone::Row(row) | MenuZone::SubmenuArrow(row) => {
+                    let item = &level.items[row];
+                    if item.disabled {
+                        return false;
+                    }
+                    if item.submenu.is_some() {
+                        self.open_submenu_at(depth, row);
+                        if let Some(level) = self.open_menu_level_mut(depth) {
+                            level.pressed = Some(row);
+                        }
+                        self.needs_redraw = true;
+                        return false;
+                    }
+                    let item_id = item.id.clone();
+                    self.menu_pick(&item_id);
+                    return true;
+                }
+                MenuZone::Separator | MenuZone::Outside => return false,
+            }
+        }
+        self.menu_dismiss();
+        true
+    }
+
+    /// Clear the pressed fill on every level (the press fired on
+    /// press — the release only clears the visual).
+    pub fn menu_pointer_release(&mut self) {
+        let mut changed = false;
+        let mut level = self.open_menu.as_mut();
+        while let Some(open) = level {
+            if open.pressed.take().is_some() {
+                changed = true;
+            }
+            level = open.submenu.as_deref_mut();
+        }
+        if changed {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Route a wheel event over the open menu: scroll the level
+    /// under the pointer by one row per `vertical` line (1.0 = one
+    /// wheel notch — see `input.rs` `axis_amounts`, which turns a
+    /// discrete wheel click into lines). A level that fits needs
+    /// no scroll; the offset clamps to `content - placed`.
+    pub fn menu_pointer_axis(&mut self, location: Point<f64, Logical>, vertical: f64) {
+        let levels = self.open_menu_levels();
+        if levels.is_empty() {
+            return;
+        }
+        let point = Point::from((location.x as i32, location.y as i32));
+        for (depth, level) in levels.iter().enumerate().rev() {
+            if !level.rect.contains(point) {
+                continue;
+            }
+            let content = menu_content_height(&level.items);
+            let max = (content - level.rect.size.h).max(0);
+            if max == 0 {
+                return;
+            }
+            let delta = (vertical * MENU_ROW_HEIGHT as f64).round() as i32;
+            let new = (level.scroll_offset + delta).clamp(0, max);
+            if new != level.scroll_offset {
+                if let Some(target) = self.open_menu_level_mut(depth) {
+                    target.scroll_offset = new;
+                }
+                self.needs_redraw = true;
+            }
+            return;
+        }
+    }
+
+    /// The pending submenu hover-open deadline, if any: the deepest
+    /// level's hovered submenu row, plus `MENU_SUBMENU_HOVER_MS`.
+    /// The backends arm their wakeup on it (see `drm.rs`).
+    pub fn menu_hover_deadline(&self) -> Option<Instant> {
+        let mut level = self.open_menu.as_ref()?;
+        loop {
+            if let Some((_, since)) = level.submenu_hover {
+                return Some(since + std::time::Duration::from_millis(MENU_SUBMENU_HOVER_MS));
+            }
+            level = level.submenu.as_deref()?;
+        }
+    }
+
+    /// Open any submenu whose hover delay has elapsed (the 300 ms
+    /// hover-open timer). Called once per backend iteration — the
+    /// nested loop ticks every 2 ms, the DRM loop wakes on its
+    /// one-shot timer (see `drm.rs`). Returns true when a submenu
+    /// opened.
+    pub fn poll_menu_hover(&mut self) -> bool {
+        let now = Instant::now();
+        let mut depth = 0;
+        let mut level = self.open_menu.as_ref();
+        let mut pending: Option<(usize, usize)> = None;
+        while let Some(open) = level {
+            if let Some((row, since)) = open.submenu_hover {
+                if now.duration_since(since)
+                    >= std::time::Duration::from_millis(MENU_SUBMENU_HOVER_MS)
+                {
+                    pending = Some((depth, row));
+                }
+            }
+            level = open.submenu.as_deref();
+            depth += 1;
+        }
+        if let Some((depth, row)) = pending {
+            self.open_submenu_at(depth, row);
+            return true;
+        }
+        false
+    }
+
+    /// Route a key over the open menu. Returns true when the key
+    /// was handled (the grab swallows it — it never reaches the app
+    /// behind the menu). Down/Right moves the highlight to the next
+    /// enabled item (wrapping, skipping disabled/separator rows),
+    /// Up/Left to the previous; Enter/Space picks the highlighted
+    /// item (or opens its submenu); Left inside a submenu closes
+    /// it; Esc/Tab dismisses. This is the exact keyboard map the
+    /// renderer `ContextMenu` already implements — the behavior is
+    /// preserved, the owner moves to Genesis (design §5.2). False
+    /// when no menu is open.
+    pub fn menu_key(&mut self, keysym: smithay::input::keyboard::Keysym) -> bool {
+        use smithay::input::keyboard::Keysym;
+        let levels = self.open_menu_levels();
+        if levels.is_empty() {
+            return false;
+        }
+        // Keyboard navigation acts on the deepest level (the
+        // submenu, when one is open).
+        let depth = levels.len() - 1;
+        let items = levels[depth].items.clone();
+        let hover = levels[depth].hover;
+        let rect_height = levels[depth].rect.size.h;
+        let scroll = levels[depth].scroll_offset;
+        match keysym {
+            Keysym::Down | Keysym::Right => {
+                let next = match hover {
+                    Some(row) if row + 1 < items.len() => {
+                        next_enabled(&items, row + 1).or_else(|| next_enabled(&items, 0))
+                    }
+                    _ => next_enabled(&items, 0),
+                };
+                if let Some(row) = next {
+                    self.set_menu_hover(depth, row, &items, rect_height, scroll);
+                }
+                true
+            }
+            Keysym::Up | Keysym::Left => {
+                // Left inside a submenu closes it (back to the
+                // parent); anywhere else Left is "previous".
+                if keysym == Keysym::Left && depth > 0 {
+                    self.close_submenu_at(depth - 1);
+                    self.needs_redraw = true;
+                    return true;
+                }
+                let prev = match hover {
+                    Some(row) if row > 0 => prev_enabled(&items, row - 1)
+                        .or_else(|| prev_enabled(&items, items.len().saturating_sub(1))),
+                    _ => prev_enabled(&items, items.len().saturating_sub(1)),
+                };
+                if let Some(row) = prev {
+                    self.set_menu_hover(depth, row, &items, rect_height, scroll);
+                }
+                true
+            }
+            Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                let Some(row) = hover else {
+                    return true;
+                };
+                let Some(item) = items.get(row) else {
+                    return true;
+                };
+                if item.disabled || item.separator {
+                    return true;
+                }
+                if item.submenu.is_some() {
+                    self.open_submenu_at(depth, row);
+                    // The submenu opens with its first enabled row
+                    // highlighted, so a second Enter picks it.
+                    let child_items = items[row].submenu.clone().unwrap_or_default();
+                    if let Some(first) = next_enabled(&child_items, 0) {
+                        let child_height = {
+                            let levels = self.open_menu_levels();
+                            levels
+                                .get(depth + 1)
+                                .map(|level| level.rect.size.h)
+                                .unwrap_or(0)
+                        };
+                        self.set_menu_hover(depth + 1, first, &child_items, child_height, 0);
+                    }
+                    return true;
+                }
+                let item_id = item.id.clone();
+                self.menu_pick(&item_id);
+                true
+            }
+            Keysym::Escape | Keysym::Tab | Keysym::ISO_Left_Tab => {
+                self.menu_dismiss();
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Set a level's hovered row, scrolling the level when the row
+    /// is outside the visible area. The submenu hover timer is
+    /// disarmed — keyboard navigation never opens a submenu on a
+    /// timer (Enter opens it explicitly). A hover move onto another
+    /// row of a level closes its open submenu: the child belongs to
+    /// the previously hovered row (the pointer rule, applied to
+    /// keys).
+    fn set_menu_hover(
+        &mut self,
+        depth: usize,
+        row: usize,
+        items: &[MenuItem],
+        placed_height: i32,
+        scroll_offset: i32,
+    ) {
+        let new_scroll = scroll_offset_for_row(items, scroll_offset, placed_height, row);
+        let had_child = self.open_menu_levels().len() > depth + 1;
+        let prev_hover = self
+            .open_menu_levels()
+            .get(depth)
+            .and_then(|level| level.hover);
+        if let Some(level) = self.open_menu_level_mut(depth) {
+            level.hover = Some(row);
+            level.scroll_offset = new_scroll;
+            level.submenu_hover = None;
+        }
+        if had_child && prev_hover != Some(row) {
+            self.close_submenu_at(depth);
+        }
+        self.needs_redraw = true;
     }
 }
 
@@ -520,17 +1203,203 @@ pub fn place_menu(
     Rectangle::new(Point::from((left, top)), Size::from((width, height)))
 }
 
+// --- M3: hit-testing, submenu placement, scrolling -----------------------
+//
+// Pure functions, unit-tested below. The state machine
+// (`menu_pointer_motion` / `menu_pointer_press` / `menu_key` /
+// `poll_menu_hover` on `GenesisState`) reads them; the grabs in
+// `grabs.rs` are thin adapters over the machine.
+
+/// What a point inside a menu rect hit (design §5.2, the shape of
+/// `frame_zone_for_rect` in `server.rs`). `None` when the point is
+/// outside the menu rect — the caller then falls through to the
+/// normal hit-test (a press outside the menu dismisses it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuZone {
+    /// An item row (index into the menu's items).
+    Row(usize),
+    /// A divider row — no action, no hover.
+    Separator,
+    /// The `›` affordance on a row with a submenu (the rightmost
+    /// 24 logical px of the row). Hovering or pressing it behaves
+    /// exactly like the row itself; the zone exists so the
+    /// hit-test names what the pointer is over.
+    SubmenuArrow(usize),
+    /// Inside the menu rect but on no row — the padding strip.
+    Outside,
+}
+
+/// The rect of one row inside a placed menu rect, in output
+/// coordinates: padding plus the heights of the rows above it,
+/// shifted by the scroll offset. `None` when the index is out of
+/// range. Rows above the visible area have a negative top (their
+/// pixels clip in the rasterizer); rows below the placed height are
+/// still returned (the caller decides whether they are visible).
+/// Pure — the unit tests pin the arithmetic, including scrolling.
+pub fn menu_row_rect(
+    rect: Rectangle<i32, Logical>,
+    items: &[MenuItem],
+    scroll_offset: i32,
+    index: usize,
+) -> Option<Rectangle<i32, Logical>> {
+    if index >= items.len() {
+        return None;
+    }
+    let mut y = MENU_PADDING - scroll_offset;
+    for item in items.iter().take(index) {
+        y += if item.separator {
+            MENU_SEPARATOR_HEIGHT
+        } else {
+            MENU_ROW_HEIGHT
+        };
+    }
+    let height = if items[index].separator {
+        MENU_SEPARATOR_HEIGHT
+    } else {
+        MENU_ROW_HEIGHT
+    };
+    Some(Rectangle::new(
+        Point::from((rect.loc.x + MENU_PADDING, rect.loc.y + y)),
+        Size::from((rect.size.w - 2 * MENU_PADDING, height)),
+    ))
+}
+
+/// The zone of a point inside a placed menu rect: which row (or
+/// divider, or submenu arrow), or `Outside` for the padding strip.
+/// `None` when the point is outside the rect entirely. The scroll
+/// offset shifts the rows, so a scrolled menu hit-tests its visible
+/// rows — a point over a row that has scrolled out of view hits the
+/// row now under the pointer, not the one that used to be there.
+/// Pure — the unit tests pin every branch.
+pub fn menu_zone_for_rect(
+    rect: Rectangle<i32, Logical>,
+    items: &[MenuItem],
+    scroll_offset: i32,
+    location: Point<i32, Logical>,
+) -> Option<MenuZone> {
+    if !rect.contains(location) {
+        return None;
+    }
+    let mut y = MENU_PADDING - scroll_offset;
+    for (i, item) in items.iter().enumerate() {
+        let height = if item.separator {
+            MENU_SEPARATOR_HEIGHT
+        } else {
+            MENU_ROW_HEIGHT
+        };
+        let row_top = rect.loc.y + y;
+        let row_bottom = row_top + height;
+        if location.y >= row_top && location.y < row_bottom {
+            if item.separator {
+                return Some(MenuZone::Separator);
+            }
+            // The submenu arrow is the rightmost 24px of the row
+            // (the glyph itself is right-aligned at W-14).
+            if item.submenu.is_some() && location.x >= rect.loc.x + rect.size.w - MENU_PADDING - 24
+            {
+                return Some(MenuZone::SubmenuArrow(i));
+            }
+            return Some(MenuZone::Row(i));
+        }
+        y += height;
+    }
+    Some(MenuZone::Outside)
+}
+
+/// The placed rect for a submenu: to the right of its parent row
+/// by default, flipped to the parent's left when it would run past
+/// the right edge, clamped vertically to the output, and capped at
+/// 70% of the output height (the same cap as `place_menu`).
+/// `row_y` is the row's top in output coordinates (see
+/// `menu_row_rect`). Pure — the unit tests pin every branch.
+pub fn place_submenu(
+    parent_rect: Rectangle<i32, Logical>,
+    row_y: i32,
+    width: i32,
+    content_height: i32,
+    output_size: Size<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let max_height = (output_size.h as f64 * MENU_MAX_HEIGHT_FRACTION).floor() as i32;
+    let height = content_height.min(max_height).max(0);
+    let mut left = parent_rect.loc.x + parent_rect.size.w;
+    if left + width > output_size.w {
+        left = parent_rect.loc.x - width;
+    }
+    if left < 0 {
+        left = 0;
+    }
+    let mut top = row_y;
+    if top + height > output_size.h {
+        top = output_size.h - height;
+    }
+    if top < 0 {
+        top = 0;
+    }
+    Rectangle::new(Point::from((left, top)), Size::from((width, height)))
+}
+
+/// The scroll offset that keeps `index` fully visible inside a
+/// placed menu of `height`: unchanged when the row is already
+/// visible, moved to the row's top when it is above the viewport,
+/// or to the row's bottom when it is below it. Pure.
+pub fn scroll_offset_for_row(
+    items: &[MenuItem],
+    scroll_offset: i32,
+    placed_height: i32,
+    index: usize,
+) -> i32 {
+    let Some(row) = menu_row_rect(
+        // The width is a dummy: only the row's y is used, and the
+        // width must be at least the padding so the rect builds
+        // (width 0 would go negative: `w - 2 * MENU_PADDING`).
+        Rectangle::new(
+            Point::from((0, 0)),
+            Size::from((2 * MENU_PADDING, placed_height)),
+        ),
+        items,
+        scroll_offset,
+        index,
+    ) else {
+        return scroll_offset;
+    };
+    let top = MENU_PADDING;
+    let bottom = placed_height - MENU_PADDING;
+    if row.loc.y < top {
+        scroll_offset + (row.loc.y - top)
+    } else if row.loc.y + row.size.h > bottom {
+        scroll_offset + (row.loc.y + row.size.h - bottom)
+    } else {
+        scroll_offset
+    }
+    .max(0)
+}
+
+/// The raster-cache key for one level of the open menu chain: the
+/// menu id itself for the top level, `"{menu_id}~{depth}"` for a
+/// submenu at `depth` (1-based). One buffer per level — the levels
+/// rasterize independently (each level's key covers its own items /
+/// hover / pressed / scroll), so a hover move in one level never
+/// re-rasterizes another.
+pub fn menu_level_cache_key(menu_id: &str, depth: usize) -> String {
+    if depth == 0 {
+        menu_id.to_string()
+    } else {
+        format!("{menu_id}~{depth}")
+    }
+}
+
 /// Everything the menu's pixels depend on (M2). The buffer is
 /// re-rasterized only when the key changes — a hover move
 /// re-rasterizes (the hover fill moves), the same cost profile as
 /// the frame cache (re-rasterized on state change, not per frame).
-/// The submenu chain is NOT in the key: M2 never renders it (the
-/// chain is always `None` — M3 extends the render to walk it, and
-/// M3 must add it to the key then). `pressed` renders identically
-/// to hover in M2 (the same violet fill — no distinct pressed
-/// visual in the manifest), but it is in the key so a future
-/// pressed visual cannot go stale, at the cost of one
-/// re-rasterization on press/release.
+/// Each open chain level has its OWN buffer and key (see
+/// `menu_level_cache_key`): the chain is not in the key, because a
+/// level's pixels never depend on another level's state. `pressed`
+/// renders identically to hover in M2 (the same violet fill — no
+/// distinct pressed visual in the manifest), but it is in the key so
+/// a future pressed visual cannot go stale, at the cost of one
+/// re-rasterization on press/release. `scroll_offset` is in the key
+/// (M3): scrolling re-rasterizes the level from its new offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuKey {
     pub menu_id: String,
@@ -540,6 +1409,7 @@ pub struct MenuKey {
     pub scale: i32,
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
+    pub scroll_offset: i32,
 }
 
 /// One cached rasterized menu, keyed by [`MenuKey`], stored in
@@ -716,11 +1586,12 @@ fn fill_rounded_rect(
 /// surface is a rounded-rect fill of the dark surface with the 1px
 /// edge ring (the outer coverage minus the inner coverage, blended
 /// white at 0x14 — the same hairline as the frame's ring, smoothed
-/// over the AA edge); then the rows, top to bottom, from scroll
-/// offset 0 (M2 renders rows from the top — M3 adds the scroll
-/// offset, so a menu taller than its placed height is cut at the
-/// bottom edge). `hover` is the highlighted row (M3); `pressed`
-/// renders the same violet fill as hover in M2.
+/// over the AA edge); then the rows, top to bottom, from
+/// `scroll_offset` (M3: a menu taller than its placed height
+/// scrolls — rows above the offset are clipped by the pixel
+/// bounds checks, rows below the placed height are cut).
+/// `hover` is the highlighted row (M3); `pressed` renders the same
+/// violet fill as hover in M2.
 fn rasterize_menu(
     items: &[MenuItem],
     size: Size<i32, Logical>,
@@ -728,6 +1599,7 @@ fn rasterize_menu(
     text: &MenuText,
     hover: Option<usize>,
     pressed: Option<usize>,
+    scroll_offset: i32,
 ) -> Vec<u8> {
     let s = scale as f32;
     let buf_w = size.w * scale;
@@ -789,7 +1661,7 @@ fn rasterize_menu(
         }
     }
 
-    // --- The rows, top to bottom (scroll offset 0 in M2) ---
+    // --- The rows, top to bottom (from the scroll offset, M3) ---
     // Row layout (from `v2/rn/renderer/context-menu.js`, the wire
     // format's source): row height 28, radius 6, paddingLeft/Right
     // = labelPadX (10). The icon/checkmark lives in a 20px slot
@@ -799,7 +1671,7 @@ fn rasterize_menu(
     // before the arrow: arrow width + 6 gap); the label is
     // truncated with "…" to fit. Slot precedence: checked wins
     // over icon.
-    let mut row_y = MENU_PADDING;
+    let mut row_y = MENU_PADDING - scroll_offset;
     for (i, item) in items.iter().enumerate() {
         if row_y >= size.h - MENU_PADDING {
             break; // no more rows fit in the content area (M3 scrolls)
@@ -961,28 +1833,36 @@ fn resolved_menu(state: &GenesisState, open: &OpenMenu) -> Option<(Vec<MenuItem>
         .map(|menu| (menu.items.clone(), menu.clamped_width()))
 }
 
-/// Build (or reuse from the cache) the open menu's element, or
+/// Build (or reuse from the cache) one chain level's element, or
 /// `None` when the buffer import fails — the caller keeps rendering
 /// without the menu that frame and retries next frame. Mirrors
-/// `frame_element` in `frame.rs`.
+/// `frame_element` in `frame.rs`. The level carries its cache key,
+/// items, rect, and live hover / pressed / scroll state (see
+/// `menu_level_cache_key`).
 fn menu_element(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
-    open: &OpenMenu,
-    items: &[MenuItem],
-    rect: Rectangle<i32, Logical>,
+    level: &MenuLevel,
+    menu_id: &str,
     scale: i32,
 ) -> Option<MenuElement> {
+    let cache_key = level.cache_key.as_str();
+    let items = level.items.as_slice();
+    let rect = level.rect;
+    let hover = level.hover;
+    let pressed = level.pressed;
+    let scroll_offset = level.scroll_offset;
     let key = MenuKey {
-        menu_id: open.menu_id.clone(),
+        menu_id: menu_id.to_string(),
         items: items.to_vec(),
         width: rect.size.w,
         height: rect.size.h,
         scale,
-        hover: open.hover,
-        pressed: open.pressed,
+        hover,
+        pressed,
+        scroll_offset,
     };
-    let buffer = match state.menu_buffers.get(&open.menu_id) {
+    let buffer = match state.menu_buffers.get(cache_key) {
         Some(cached) if cached.key == key => cached.buffer.clone(),
         _ => {
             let pixels = rasterize_menu(
@@ -990,8 +1870,9 @@ fn menu_element(
                 rect.size,
                 scale,
                 &state.menu_text,
-                open.hover,
-                open.pressed,
+                hover,
+                pressed,
+                scroll_offset,
             );
             let buffer = MemoryRenderBuffer::from_slice(
                 &pixels,
@@ -1002,7 +1883,7 @@ fn menu_element(
                 Some(menu_opaque_regions(rect.size, scale)),
             );
             state.menu_buffers.insert(
-                open.menu_id.clone(),
+                cache_key.to_string(),
                 CachedMenuBuffer {
                     buffer: buffer.clone(),
                     key,
@@ -1028,15 +1909,16 @@ fn menu_element(
     .map(MenuElement::new)
 }
 
-/// Insert the open menu's element at the FRONT of the scene's
+/// Insert the open menu chain's elements at the FRONT of the scene's
 /// element list — first in the list is topmost (see `frame.rs`'s
 /// doc on the frame insertion), so the menu sits above every scene
-/// element. Called from both backends' collect functions, after
-/// `insert_frame_elements` (the menu is above the frames). No menu
-/// renders when locked (the lock screen is topmost), when no menu
-/// is open, when the registered menu is gone, or when the placed
-/// rect is degenerate. The cache is pruned to the open menu's id,
-/// so it holds at most one buffer.
+/// element, and each submenu sits above its parent. Called from both
+/// backends' collect functions, after `insert_frame_elements` (the
+/// menu is above the frames). No menu renders when locked (the lock
+/// screen is topmost), when no menu is open, when the registered
+/// menu is gone, or when the placed rect is degenerate. The cache is
+/// pruned to the open chain's keys, so it holds at most one buffer
+/// per open level.
 pub fn insert_menu_elements<E>(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
@@ -1052,25 +1934,29 @@ where
     if state.is_locked() {
         return elements;
     }
-    let Some((items, width)) = resolved_menu(state, &open) else {
-        return elements;
-    };
-    state.menu_buffers.retain(|id, _| id == &open.menu_id);
-    let content_height = menu_content_height(&items);
-    let rect = place_menu(
-        Point::from((open.x, open.y)),
-        width,
-        content_height,
-        state.output_size,
-    );
-    if rect.size.w <= 0 || rect.size.h <= 0 {
+    let levels = menu_levels(state, &open);
+    if levels.is_empty() {
         return elements;
     }
-    let Some(element) = menu_element(state, renderer, &open, &items, rect, scale) else {
-        return elements;
-    };
-    let mut out = Vec::with_capacity(elements.len() + 1);
-    out.push(E::from(element));
+    let keys: Vec<String> = levels.iter().map(|level| level.cache_key.clone()).collect();
+    state
+        .menu_buffers
+        .retain(|id, _| keys.iter().any(|key| key == id));
+    let mut menu_elements = Vec::with_capacity(levels.len());
+    for level in &levels {
+        if level.rect.size.w <= 0 || level.rect.size.h <= 0 {
+            continue;
+        }
+        let Some(element) = menu_element(state, renderer, level, &open.menu_id, scale) else {
+            continue;
+        };
+        menu_elements.push(E::from(element));
+    }
+    // The list is front-to-back: the deepest submenu is drawn last
+    // (topmost), so it goes first — the levels are top-first, the
+    // elements go in reverse.
+    let mut out = Vec::with_capacity(elements.len() + menu_elements.len());
+    out.extend(menu_elements.into_iter().rev());
     out.extend(elements);
     out
 }
@@ -1234,9 +2120,28 @@ mod tests {
         height: i32,
         hover: Option<usize>,
     ) -> (Vec<u8>, i32, i32) {
+        menu_pixels_scrolled(items, width, height, hover, 0)
+    }
+
+    /// The scrolled variant: `scroll_offset` shifts the rows (M3).
+    fn menu_pixels_scrolled(
+        items: &[MenuItem],
+        width: i32,
+        height: i32,
+        hover: Option<usize>,
+        scroll_offset: i32,
+    ) -> (Vec<u8>, i32, i32) {
         let text = MenuText::load();
         assert!(text.available(), "bundled DejaVuSans failed to parse");
-        let pixels = rasterize_menu(items, Size::from((width, height)), 1, &text, hover, None);
+        let pixels = rasterize_menu(
+            items,
+            Size::from((width, height)),
+            1,
+            &text,
+            hover,
+            None,
+            scroll_offset,
+        );
         (pixels, width, height)
     }
 
@@ -1402,6 +2307,7 @@ mod tests {
             scale: 1,
             hover: None,
             pressed: None,
+            scroll_offset: 0,
         };
         assert_eq!(key, key.clone());
         let mut hovered = key.clone();
@@ -1410,6 +2316,9 @@ mod tests {
         let mut pressed = key.clone();
         pressed.pressed = Some(0);
         assert_ne!(key, pressed);
+        let mut scrolled = key.clone();
+        scrolled.scroll_offset = 28;
+        assert_ne!(key, scrolled);
     }
 
     #[test]
@@ -1427,5 +2336,487 @@ mod tests {
         // The first row still has its label.
         let surface = [0x37, 0x29, 0x1F, 255];
         assert!(count_not(&pixels, w, 14, 4, 60, 32, surface) > 0);
+    }
+
+    // --- M3: input + dispatch ---
+
+    /// A divider row (no id, no label).
+    fn separator() -> MenuItem {
+        MenuItem {
+            id: String::new(),
+            label: String::new(),
+            icon: None,
+            shortcut: None,
+            checked: false,
+            disabled: false,
+            separator: true,
+            submenu: None,
+        }
+    }
+
+    /// A live `GenesisState` for the state-machine tests: a real
+    /// in-process Wayland display (never listened on) + the
+    /// 1280x800 output the checks use. The grabs are NOT involved —
+    /// the machine functions take `&mut GenesisState` only, so the
+    /// tests prove the dispatch itself; the grab adapters are
+    /// covered by the capture-check C8 end-to-end case.
+    fn test_state() -> GenesisState {
+        use smithay::reexports::wayland_server::Display;
+        let display = Display::<GenesisState>::new().expect("wayland display");
+        let dh = display.handle();
+        GenesisState::new(dh, Size::from((1280, 800)))
+    }
+
+    fn test_session() -> SessionId {
+        SessionId("runtime:123".to_string())
+    }
+
+    /// Register the C6 menu (Open / Save / separator / Export ▸ /
+    /// Quit) and open it at (100, 100). Geometry: 220 wide, 129
+    /// tall, rect (100,100)-(320,229); rows Open 104..132, Save
+    /// 132..160, separator 160..169, Export 169..197, Quit
+    /// 197..225.
+    fn open_test_menu(state: &mut GenesisState) {
+        let mut export = item("export");
+        export.submenu = Some(vec![item("pdf"), item("png")]);
+        let menu = Menu {
+            id: "file".to_string(),
+            title: "File".to_string(),
+            items: vec![
+                item("open"),
+                item("save"),
+                separator(),
+                export,
+                item("quit"),
+            ],
+            width: None,
+        };
+        state.register_menu(&test_session(), menu);
+        state
+            .open_menu_by_id(&test_session(), "file", 100, 100)
+            .unwrap();
+    }
+
+    /// The `menu-picked` / `menu-dismissed` events queued so far,
+    /// parsed as JSON values.
+    fn queued_events(state: &GenesisState) -> Vec<serde_json::Value> {
+        state
+            .pending_bridge_events
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn picked_item(events: &[serde_json::Value]) -> Option<String> {
+        events
+            .iter()
+            .find(|event| event["event"] == "menu-picked")
+            .map(|event| event["item"].as_str().unwrap().to_string())
+    }
+
+    fn dismissed_menu(events: &[serde_json::Value]) -> Option<String> {
+        events
+            .iter()
+            .find(|event| event["event"] == "menu-dismissed")
+            .map(|event| event["menu"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn menu_zone_maps_rows_separator_arrow_and_outside() {
+        let rect = Rectangle::new(Point::from((100, 100)), Size::from((220, 129)));
+        let items = vec![
+            item("open"),
+            item("save"),
+            separator(),
+            {
+                let mut export = item("export");
+                export.submenu = Some(vec![item("pdf")]);
+                export
+            },
+            item("quit"),
+        ];
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 0, Point::from((200, 118))),
+            Some(MenuZone::Row(0))
+        );
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 0, Point::from((200, 146))),
+            Some(MenuZone::Row(1))
+        );
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 0, Point::from((200, 164))),
+            Some(MenuZone::Separator)
+        );
+        // The submenu arrow is the rightmost 24px of the row.
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 0, Point::from((300, 183))),
+            Some(MenuZone::SubmenuArrow(3))
+        );
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 0, Point::from((200, 183))),
+            Some(MenuZone::Row(3))
+        );
+        // The padding strip: inside the rect, on no row.
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 0, Point::from((200, 102))),
+            Some(MenuZone::Outside)
+        );
+        // Outside the rect entirely.
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 0, Point::from((50, 118))),
+            None
+        );
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 0, Point::from((200, 300))),
+            None
+        );
+    }
+
+    #[test]
+    fn menu_zone_follows_the_scroll_offset() {
+        let rect = Rectangle::new(Point::from((100, 100)), Size::from((220, 101)));
+        let mut items = Vec::new();
+        for i in 0..10 {
+            items.push(item(&format!("item{i}")));
+        }
+        // No scroll: (200,118) is row 0 (104..132).
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 0, Point::from((200, 118))),
+            Some(MenuZone::Row(0))
+        );
+        // Scrolled one row (28px): row 0 is 76..104, row 1 is
+        // 104..132 — the same point now hits row 1.
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 28, Point::from((200, 118))),
+            Some(MenuZone::Row(1))
+        );
+        // The partially visible row 0 still hits at its visible
+        // part: scrolled to 76..104, the rect clips it to 100..104.
+        assert_eq!(
+            menu_zone_for_rect(rect, &items, 28, Point::from((200, 102))),
+            Some(MenuZone::Row(0))
+        );
+    }
+
+    #[test]
+    fn place_submenu_opens_right_flips_left_and_clamps() {
+        let output = Size::from((1280, 800));
+        let parent = Rectangle::new(Point::from((100, 100)), Size::from((220, 129)));
+        // Default: right of the parent, aligned to the row's top.
+        assert_eq!(
+            place_submenu(parent, 169, 220, 64, output),
+            Rectangle::new(Point::from((320, 169)), Size::from((220, 64)))
+        );
+        // Past the right edge: flipped to the parent's left.
+        let right = Rectangle::new(Point::from((1060, 100)), Size::from((220, 129)));
+        assert_eq!(
+            place_submenu(right, 169, 220, 64, output),
+            Rectangle::new(Point::from((840, 169)), Size::from((220, 64)))
+        );
+        // Too tall for the row's position: clamped to the bottom.
+        assert_eq!(
+            place_submenu(parent, 750, 220, 200, output),
+            Rectangle::new(Point::from((320, 600)), Size::from((220, 200)))
+        );
+        // Max height: 70% of the output.
+        assert_eq!(
+            place_submenu(parent, 100, 220, 700, output),
+            Rectangle::new(Point::from((320, 100)), Size::from((220, 560)))
+        );
+    }
+
+    #[test]
+    fn scroll_offset_for_row_keeps_the_row_visible() {
+        let mut items = Vec::new();
+        for i in 0..10 {
+            items.push(item(&format!("item{i}")));
+        }
+        // Row 0 is visible at offset 0.
+        assert_eq!(scroll_offset_for_row(&items, 0, 101, 0), 0);
+        // Row 9 (top 256, bottom 284) needs offset 187 to fit in
+        // the 101px viewport (content area 4..97).
+        assert_eq!(scroll_offset_for_row(&items, 0, 101, 9), 187);
+        // Back to row 0 from 187: the offset returns to 0.
+        assert_eq!(scroll_offset_for_row(&items, 187, 101, 0), 0);
+        // A visible middle row does not move the offset.
+        assert_eq!(scroll_offset_for_row(&items, 187, 101, 8), 187);
+    }
+
+    #[test]
+    fn menu_pointer_pick_dispatches_the_right_item() {
+        let mut state = test_state();
+        open_test_menu(&mut state);
+        state.menu_pointer_motion(Point::from((200.0, 146.0)));
+        assert_eq!(state.open_menu.as_ref().unwrap().hover, Some(1));
+        assert!(state.menu_pointer_press(Point::from((200.0, 146.0))));
+        assert!(state.open_menu.is_none());
+        let events = queued_events(&state);
+        assert_eq!(picked_item(&events).as_deref(), Some("save"));
+        assert_eq!(dismissed_menu(&events), None);
+    }
+
+    #[test]
+    fn menu_click_away_dismisses_without_a_pick() {
+        let mut state = test_state();
+        open_test_menu(&mut state);
+        state.menu_pointer_motion(Point::from((200.0, 146.0)));
+        assert!(state.menu_pointer_press(Point::from((600.0, 600.0))));
+        assert!(state.open_menu.is_none());
+        let events = queued_events(&state);
+        assert_eq!(picked_item(&events), None);
+        assert_eq!(dismissed_menu(&events).as_deref(), Some("file"));
+    }
+
+    #[test]
+    fn menu_press_on_a_divider_or_disabled_row_does_nothing() {
+        let mut state = test_state();
+        open_test_menu(&mut state);
+        // The separator row: no pick, no dismiss, still open.
+        assert!(!state.menu_pointer_press(Point::from((200.0, 164.0))));
+        assert!(state.open_menu.is_some());
+        assert!(queued_events(&state).is_empty());
+        // A disabled row: same.
+        let mut disabled = item("save");
+        disabled.disabled = true;
+        let menu = Menu {
+            id: "edit".to_string(),
+            title: "Edit".to_string(),
+            items: vec![item("cut"), disabled],
+            width: None,
+        };
+        state.register_menu(&test_session(), menu);
+        state
+            .open_menu_by_id(&test_session(), "edit", 100, 100)
+            .unwrap();
+        assert!(!state.menu_pointer_press(Point::from((200.0, 146.0))));
+        assert!(state.open_menu.is_some());
+        assert!(queued_events(&state).is_empty());
+    }
+
+    #[test]
+    fn menu_keyboard_nav_picks_and_esc_dismisses() {
+        use smithay::input::keyboard::Keysym;
+        let mut state = test_state();
+        open_test_menu(&mut state);
+        assert!(state.menu_key(Keysym::Down));
+        assert_eq!(state.open_menu.as_ref().unwrap().hover, Some(0));
+        assert!(state.menu_key(Keysym::Down));
+        assert_eq!(state.open_menu.as_ref().unwrap().hover, Some(1));
+        assert!(state.menu_key(Keysym::Return));
+        assert!(state.open_menu.is_none());
+        assert_eq!(picked_item(&queued_events(&state)).as_deref(), Some("save"));
+        // Reopen: Esc dismisses without a pick.
+        open_test_menu(&mut state);
+        assert!(state.menu_key(Keysym::Escape));
+        assert!(state.open_menu.is_none());
+        let events = queued_events(&state);
+        assert_eq!(dismissed_menu(&events).as_deref(), Some("file"));
+        // Only one pick in the whole run (the Esc path picked nothing).
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "menu-picked")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn menu_keyboard_skips_disabled_and_separator_rows() {
+        use smithay::input::keyboard::Keysym;
+        let mut state = test_state();
+        let mut disabled = item("save");
+        disabled.disabled = true;
+        let menu = Menu {
+            id: "edit".to_string(),
+            title: "Edit".to_string(),
+            items: vec![item("cut"), disabled, separator(), item("quit")],
+            width: None,
+        };
+        state.register_menu(&test_session(), menu);
+        state
+            .open_menu_by_id(&test_session(), "edit", 100, 100)
+            .unwrap();
+        assert!(state.menu_key(Keysym::Down));
+        assert_eq!(state.open_menu.as_ref().unwrap().hover, Some(0));
+        // Down skips the disabled row and the separator: lands on Quit.
+        assert!(state.menu_key(Keysym::Down));
+        assert_eq!(state.open_menu.as_ref().unwrap().hover, Some(3));
+        // Down wraps to the first enabled row.
+        assert!(state.menu_key(Keysym::Down));
+        assert_eq!(state.open_menu.as_ref().unwrap().hover, Some(0));
+        // Up from the first row wraps to the last enabled row.
+        assert!(state.menu_key(Keysym::Up));
+        assert_eq!(state.open_menu.as_ref().unwrap().hover, Some(3));
+        // Tab dismisses like Esc.
+        assert!(state.menu_key(Keysym::Tab));
+        assert!(state.open_menu.is_none());
+        assert_eq!(
+            dismissed_menu(&queued_events(&state)).as_deref(),
+            Some("edit")
+        );
+    }
+
+    #[test]
+    fn menu_submenu_opens_on_hover_delay_and_picks() {
+        use smithay::input::keyboard::Keysym;
+        use std::time::Duration;
+        let mut state = test_state();
+        open_test_menu(&mut state);
+        // Hover the Export row (arrow zone): the timer arms.
+        state.menu_pointer_motion(Point::from((300.0, 183.0)));
+        assert_eq!(state.open_menu.as_ref().unwrap().hover, Some(3));
+        assert!(
+            state
+                .open_menu
+                .as_ref()
+                .unwrap()
+                .submenu_hover
+                .map(|(row, _)| row)
+                == Some(3)
+        );
+        // Before the delay: nothing opens.
+        assert!(!state.poll_menu_hover());
+        assert!(state.open_menu.as_ref().unwrap().submenu.is_none());
+        // After the delay: the submenu opens, right of the parent.
+        state.open_menu.as_mut().unwrap().submenu_hover =
+            Some((3, Instant::now() - Duration::from_millis(500)));
+        assert!(state.poll_menu_hover());
+        let open = state.open_menu.as_ref().unwrap();
+        assert!(open.submenu.is_some());
+        let levels = state.open_menu_levels();
+        assert_eq!(levels.len(), 2);
+        assert_eq!(
+            levels[1].rect,
+            Rectangle::new(Point::from((320, 169)), Size::from((220, 64)))
+        );
+        // Hover + pick inside the submenu: PDF.
+        state.menu_pointer_motion(Point::from((400.0, 187.0)));
+        assert_eq!(
+            state
+                .open_menu
+                .as_ref()
+                .unwrap()
+                .submenu
+                .as_ref()
+                .unwrap()
+                .hover,
+            Some(0)
+        );
+        assert!(state.menu_pointer_press(Point::from((400.0, 187.0))));
+        assert_eq!(picked_item(&queued_events(&state)).as_deref(), Some("pdf"));
+        // The keyboard path, from a fresh open: Down to Export,
+        // Enter opens the submenu with PDF highlighted, Enter picks.
+        open_test_menu(&mut state);
+        for _ in 0..3 {
+            assert!(state.menu_key(Keysym::Down));
+        }
+        assert_eq!(state.open_menu.as_ref().unwrap().hover, Some(3));
+        assert!(state.menu_key(Keysym::Return));
+        assert_eq!(state.open_menu_levels().len(), 2);
+        assert_eq!(
+            state
+                .open_menu
+                .as_ref()
+                .unwrap()
+                .submenu
+                .as_ref()
+                .unwrap()
+                .hover,
+            Some(0)
+        );
+        assert!(state.menu_key(Keysym::Return));
+        assert_eq!(picked_item(&queued_events(&state)).as_deref(), Some("pdf"));
+    }
+
+    #[test]
+    fn menu_submenu_press_opens_immediately_without_a_pick() {
+        let mut state = test_state();
+        open_test_menu(&mut state);
+        state.menu_pointer_motion(Point::from((300.0, 183.0)));
+        assert!(!state.menu_pointer_press(Point::from((300.0, 183.0))));
+        assert!(state.open_menu.is_some());
+        assert!(state.open_menu.as_ref().unwrap().submenu.is_some());
+        assert!(queued_events(&state).is_empty());
+    }
+
+    #[test]
+    fn menu_pointer_leaving_the_row_closes_the_submenu() {
+        use std::time::Duration;
+        let mut state = test_state();
+        open_test_menu(&mut state);
+        state.open_menu.as_mut().unwrap().submenu_hover =
+            Some((3, Instant::now() - Duration::from_millis(500)));
+        state.menu_pointer_motion(Point::from((300.0, 183.0)));
+        assert!(state.poll_menu_hover());
+        assert_eq!(state.open_menu_levels().len(), 2);
+        // Move back to the parent, onto the Save row: the submenu
+        // closes (it belongs to Export).
+        state.menu_pointer_motion(Point::from((200.0, 146.0)));
+        assert_eq!(state.open_menu_levels().len(), 1);
+        assert!(state.open_menu.is_some());
+    }
+
+    #[test]
+    fn menu_scroll_moves_rows_and_clamps() {
+        let mut state = test_state();
+        let mut items = Vec::new();
+        for i in 0..30 {
+            items.push(item(&format!("item{i}")));
+        }
+        let menu = Menu {
+            id: "long".to_string(),
+            title: "Long".to_string(),
+            items,
+            width: None,
+        };
+        state.register_menu(&test_session(), menu);
+        state
+            .open_menu_by_id(&test_session(), "long", 100, 100)
+            .unwrap();
+        // Content 848px, placed 560px (70% of 800): max scroll 288.
+        assert_eq!(state.open_menu.as_ref().unwrap().scroll_offset, 0);
+        state.menu_pointer_axis(Point::from((200.0, 150.0)), 1.0);
+        assert_eq!(state.open_menu.as_ref().unwrap().scroll_offset, 28);
+        state.menu_pointer_axis(Point::from((200.0, 150.0)), 1.0);
+        assert_eq!(state.open_menu.as_ref().unwrap().scroll_offset, 56);
+        // The same point now hits row 2 (rows shifted up two rows).
+        let levels = state.open_menu_levels();
+        assert_eq!(
+            menu_zone_for_rect(
+                levels[0].rect,
+                &levels[0].items,
+                levels[0].scroll_offset,
+                Point::from((200, 118))
+            ),
+            Some(MenuZone::Row(2))
+        );
+        // Scrolling past the end clamps at 288.
+        state.menu_pointer_axis(Point::from((200.0, 150.0)), 100.0);
+        assert_eq!(state.open_menu.as_ref().unwrap().scroll_offset, 288);
+        // Scrolling back past the top clamps at 0.
+        state.menu_pointer_axis(Point::from((200.0, 150.0)), -100.0);
+        assert_eq!(state.open_menu.as_ref().unwrap().scroll_offset, 0);
+    }
+
+    #[test]
+    fn menu_raster_scrolls_rows() {
+        let mut items = Vec::new();
+        for i in 0..10 {
+            items.push(item(&format!("item{i}")));
+        }
+        let surface = [0x37, 0x29, 0x1F, 255];
+        // Unscrolled: labels in the content area.
+        let (pixels, w, _) = menu_pixels(&items, 220, 101, None);
+        assert!(count_not(&pixels, w, 14, 4, 200, 97, surface) > 0);
+        // Scrolled past every row (288px): the content area is
+        // pure surface — the rows scrolled out, nothing drew over it.
+        let (pixels, w, _) = menu_pixels_scrolled(&items, 220, 101, None, 288);
+        assert_eq!(count_not(&pixels, w, 14, 4, 200, 97, surface), 0);
+        // Scrolled exactly one row (28px): the label that was in
+        // row 1's band is now in row 0's band — same count, moved up.
+        let (scrolled, w, _) = menu_pixels_scrolled(&items, 220, 101, None, 28);
+        let top_band = count_not(&scrolled, w, 14, 4, 200, 32, surface);
+        assert!(top_band > 0, "no label pixels in the top band after scroll");
     }
 }

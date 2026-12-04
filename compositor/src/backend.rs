@@ -454,6 +454,11 @@ pub fn run(
         // is logged once (the parent compositor owns DPMS); the state
         // still tracks idle/wake so the markers stay truthful.
         state.pump_idle_timers();
+        // Menus (M3): open any submenu whose 300 ms hover delay has
+        // elapsed. The nested loop ticks every 2 ms, so the poll is
+        // the timer — no wakeup source is needed here (the DRM
+        // backend arms a one-shot timer instead — see `drm.rs`).
+        state.poll_menu_hover();
         match state.poll_idle() {
             Some(false) => {
                 diag!("idle: display would power off (nested mode: DPMS is a no-op)")
