@@ -78,7 +78,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::server::{
 use crate::{
     adoption::Adoption,
     cursor::{build_default_cursor_buffer, effective_shape, CursorTheme},
-    display::{DisplayMode, DisplaySide, RememberedDisplay},
+    display::{DisplayMode, DisplaySide, OutputDisplay, RememberedDisplay},
     drm::DrmRenderer,
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
     frame::{CachedFrameBuffer, CachedShadowBuffer, FrameButton},
@@ -239,6 +239,13 @@ pub struct GenesisState {
     /// connector name, recorded when a secondary output is released
     /// and consulted when one is claimed (see `display.rs`).
     pub display_memory: HashMap<String, RememberedDisplay>,
+    /// Per-output display info (P5): connector, current mode, and
+    /// every reported mode per wl output name — the state-side copy
+    /// the bridge `display-output` / `display-status` ops read (see
+    /// `display.rs`). Populated by the standalone backend at claim,
+    /// pruned on release, updated on re-modeset (see `drm.rs`).
+    /// Empty in nested mode (no DRM output is ever claimed there).
+    pub output_display: HashMap<String, OutputDisplay>,
     /// The output size in logical pixels (== physical at scale 1).
     pub output_size: Size<i32, Logical>,
     /// The integer output scale (1 in nested mode; `--scale` standalone).
@@ -925,6 +932,7 @@ impl GenesisState {
             display_mode: DisplayMode::default(),
             display_mode_dirty: false,
             display_memory: HashMap::new(),
+            output_display: HashMap::new(),
             output_size,
             output_scale,
             output_transform,

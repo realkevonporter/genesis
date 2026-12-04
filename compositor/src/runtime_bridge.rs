@@ -239,6 +239,12 @@ struct BridgeRequest {
     /// The extend side, for `display-mode` only (`"left"` /
     /// `"right"`; defaults to `"right"`).
     side: Option<String>,
+    /// The output name, for `display-output` only (`"SEVYN-2"`).
+    output: Option<String>,
+    /// The mode width, for `display-output` only.
+    w: Option<u16>,
+    /// The mode height, for `display-output` only.
+    h: Option<u16>,
 }
 
 /// One output in a `display-status` reply.
@@ -250,6 +256,26 @@ struct DisplayStatusOutput {
     w: i32,
     h: i32,
     primary: bool,
+    /// The mode width in effect (physical pixels).
+    mode_w: u16,
+    /// The mode height in effect (physical pixels).
+    mode_h: u16,
+    /// The mode refresh rate in effect (Hz).
+    refresh: u32,
+    /// The integer output scale in effect (read-only in P5).
+    scale: i32,
+    /// Every mode the output reports (empty in nested mode — no
+    /// DRM output is claimed there, so there is no mode list).
+    modes: Vec<DisplayStatusMode>,
+}
+
+/// One reported mode in a `display-status` reply.
+#[derive(Debug, Serialize)]
+struct DisplayStatusMode {
+    w: u16,
+    h: u16,
+    refresh: u32,
+    preferred: bool,
 }
 
 /// One bridge response (one JSON object per line).
@@ -278,6 +304,10 @@ struct BridgeResponse {
     /// only (`"mirror"` / `"extend"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<String>,
+    /// The extend side, for `display-status` only (`"left"` /
+    /// `"right"`; absent in mirror mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    side: Option<String>,
     /// The outputs, for `display-status` only: name, space
     /// geometry, and which is primary.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -297,6 +327,7 @@ impl BridgeResponse {
             path: None,
             locked: None,
             mode: None,
+            side: None,
             outputs: None,
         }
     }
@@ -313,6 +344,7 @@ impl BridgeResponse {
             path: None,
             locked: None,
             mode: None,
+            side: None,
             outputs: None,
         }
     }
@@ -329,6 +361,7 @@ impl BridgeResponse {
             path: None,
             locked: Some(locked),
             mode: None,
+            side: None,
             outputs: None,
         }
     }
@@ -345,14 +378,23 @@ impl BridgeResponse {
             path: Some(path.to_string()),
             locked: None,
             mode: None,
+            side: None,
             outputs: None,
         }
     }
 
-    /// The `display-mode` / `display-status` reply: the mode in
-    /// effect, plus the outputs (status only — the mode switch
-    /// itself carries no output list).
-    fn display_ok(op: &str, mode: &str, outputs: Option<Vec<DisplayStatusOutput>>) -> Self {
+    /// The `display-mode` / `display-status` / `display-output`
+    /// reply: the mode in effect, the extend side (status only —
+    /// the mode switch itself carries no side, and the output op
+    /// reports the arrangement, not a side), plus the outputs
+    /// (status only — the mode switch and the output op carry no
+    /// output list).
+    fn display_ok(
+        op: &str,
+        mode: &str,
+        side: Option<&str>,
+        outputs: Option<Vec<DisplayStatusOutput>>,
+    ) -> Self {
         Self {
             v: BRIDGE_PROTOCOL_VERSION,
             ok: true,
@@ -364,6 +406,7 @@ impl BridgeResponse {
             path: None,
             locked: None,
             mode: Some(mode.to_string()),
+            side: side.map(|s| s.to_string()),
             outputs,
         }
     }
@@ -817,9 +860,72 @@ fn handle_bridge_request(
                 "display-mode",
                 state.display_mode.as_str(),
                 None,
+                None,
+            ))
+        }
+        // Per-output mode (HDMI P5, see `display.rs` + `drm.rs`):
+        // `{"v": 1, "op": "display-output", "output": "SEVYN-2",
+        // "w": 1920, "h": 1080}` sets a secondary output's mode.
+        // The requested size is validated against the connector's
+        // reported modes (the state-side copy the standalone
+        // backend records at claim); the primary is refused — its
+        // mode is fixed at startup ("primary output mode is
+        // fixed"). The mode is recorded in the per-display memory
+        // and the dirty flag is set, so the standalone backend
+        // applies it on its next round: in extend it re-modesets
+        // that output immediately; in mirror it is remembered and
+        // applies when extend is armed (see
+        // `apply_display_mode_change`). The nested backend has no
+        // mode list, so an output it never claimed is refused as
+        // "unknown output".
+        "display-output" => {
+            use crate::display::mode_at_size;
+            let Some(output_name) = request.output.as_deref() else {
+                return Some(BridgeResponse::err("display-output", "malformed request"));
+            };
+            let Some((w, h)) = request.w.zip(request.h) else {
+                return Some(BridgeResponse::err("display-output", "malformed request"));
+            };
+            if w == 0 || h == 0 {
+                return Some(BridgeResponse::err("display-output", "malformed request"));
+            }
+            let Some(entry) = state.output_display.get(output_name) else {
+                return Some(BridgeResponse::err("display-output", "unknown output"));
+            };
+            let is_primary = state
+                .outputs
+                .first()
+                .is_some_and(|primary| primary.name() == output_name);
+            if is_primary {
+                return Some(BridgeResponse::err(
+                    "display-output",
+                    "primary output mode is fixed",
+                ));
+            }
+            if mode_at_size(&entry.modes, w, h).is_none() {
+                return Some(BridgeResponse::err(
+                    "display-output",
+                    "no mode at that size",
+                ));
+            }
+            let connector = entry.connector.clone();
+            let side = state
+                .remembered_display(&connector)
+                .map(|remembered| remembered.side)
+                .or(state.display_mode.side())
+                .unwrap_or(crate::display::DisplaySide::Right);
+            state.remember_display(&connector, side, (w, h));
+            state.display_mode_dirty = true;
+            state.needs_redraw = true;
+            Some(BridgeResponse::display_ok(
+                "display-output",
+                state.display_mode.as_str(),
+                None,
+                None,
             ))
         }
         "display-status" => {
+            let side = state.display_mode.side().map(|s| s.as_str());
             let outputs = state
                 .outputs
                 .iter()
@@ -831,6 +937,33 @@ fn handle_bridge_request(
                             state.output_size,
                         )
                     });
+                    // The mode in effect + the reported modes, from
+                    // the state-side display info the standalone
+                    // backend records at claim. In nested mode (or
+                    // for an output claimed before P5's map existed)
+                    // there is no entry: the geometry is the mode
+                    // size at scale 1, there is no refresh to
+                    // report, and there is no mode list to pick
+                    // from — the UI shows the output read-only.
+                    let (mode_w, mode_h, refresh, modes) =
+                        match state.output_display.get(output.name().as_str()) {
+                            Some(entry) => (
+                                entry.mode.w,
+                                entry.mode.h,
+                                entry.mode.refresh,
+                                entry
+                                    .modes
+                                    .iter()
+                                    .map(|mode| DisplayStatusMode {
+                                        w: mode.w,
+                                        h: mode.h,
+                                        refresh: mode.refresh,
+                                        preferred: mode.preferred,
+                                    })
+                                    .collect(),
+                            ),
+                            None => (geo.size.w as u16, geo.size.h as u16, 0, Vec::new()),
+                        };
                     DisplayStatusOutput {
                         name: output.name(),
                         x: geo.loc.x,
@@ -838,12 +971,18 @@ fn handle_bridge_request(
                         w: geo.size.w,
                         h: geo.size.h,
                         primary: index == 0,
+                        mode_w,
+                        mode_h,
+                        refresh,
+                        scale: state.output_scale,
+                        modes,
                     }
                 })
                 .collect();
             Some(BridgeResponse::display_ok(
                 "display-status",
                 state.display_mode.as_str(),
+                side,
                 Some(outputs),
             ))
         }
@@ -1128,6 +1267,36 @@ mod tests {
         assert!(request.session.is_none());
         assert!(request.menu.is_none());
         assert!(request.items.is_none());
+    }
+
+    #[test]
+    fn display_output_parses_output_and_size() {
+        let request =
+            parse(r#"{"v":1,"op":"display-output","output":"SEVYN-2","w":1920,"h":1080}"#);
+        assert_eq!(request.op, "display-output");
+        assert_eq!(request.output.as_deref(), Some("SEVYN-2"));
+        assert_eq!(request.w, Some(1920));
+        assert_eq!(request.h, Some(1080));
+        assert!(request.mode.is_none());
+        assert!(request.side.is_none());
+    }
+
+    #[test]
+    fn display_status_parses_without_display_fields() {
+        let request = parse(r#"{"v":1,"op":"display-status"}"#);
+        assert_eq!(request.op, "display-status");
+        assert!(request.output.is_none());
+        assert!(request.w.is_none());
+        assert!(request.h.is_none());
+    }
+
+    #[test]
+    fn display_mode_parses_mode_and_side() {
+        let request = parse(r#"{"v":1,"op":"display-mode","mode":"extend","side":"left"}"#);
+        assert_eq!(request.op, "display-mode");
+        assert_eq!(request.mode.as_deref(), Some("extend"));
+        assert_eq!(request.side.as_deref(), Some("left"));
+        assert!(request.output.is_none());
     }
 
     #[test]
