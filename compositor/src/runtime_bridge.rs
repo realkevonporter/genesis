@@ -51,7 +51,17 @@
 //!   `{"ok": true, "op": "lock-status", "locked": <bool>}` — the
 //!   locked-state query every lock consumer (AI, relay, capture)
 //!   asks instead of tracking the protocol itself. It takes no
-//!   session and never engages or releases the lock.
+//!   session and never engages or releases the lock. The supervisor
+//!   recovery (A3) adds `supervisor-unlock` (see `session_lock.rs`):
+//!   `{"v": 1, "op": "supervisor-unlock"}` unlocks a session whose
+//!   lock client died with no live lock surface — the same unlock the
+//!   client itself would have taken. It is honored only from the
+//!   supervisor (the Runtime, pid-bound at launch via `--runtime-pid`):
+//!   without a runtime pid there is no supervisor identity and the op
+//!   is refused outright, and any other peer is refused too
+//!   (fail-closed — an unverified request is never honored). A live
+//!   lock surface refuses it as well (`"lock client alive"`): the
+//!   supervisor cannot unlock a lock screen that is still up.
 //!
 //! What does NOT exist yet (documented next steps, not silent gaps):
 //!
@@ -326,6 +336,11 @@ struct BridgeConnection {
     /// use). When the connection drops, its menus are discarded with
     /// it (see `poll`).
     session: SessionId,
+    /// The peer's pid from `SO_PEERCRED` at accept time, for the
+    /// supervisor-only ops (`supervisor-unlock` — see
+    /// `handle_bridge_request`): the op is honored only when this pid
+    /// is the Runtime pid passed with `--runtime-pid`.
+    peer_pid: u32,
     /// A dup of the stream's fd, kept so the standalone backend can
     /// watch the connection for readability (see
     /// [`BridgeServer::connection_watch_fds`]). It is a separate fd
@@ -516,14 +531,18 @@ impl BridgeServer {
                         );
                     }
                     self.had_connection = true;
+                    // The peer's pid, for the supervisor-only ops
+                    // (see `handle_bridge_request`): `cred` is always
+                    // `Some` past the allow check above; pid 0 is the
+                    // unreachable fallback (no real peer has pid 0).
+                    let peer_pid = cred.map(|cred| cred.pid as u32).unwrap_or(0);
                     // The peer's session id, derived from its pid at
                     // accept time (the same derivation the bridge ops
                     // use): when this connection drops, its menus are
                     // discarded with it. `cred` is always `Some` past
                     // the allow check above; pid 0 is the unreachable
                     // fallback (no real peer has pid 0).
-                    let session =
-                        SessionId::for_client_pid(cred.map(|cred| cred.pid as u32).unwrap_or(0));
+                    let session = SessionId::for_client_pid(peer_pid);
                     // A dup of the stream's fd for the standalone
                     // backend to watch (see `connection_watch_fds`).
                     // The dup is taken here, at accept, so its number
@@ -540,6 +559,7 @@ impl BridgeServer {
                         incoming: Vec::new(),
                         outgoing: Vec::new(),
                         session,
+                        peer_pid,
                         watch_fd,
                     });
                 }
@@ -550,6 +570,12 @@ impl BridgeServer {
 
         let mut index = 0;
         while index < self.connections.len() {
+            // The requesting peer's identity, for the supervisor-only
+            // ops (see `handle_bridge_request`): the peer pid from
+            // `SO_PEERCRED` at accept time, and the Runtime pid the
+            // compositor was launched with (if any).
+            let peer_pid = self.connections[index].peer_pid;
+            let runtime_pid = self.runtime_pid;
             let mut drop_connection = false;
             let mut response: Option<BridgeResponse> = None;
             {
@@ -595,7 +621,7 @@ impl BridgeServer {
                 if !drop_connection {
                     if let Some(newline) = connection.incoming.iter().position(|b| *b == b'\n') {
                         let line: Vec<u8> = connection.incoming.drain(..=newline).collect();
-                        response = handle_bridge_request(state, &line);
+                        response = handle_bridge_request(state, &line, peer_pid, runtime_pid);
                     }
                 }
             }
@@ -658,7 +684,12 @@ impl BridgeServer {
 /// Handle one bridge request line. `close` is the Shell asking the
 /// compositor to close an application (ADR-0006 milestone 9); `ping` is
 /// the liveness check; `lock-status` reports the session-lock state
-/// (see `session_lock.rs`). Stage 4 adds `adopt` / `move` / `resize` /
+/// (see `session_lock.rs`). `supervisor-unlock` recovers a session
+/// whose lock client died (A3, see `session_lock.rs`) — it is honored
+/// only when `peer_pid` is the Runtime pid the compositor was launched
+/// with (`runtime_pid`); without a runtime pid there is no supervisor
+/// identity and the op is refused outright, and any other peer is
+/// refused too (fail-closed). Stage 4 adds `adopt` / `move` / `resize` /
 /// `release` (see `adoption.rs` for the semantics and the exact error
 /// strings). Screen capture adds `capture` (see `capture.rs`): it
 /// records the request in `state.capture_request` and returns `None`
@@ -671,7 +702,12 @@ impl BridgeServer {
 /// capture at once (`"refused: sensitive surface"`); the backend
 /// re-checks at capture time, so a surface that appears between the
 /// request and the render is still caught.
-fn handle_bridge_request(state: &mut GenesisState, line: &[u8]) -> Option<BridgeResponse> {
+fn handle_bridge_request(
+    state: &mut GenesisState,
+    line: &[u8],
+    peer_pid: u32,
+    runtime_pid: Option<u32>,
+) -> Option<BridgeResponse> {
     let request: BridgeRequest = match serde_json::from_slice(line) {
         Ok(request) => request,
         Err(_) => return Some(BridgeResponse::err("(unparsed)", "malformed request")),
@@ -685,6 +721,28 @@ fn handle_bridge_request(state: &mut GenesisState, line: &[u8]) -> Option<Bridge
     match request.op.as_str() {
         "ping" => Some(BridgeResponse::ok("ping", None)),
         "lock-status" => Some(BridgeResponse::lock_status_ok(state.is_locked())),
+        // Supervisor unlock (A3, see `session_lock.rs`): recover a
+        // session whose lock client died. Honored only from the
+        // supervisor — the Runtime, pid-bound at launch. Without a
+        // runtime pid there is no supervisor identity, so the op is
+        // refused outright; any other peer is refused too. The
+        // session state itself is gated in `supervisor_unlock`
+        // (not locked, or a live lock surface, both refuse).
+        "supervisor-unlock" => {
+            match runtime_pid {
+                Some(pid) if pid == peer_pid => {}
+                _ => {
+                    return Some(BridgeResponse::err(
+                        "supervisor-unlock",
+                        "refused: not the supervisor",
+                    ));
+                }
+            }
+            match state.supervisor_unlock() {
+                Ok(()) => Some(BridgeResponse::ok("supervisor-unlock", None)),
+                Err(error) => Some(BridgeResponse::err("supervisor-unlock", error)),
+            }
+        }
         "capture" => {
             if state.capture_request.is_some() {
                 return Some(BridgeResponse::err("capture", "capture already pending"));
@@ -929,6 +987,15 @@ mod tests {
         let close = parse(r#"{"v":1,"op":"menu-close","session":"runtime:123"}"#);
         assert_eq!(close.op, "menu-close");
         assert!(close.menu.is_none());
+    }
+
+    #[test]
+    fn supervisor_unlock_parses() {
+        let request = parse(r#"{"v":1,"op":"supervisor-unlock"}"#);
+        assert_eq!(request.op, "supervisor-unlock");
+        assert!(request.session.is_none());
+        assert!(request.menu.is_none());
+        assert!(request.items.is_none());
     }
 
     #[test]

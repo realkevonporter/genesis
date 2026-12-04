@@ -39,11 +39,24 @@
 #       session stays locked (`lock-status` still true, capture still
 #       refused), and a second lock attempt is refused with `finished`
 #       (`LOCK IGNORED already-locked`).
+#   L6. supervisor unlock (A3, third lock cycle) — after L4 proves the
+#       session stays locked with the lock client dead, the supervisor
+#       (the Runtime — here a persistent bridge client whose pid was
+#       passed to the compositor with --runtime-pid) recovers it:
+#       `supervisor-unlock` unlocks (`SEVYN SUPERVISOR UNLOCK` +
+#       `SEVYN UNLOCK`, `lock-status` locked:false, focus returns to
+#       the M1 toplevel, capture reproduces the good frame, input
+#       reaches the M1 client again). Two refusals are proven first:
+#       L6a — a supervisor-unlock while the lock client is still alive
+#       is refused (`lock client alive`); L6b — a supervisor-unlock
+#       from any other pid never reaches the op (the bridge rejects
+#       the connection at accept time).
 #
-# Execution order is L1, L2, L3, L5, L4: the first cycle must unlock
+# Execution order is L1, L2, L3, L5, L4, L6: the first cycle must unlock
 # cleanly (L5) before the second cycle can test the killed-client
 # path (L4) — a killed lock client can never unlock, which is the
-# fail-closed property itself.
+# fail-closed property itself — and only after L4 proves the session
+# stays locked does the supervisor recovery (L6) run.
 #
 # The PNG is decoded with a stdlib-only Python decoder (zlib +
 # struct, all five PNG filter types) — no Pillow, no pngcheck — and
@@ -135,11 +148,13 @@ fail() {
     cat "$LOCK3_LOG" >&2 || true
     echo "session-lock-check: --- manager logs ---" >&2
     cat "$WORK"/manager-*.log >&2 || true
+    echo "session-lock-check: --- supervisor log ---" >&2
+    cat "$WORK/supervisor.log" >&2 || true
     exit 1
 }
 
 cleanup() {
-    for pid_file in "$WORK"/xvfb.pid "$WORK"/weston.pid "$WORK"/compositor.pid "$WORK"/client.pid "$WORK"/lock1.pid "$WORK"/lock2.pid "$WORK"/lock3.pid; do
+    for pid_file in "$WORK"/xvfb.pid "$WORK"/weston.pid "$WORK"/compositor.pid "$WORK"/client.pid "$WORK"/lock1.pid "$WORK"/lock2.pid "$WORK"/lock3.pid "$WORK"/supervisor.pid; do
         if [ -f "$pid_file" ]; then
             kill "$(cat "$pid_file")" 2>/dev/null || true
         fi
@@ -223,8 +238,116 @@ print(buf.decode().strip())
 PYEOF
 
 bridge() {
+    python3 "$WORK/supervisor-call.py" "$WORK/supervisor.ctl" "$1"
+}
+
+# bridge_direct() — the one-shot direct bridge client (bridge.py
+# above): a process whose pid is NOT the supervisor's, so the bridge
+# refuses its connection at accept time once --runtime-pid is set
+# (L6b). Kept separate from bridge() on purpose.
+bridge_direct() {
     python3 "$WORK/bridge.py" "$RUNTIME_DIR/sevyn-compositor.sock" "$1"
 }
+
+# --- The supervisor (the Runtime stand-in) ---------------------------------
+# supervisor.py <bridge-socket> <control-socket>: a persistent bridge
+# client. It connects to the compositor's bridge socket once
+# (retrying until it appears) and keeps that connection for the whole
+# check; the test drives it through the control socket (one request
+# line per connection, one reply line back). Its pid is the
+# supervisor identity — the compositor is launched with
+# --runtime-pid <this pid>, so the bridge admits only this process.
+# The capture reply is deferred one loop iteration, so the reply read
+# waits up to 15 s (10 s for the bridge plus the extra hop).
+cat >"$WORK/supervisor.py" <<'PYEOF'
+import json
+import socket
+import sys
+import time
+
+bridge_path, control_path = sys.argv[1], sys.argv[2]
+
+bridge = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+bridge.settimeout(15)
+deadline = time.time() + 300
+while True:
+    try:
+        bridge.connect(bridge_path)
+        break
+    except OSError:
+        if time.time() > deadline:
+            raise
+        time.sleep(0.2)
+
+control = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+control.bind(control_path)
+control.listen(8)
+while True:
+    conn, _ = control.accept()
+    try:
+        buf = b""
+        while b"\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        if buf:
+            bridge.sendall(buf)
+            # Read lines until the response arrives. The bridge may
+            # deliver queued unsolicited events (e.g. focus-changed,
+            # from the M1 client taking focus) ahead of the reply:
+            # those are discarded. Responses carry "ok"; events do
+            # not — so the reply is the first line that parses as a
+            # JSON object with an "ok" key.
+            pending = b""
+            reply = b""
+            while True:
+                while b"\n" not in pending:
+                    chunk = bridge.recv(4096)
+                    if not chunk:
+                        break
+                    pending += chunk
+                if b"\n" not in pending:
+                    break
+                line, pending = pending.split(b"\n", 1)
+                line += b"\n"
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and "ok" in obj:
+                    reply = line
+                    break
+                # Unsolicited event: discard, keep reading.
+            conn.sendall(reply)
+    finally:
+        conn.close()
+PYEOF
+
+# supervisor-call.py <control-socket> <raw-line>: send one request
+# line to the supervisor daemon, print the one reply line.
+cat >"$WORK/supervisor-call.py" <<'PYEOF'
+import socket
+import sys
+
+path, payload = sys.argv[1], sys.argv[2]
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(15)
+sock.connect(path)
+sock.sendall(payload.encode() + b"\n")
+buf = b""
+while b"\n" not in buf:
+    chunk = sock.recv(4096)
+    if not chunk:
+        print("EOF (no reply)", file=sys.stderr)
+        sys.exit(1)
+    buf += chunk
+print(buf.decode().strip())
+PYEOF
+
+python3 "$WORK/supervisor.py" "$RUNTIME_DIR/sevyn-compositor.sock" "$WORK/supervisor.ctl" >"$WORK/supervisor.log" 2>&1 &
+echo $! >"$WORK/supervisor.pid"
+SUPERVISOR_PID="$(cat "$WORK/supervisor.pid")"
 
 capture() {
     bridge "{\"v\": 1, \"op\": \"capture\", \"path\": \"$CAPTURE_PNG\"}"
@@ -482,7 +605,12 @@ while [ ! -S "$RUNTIME_DIR/wayland-1" ] && [ "$SECONDS" -lt "$deadline" ]; do sl
 [ -S "$RUNTIME_DIR/wayland-1" ] || fail "weston socket never appeared (see $WESTON_LOG)"
 
 # --- The nested compositor -------------------------------------------------
-WAYLAND_DISPLAY=wayland-1 "$COMPOSITOR_BIN" --socket sevyn-nested-test --size 1280x800 \
+# --runtime-pid is the supervisor identity (A3): the bridge admits
+# only the supervisor daemon's pid, and `supervisor-unlock` is honored
+# only from it. All bridge traffic in this check goes through the
+# supervisor (see bridge()), except the L6b negative test, which
+# connects directly from another pid.
+WAYLAND_DISPLAY=wayland-1 "$COMPOSITOR_BIN" --socket sevyn-nested-test --size 1280x800 --runtime-pid "$SUPERVISOR_PID" \
     >"$COMPOSITOR_LOG" 2>"$COMPOSITOR_ERR" &
 echo $! >"$WORK/compositor.pid"
 COMPOSITOR_PID="$(cat "$WORK/compositor.pid")"
@@ -762,6 +890,50 @@ echo "$L4_REPLY" | grep -q '"ok":false' && echo "$L4_REPLY" | grep -q 'refused: 
     && [ "$HASH_L4" = "$HASH_GOOD" ] \
     || fail "capture while second lock active not refused or frame changed: $L4_REPLY hash=$HASH_L4"
 
+# --- L6a: supervisor-unlock refused while the lock client is alive ---------
+# The supervisor is the recovery path for a DEAD lock client, not a
+# general unlock API: with lock client 2 alive and its surface live,
+# the op refuses and the session stays locked.
+L6A_REPLY="$(bridge '{"v": 1, "op": "supervisor-unlock"}')" || L6A_REPLY=""
+L6A_STATUS="$(lock_status)" || L6A_STATUS=""
+L6A_OK=1
+echo "$L6A_REPLY" | grep -q '"ok":false' && echo "$L6A_REPLY" | grep -q 'lock client alive' \
+    || { L6A_OK=0; echo "session-lock-check: L6a: supervisor-unlock while the lock client is alive not refused with 'lock client alive': $L6A_REPLY" >&2; }
+echo "$L6A_STATUS" | grep -q '"locked":true' \
+    || { L6A_OK=0; echo "session-lock-check: L6a: lock-status not locked:true after refused supervisor-unlock: $L6A_STATUS" >&2; }
+if [ "$L6A_OK" = 1 ]; then
+    ledger_pass "L6a supervisor-unlock refused while the lock client is alive (lock client alive, session stays locked)"
+else
+    ledger_fail "L6a" "see failures above"
+fi
+
+# --- L6b: supervisor-unlock from an unprivileged peer never reaches the op -
+# A direct bridge connection from any pid but the supervisor's is
+# refused at accept time (the bridge admits only --runtime-pid), so
+# the one-shot client gets EOF and no reply — and the session stays
+# locked. The rejection marker is polled for (the accept runs on the
+# compositor's next loop iteration, not synchronously with the
+# connect).
+L6B_REPLY="$(bridge_direct '{"v": 1, "op": "supervisor-unlock"}' 2>/dev/null)" || L6B_REPLY="CONNECTION REFUSED"
+L6B_STATUS="$(lock_status)" || L6B_STATUS=""
+L6B_OK=1
+echo "$L6B_REPLY" | grep -q '"ok":true' \
+    && { L6B_OK=0; echo "session-lock-check: L6b: unprivileged supervisor-unlock returned ok: $L6B_REPLY" >&2; }
+echo "$L6B_STATUS" | grep -q '"locked":true' \
+    || { L6B_OK=0; echo "session-lock-check: L6b: lock-status not locked:true after unprivileged supervisor-unlock: $L6B_STATUS" >&2; }
+L6B_REJECTED=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if grep -q "bridge: rejected a connection from pid=" "$COMPOSITOR_ERR" 2>/dev/null; then L6B_REJECTED=1; break; fi
+    sleep 0.5
+done
+[ "$L6B_REJECTED" = 1 ] \
+    || { L6B_OK=0; echo "session-lock-check: L6b: no bridge rejection marker for the unprivileged peer" >&2; }
+if [ "$L6B_OK" = 1 ]; then
+    ledger_pass "L6b unprivileged supervisor-unlock refused (connection rejected at accept, session stays locked)"
+else
+    ledger_fail "L6b" "see failures above"
+fi
+
 # Kill the lock client with SIGKILL — no unlock, no cleanup, no
 # goodbye. The session must stay locked.
 kill -9 "$LOCK2_PID" 2>/dev/null || fail "could not kill lock client 2"
@@ -813,9 +985,69 @@ else
     ledger_fail "L4b" "see failures above"
 fi
 
+# --- L6c: supervisor unlock recovers the session (third lock cycle) ---------
+# The lock client is dead (L4a) and a re-lock was refused (L4b): the
+# session is stranded locked. The supervisor recovers it — the same
+# unlock the client itself would have taken.
+UNLOCK_L6_BEFORE="$(count_grep "$COMPOSITOR_LOG" "SEVYN UNLOCK")"
+SUPERVISOR_UNLOCK_L6_BEFORE="$(count_grep "$COMPOSITOR_LOG" "SEVYN SUPERVISOR UNLOCK")"
+FOCUS1_L6_BEFORE="$(count_grep "$COMPOSITOR_LOG" "FOCUS KEYBOARD surface=1")"
+POINTER1_L6_BEFORE="$(count_grep "$COMPOSITOR_LOG" "POINTER FOCUS surface=1")"
+M1_KEYFOCUS_L6_BEFORE="$(count_grep "$CLIENT_HARDCODED_LOG" "KEY FOCUS")"
+M1_BUTTON_L6_BEFORE="$(count_grep "$CLIENT_HARDCODED_LOG" "PTR BUTTON")"
+M1_KEY_L6_BEFORE="$(count_grep "$CLIENT_HARDCODED_LOG" "KEY .* key=30 state=pressed")"
+L6C_REPLY="$(bridge '{"v": 1, "op": "supervisor-unlock"}')" || L6C_REPLY=""
+L6C_STATUS="$(lock_status)" || L6C_STATUS=""
+L6C_OK=1
+echo "$L6C_REPLY" | grep -q '"ok":true' \
+    || { L6C_OK=0; echo "session-lock-check: L6c: supervisor-unlock not ok: $L6C_REPLY" >&2; }
+[ "$(count_grep "$COMPOSITOR_LOG" "SEVYN SUPERVISOR UNLOCK")" -gt "$SUPERVISOR_UNLOCK_L6_BEFORE" ] \
+    || { L6C_OK=0; echo "session-lock-check: L6c: no new SEVYN SUPERVISOR UNLOCK marker" >&2; }
+[ "$(count_grep "$COMPOSITOR_LOG" "SEVYN UNLOCK")" -gt "$UNLOCK_L6_BEFORE" ] \
+    || { L6C_OK=0; echo "session-lock-check: L6c: no new SEVYN UNLOCK marker after supervisor-unlock" >&2; }
+echo "$L6C_STATUS" | grep -q '"locked":false' \
+    || { L6C_OK=0; echo "session-lock-check: L6c: lock-status not locked:false after supervisor-unlock: $L6C_STATUS" >&2; }
+[ "$(count_grep "$COMPOSITOR_LOG" "FOCUS KEYBOARD surface=1")" -gt "$FOCUS1_L6_BEFORE" ] \
+    || { L6C_OK=0; echo "session-lock-check: L6c: keyboard focus did not return to surface 1" >&2; }
+[ "$(count_grep "$COMPOSITOR_LOG" "POINTER FOCUS surface=1")" -gt "$POINTER1_L6_BEFORE" ] \
+    || { L6C_OK=0; echo "session-lock-check: L6c: pointer focus did not return to surface 1" >&2; }
+[ "$(count_grep "$CLIENT_HARDCODED_LOG" "KEY FOCUS")" -gt "$M1_KEYFOCUS_L6_BEFORE" ] \
+    || { L6C_OK=0; echo "session-lock-check: L6c: M1 client never re-got keyboard focus" >&2; }
+L6C_CAPTURE="$(capture)" || L6C_CAPTURE=""
+HASH_L6C="$(sha256sum "$CAPTURE_PNG" 2>/dev/null | cut -d' ' -f1)"
+echo "$L6C_CAPTURE" | grep -q '"ok":true' \
+    || { L6C_OK=0; echo "session-lock-check: L6c: capture after supervisor-unlock not ok: $L6C_CAPTURE" >&2; }
+[ "$HASH_L6C" = "$HASH_GOOD" ] \
+    || { L6C_OK=0; echo "session-lock-check: L6c: post-supervisor-unlock frame differs from the good frame (now $HASH_L6C, was $HASH_GOOD)" >&2; }
+pngcheck "$CAPTURE_PNG" pixel-near 100 100 64 32 32 0 \
+    || { L6C_OK=0; echo "session-lock-check: L6c: post-supervisor-unlock subsurface A pixel wrong" >&2; }
+if [ "$L6C_OK" = 1 ]; then
+    ledger_pass "L6c supervisor unlock recovers the session (SEVYN SUPERVISOR UNLOCK + SEVYN UNLOCK, lock-status false, focus returns to M1, capture reproduces the good frame)"
+else
+    ledger_fail "L6c" "see failures above"
+fi
+
+# Click + key reach the M1 client again after the supervisor unlock.
+xdotool mousemove "${sweep_hit%,*}" "${sweep_hit#*,}"
+sleep 0.3
+xdotool click 1
+sleep 0.3
+xdotool key a
+sleep 0.5
+L6D_OK=1
+[ "$(count_grep "$CLIENT_HARDCODED_LOG" "PTR BUTTON")" -gt "$M1_BUTTON_L6_BEFORE" ] \
+    || { L6D_OK=0; echo "session-lock-check: L6d: M1 client never saw the button press after supervisor-unlock" >&2; }
+[ "$(count_grep "$CLIENT_HARDCODED_LOG" "KEY .* key=30 state=pressed")" -gt "$M1_KEY_L6_BEFORE" ] \
+    || { L6D_OK=0; echo "session-lock-check: L6d: M1 client never saw the key press after supervisor-unlock" >&2; }
+if [ "$L6D_OK" = 1 ]; then
+    ledger_pass "L6d input reaches the M1 client again after supervisor unlock"
+else
+    ledger_fail "L6d" "see failures above"
+fi
+
 # --- Clean shutdown, no orphans ---------------------------------------------
-# The session is still locked here by design (fail-closed): the
-# compositor must still exit cleanly on SIGTERM.
+# The session was recovered by the supervisor unlock (L6c), so it is
+# unlocked here; the compositor must still exit cleanly on SIGTERM.
 kill -TERM "$COMPOSITOR_PID"
 deadline=$((SECONDS + TIMEOUT))
 while kill -0 "$COMPOSITOR_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
@@ -835,4 +1067,4 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "session-lock-check: FAIL — $FAIL_COUNT case(s) failed" >&2
     exit 1
 fi
-echo "session-lock-check: PASS — session lock proven (engage + cleared-frame confirm, lock-only render + focus, activation refused, clean unlock restores the scene, killed client stays locked, re-lock refused)"
+echo "session-lock-check: PASS — session lock proven (engage + cleared-frame confirm, lock-only render + focus, activation refused, clean unlock restores the scene, killed client stays locked, re-lock refused, supervisor recovers a dead lock client)"
