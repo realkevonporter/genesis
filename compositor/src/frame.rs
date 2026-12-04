@@ -108,6 +108,7 @@ use smithay::{
 };
 
 use crate::{
+    adoption::Adoption,
     icon::{Icon, IconSource, ICON_SIZE},
     rounded::CORNER_RADIUS_LOGICAL,
     server::{
@@ -666,6 +667,28 @@ struct FrameSpec {
     app_id: String,
 }
 
+/// Whether a window is the active app for its frame: it has keyboard
+/// focus itself, or it is a Browser window owning the adopted Chromium
+/// surface that has keyboard focus.
+///
+/// The adopted toplevel is never activated as a standalone window
+/// (`Activated` stays on the Browser, keys go to Chromium — see
+/// `adoption.rs`), so a Browser whose page has focus would otherwise
+/// render inactive: gray traffic lights and a dimmed title, which read
+/// as the browser's original chrome instead of the red/yellow/green
+/// traffic lights.
+fn window_is_active(
+    keyboard_focus_id: Option<u64>,
+    record_id: u64,
+    adoptions: &[Adoption],
+) -> bool {
+    keyboard_focus_id == Some(record_id)
+        || adoptions.iter().any(|adoption| {
+            adoption.browser_surface_id == record_id
+                && Some(adoption.chromium_surface_id) == keyboard_focus_id
+        })
+}
+
 /// The frame specs for every framed window this frame: mapped
 /// toplevels with a committed buffer, except fullscreen (no frame).
 /// The hovered/pressed button is computed once, for the topmost
@@ -741,12 +764,13 @@ fn frame_specs(state: &GenesisState) -> Vec<FrameSpec> {
             }
             _ => (None, None),
         };
+        let active = window_is_active(state.keyboard_focus_id, record.id, &state.adoptions);
         specs.push(FrameSpec {
             id: Id::from_wayland_resource(record.wl_surface()),
             record_id: record.id,
             rect,
             color: app_frame_color(&record.app_id),
-            active: state.keyboard_focus_id == Some(record.id),
+            active,
             maximized,
             hover: button_hover,
             pressed: button_pressed,
@@ -1536,6 +1560,49 @@ mod tests {
         // matching per-app header colors on inactive windows too) —
         // past the title text, which ends ~x=111.
         assert_eq!(pixel(&pixels, 802, 200, 20), [0x27, 0x18, 0x11, 255]);
+    }
+
+    /// A minimal adoption for the `window_is_active` tests: Browser
+    /// record `browser` owns the adopted Chromium record `chromium`.
+    fn adoption(browser: u64, chromium: u64) -> Adoption {
+        Adoption {
+            browser_session: "test".to_string(),
+            browser_surface_id: browser,
+            chromium_surface_id: chromium,
+            chromium_pid: 1234,
+            rect: crate::adoption::ContentRect {
+                x: 0,
+                y: 152,
+                w: 800,
+                h: 348,
+            },
+        }
+    }
+
+    #[test]
+    fn browser_owning_focused_adoption_is_active() {
+        // Direct focus: the window itself has keyboard focus.
+        assert!(window_is_active(Some(7), 7, &[]));
+        // The Browser owns the adopted Chromium surface that has
+        // keyboard focus: the Browser is the active app even though
+        // keys go to Chromium, so its traffic lights stay colored.
+        let adoptions = vec![adoption(7, 9)];
+        assert!(window_is_active(Some(9), 7, &adoptions));
+    }
+
+    #[test]
+    fn browser_is_inactive_without_focus_or_adoption() {
+        // No keyboard focus at all.
+        assert!(!window_is_active(None, 7, &[]));
+        // Focus is on an unrelated window.
+        assert!(!window_is_active(Some(5), 7, &[]));
+        // Focus is on an adopted Chromium owned by a DIFFERENT
+        // Browser window: this Browser is not active.
+        let adoptions = vec![adoption(7, 9)];
+        assert!(!window_is_active(Some(9), 5, &adoptions));
+        // The Browser owns an adoption, but focus is on a window
+        // that is not its Chromium surface.
+        assert!(!window_is_active(Some(5), 7, &adoptions));
     }
 
     #[test]
