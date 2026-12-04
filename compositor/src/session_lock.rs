@@ -251,6 +251,17 @@ impl SessionLockHandler for GenesisState {
         // toplevel going away (see `reconcile_surfaces`).
         let topmost = self.space.elements().next_back().cloned();
         self.set_keyboard_focus(topmost.as_ref());
+        // Pointer focus too: it still points at the cleared lock
+        // surface (lock() cleared it to nothing, and nothing has
+        // re-dispatched it since), so re-dispatch it at the current
+        // pointer location — the client under the pointer gets a
+        // motion event and the POINTER FOCUS marker moves off the
+        // lock surface. Without this, pointer input after unlock goes
+        // nowhere until the user moves the pointer.
+        let location = self.pointer_location;
+        let serial = self.next_serial();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        crate::input::pointer_motion(self, location, serial, time);
     }
 
     fn new_surface(&mut self, surface: LockSurface, _output: WlOutput) {
