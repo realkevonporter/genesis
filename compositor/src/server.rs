@@ -2007,4 +2007,214 @@ mod tests {
         assert_eq!(rect.loc, origin);
         assert_eq!(rect.size, Size::from((1280, 800)));
     }
+
+    /// A live `GenesisState` for the display state-machine tests:
+    /// a real in-process Wayland display (never listened on) + the
+    /// 1280x800 primary the checks use — the menu tests' pattern
+    /// (see `menu.rs`). The display is returned alongside the
+    /// state so it stays alive for the whole test.
+    fn test_display() -> (
+        smithay::reexports::wayland_server::Display<GenesisState>,
+        GenesisState,
+    ) {
+        let display = smithay::reexports::wayland_server::Display::<GenesisState>::new()
+            .expect("wayland display");
+        let state = GenesisState::new(display.handle(), Size::from((1280, 800)));
+        (display, state)
+    }
+
+    /// A second output the way the standalone backend claims one
+    /// (see `drm.rs` `claim_output`): 1920x1080, named SEVYN-2.
+    fn second_output(
+        display: &smithay::reexports::wayland_server::Display<GenesisState>,
+    ) -> smithay::output::Output {
+        crate::output::create_output_with(
+            &display.handle(),
+            crate::output::OutputSpec {
+                physical_size: Size::from((1920, 1080)),
+                scale: 1,
+                transform: Transform::Normal,
+                physical_mm: None,
+                refresh: 60000,
+                model: "Genesis DRM output",
+                name: "SEVYN-2",
+                location: Point::from((0, 0)),
+            },
+        )
+    }
+
+    #[test]
+    fn set_display_mode_mirror_to_extend_arms_the_pending_flag() {
+        let (_display, mut state) = test_display();
+        assert_eq!(state.display_mode, DisplayMode::Mirror);
+        assert!(!state.display_mode_dirty);
+        assert!(state.set_display_mode(DisplayMode::Extend {
+            side: DisplaySide::Right
+        }));
+        assert_eq!(
+            state.display_mode,
+            DisplayMode::Extend {
+                side: DisplaySide::Right
+            }
+        );
+        // The backend applies the change from the flag on its next
+        // round (see `drm.rs` `apply_display_mode_change`) — the
+        // setter only arms it.
+        assert!(state.display_mode_dirty);
+        assert!(state.needs_redraw);
+    }
+
+    #[test]
+    fn set_display_mode_same_mode_is_a_no_op() {
+        let (_display, mut state) = test_display();
+        // Mirror is already the mode: nothing changes, nothing arms.
+        assert!(!state.set_display_mode(DisplayMode::Mirror));
+        assert!(!state.display_mode_dirty);
+        // Arm extend, then simulate the backend applying it by
+        // clearing the flag (the apply owns the clear — see
+        // `drm.rs`); re-arming the same mode is again a no-op.
+        assert!(state.set_display_mode(DisplayMode::Extend {
+            side: DisplaySide::Right
+        }));
+        state.display_mode_dirty = false;
+        assert!(!state.set_display_mode(DisplayMode::Extend {
+            side: DisplaySide::Right
+        }));
+        assert!(!state.display_mode_dirty);
+    }
+
+    #[test]
+    fn set_display_mode_extend_side_change_is_a_change() {
+        let (_display, mut state) = test_display();
+        assert!(state.set_display_mode(DisplayMode::Extend {
+            side: DisplaySide::Left
+        }));
+        // Left to right is a different arrangement, so it re-arms.
+        state.display_mode_dirty = false;
+        assert!(state.set_display_mode(DisplayMode::Extend {
+            side: DisplaySide::Right
+        }));
+        assert!(state.display_mode_dirty);
+        // And back to mirror.
+        state.display_mode_dirty = false;
+        assert!(state.set_display_mode(DisplayMode::Mirror));
+        assert_eq!(state.display_mode.side(), None);
+        assert!(state.display_mode_dirty);
+    }
+
+    #[test]
+    fn remember_display_round_trips_and_overwrites() {
+        let (_display, mut state) = test_display();
+        state.remember_display("HDMI-A-1", DisplaySide::Left, (1920, 1080));
+        assert_eq!(
+            state.remembered_display("HDMI-A-1"),
+            Some(RememberedDisplay {
+                side: DisplaySide::Left,
+                mode: (1920, 1080),
+            })
+        );
+        // A later record for the same connector replaces the old
+        // one — a re-plug restores the latest arrangement, not the
+        // first.
+        state.remember_display("HDMI-A-1", DisplaySide::Right, (1280, 720));
+        assert_eq!(
+            state.remembered_display("HDMI-A-1"),
+            Some(RememberedDisplay {
+                side: DisplaySide::Right,
+                mode: (1280, 720),
+            })
+        );
+        // A different connector has its own memory.
+        state.remember_display("DP-1", DisplaySide::Right, (3840, 2160));
+        assert_eq!(
+            state.remembered_display("DP-1"),
+            Some(RememberedDisplay {
+                side: DisplaySide::Right,
+                mode: (3840, 2160),
+            })
+        );
+        assert_eq!(
+            state.remembered_display("HDMI-A-1"),
+            Some(RememberedDisplay {
+                side: DisplaySide::Right,
+                mode: (1280, 720),
+            })
+        );
+    }
+
+    #[test]
+    fn remembered_display_is_none_for_an_unknown_connector() {
+        let (_display, state) = test_display();
+        assert_eq!(state.remembered_display("HDMI-A-1"), None);
+    }
+
+    #[test]
+    fn hotplug_secondary_keeps_the_primary_first() {
+        // The P6 proof line, state-side: the shell sizes itself to
+        // the internal (primary) display even when HDMI is plugged
+        // in — the primary never changes on a hotplug, and the
+        // primary-sized fields still describe it.
+        let (display, mut state) = test_display();
+        assert_eq!(state.outputs[0].name(), "SEVYN-1");
+        let second = second_output(&display);
+        state.add_output(second, Point::from((0, 0)));
+        assert_eq!(state.outputs.len(), 2);
+        assert_eq!(state.outputs[0].name(), "SEVYN-1");
+        assert_eq!(state.outputs[1].name(), "SEVYN-2");
+        assert_eq!(state.output.name(), "SEVYN-1");
+        assert_eq!(state.output_size, Size::from((1280, 800)));
+    }
+
+    #[test]
+    fn remove_output_drops_a_secondary_and_keeps_the_primary() {
+        let (display, mut state) = test_display();
+        let second = second_output(&display);
+        state.add_output(second.clone(), Point::from((1280, 0)));
+        assert_eq!(state.outputs.len(), 2);
+        assert_eq!(
+            state.union_rect(),
+            Rectangle::new(Point::from((0, 0)), Size::from((3200, 1080)))
+        );
+        assert!(state.remove_output(&second));
+        assert_eq!(state.outputs.len(), 1);
+        assert_eq!(state.outputs[0].name(), "SEVYN-1");
+        assert_eq!(
+            state.union_rect(),
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 800)))
+        );
+    }
+
+    #[test]
+    fn remove_output_refuses_the_primary_and_an_unknown_output() {
+        let (display, mut state) = test_display();
+        let primary = state.output.clone();
+        assert!(!state.remove_output(&primary));
+        assert_eq!(state.outputs.len(), 1);
+        // Never registered: nothing to remove.
+        let stranger = second_output(&display);
+        assert!(!state.remove_output(&stranger));
+        assert_eq!(state.outputs.len(), 1);
+    }
+
+    #[test]
+    fn union_rect_follows_hotplug_and_unplug() {
+        let (display, mut state) = test_display();
+        assert_eq!(
+            state.union_rect(),
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 800)))
+        );
+        // Extend right: the secondary beside the primary.
+        let second = second_output(&display);
+        state.add_output(second.clone(), Point::from((1280, 0)));
+        assert_eq!(
+            state.union_rect(),
+            Rectangle::new(Point::from((0, 0)), Size::from((3200, 1080)))
+        );
+        // Unplug: the union is the primary's rect again.
+        assert!(state.remove_output(&second));
+        assert_eq!(
+            state.union_rect(),
+            Rectangle::new(Point::from((0, 0)), Size::from((1280, 800)))
+        );
+    }
 }

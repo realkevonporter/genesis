@@ -1299,6 +1299,355 @@ mod tests {
         assert!(request.output.is_none());
     }
 
+    /// A live `GenesisState` with two outputs the way the
+    /// standalone backend claims them (see `drm.rs`
+    /// `claim_output`): the 1280x800 primary SEVYN-1 on eDP-1
+    /// and a 1920x1080 secondary SEVYN-2 on HDMI-A-1, with the
+    /// per-output display info the claim records — the modes each
+    /// connector reports. The display is returned alongside the
+    /// state so it stays alive for the whole test.
+    fn two_output_state() -> (
+        smithay::reexports::wayland_server::Display<GenesisState>,
+        GenesisState,
+    ) {
+        use crate::display::{ModeInfo, OutputDisplay};
+        use smithay::utils::{Logical, Point, Size, Transform};
+        let display = smithay::reexports::wayland_server::Display::<GenesisState>::new()
+            .expect("wayland display");
+        let mut state = GenesisState::new(display.handle(), Size::from((1280, 800)));
+        let second = crate::output::create_output_with(
+            &display.handle(),
+            crate::output::OutputSpec {
+                physical_size: Size::from((1920, 1080)),
+                scale: 1,
+                transform: Transform::Normal,
+                physical_mm: None,
+                refresh: 60000,
+                model: "Genesis DRM output",
+                name: "SEVYN-2",
+                location: Point::from((0, 0)),
+            },
+        );
+        state.add_output(second, Point::<i32, Logical>::from((0, 0)));
+        let mode = |w: u16, h: u16, refresh: u32, preferred: bool| ModeInfo {
+            w,
+            h,
+            refresh,
+            preferred,
+        };
+        state.output_display.insert(
+            "SEVYN-1".to_string(),
+            OutputDisplay {
+                connector: "eDP-1".to_string(),
+                mode: mode(1280, 800, 60, true),
+                modes: vec![mode(1280, 800, 60, true)],
+            },
+        );
+        state.output_display.insert(
+            "SEVYN-2".to_string(),
+            OutputDisplay {
+                connector: "HDMI-A-1".to_string(),
+                mode: mode(1920, 1080, 60, true),
+                modes: vec![
+                    mode(3840, 2160, 30, false),
+                    mode(1920, 1080, 60, true),
+                    mode(1280, 720, 60, false),
+                ],
+            },
+        );
+        (display, state)
+    }
+
+    /// Run one bridge line against the state and unwrap the reply.
+    /// The display ops take no supervisor identity, so the peer
+    /// pid / runtime pid are inert here.
+    fn bridge(state: &mut GenesisState, line: &str) -> BridgeResponse {
+        handle_bridge_request(state, line.as_bytes(), 0, None).expect("bridge reply")
+    }
+
+    #[test]
+    fn display_output_accepts_a_reported_mode_and_remembers_it() {
+        use crate::display::RememberedDisplay;
+        let (_display, mut state) = two_output_state();
+        state.needs_redraw = false;
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-output","output":"SEVYN-2","w":1920,"h":1080}"#,
+        );
+        assert!(response.ok);
+        assert!(response.error.is_none());
+        assert_eq!(response.mode.as_deref(), Some("mirror"));
+        // Recorded in the per-display memory and armed for the
+        // backend's next round — the op owns the state, not the
+        // modeset (see `drm.rs` `apply_display_mode_change`).
+        assert_eq!(
+            state.remembered_display("HDMI-A-1"),
+            Some(RememberedDisplay {
+                side: crate::display::DisplaySide::Right,
+                mode: (1920, 1080),
+            })
+        );
+        assert!(state.display_mode_dirty);
+        assert!(state.needs_redraw);
+    }
+
+    #[test]
+    fn display_output_rejects_a_size_the_connector_never_reported() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-output","output":"SEVYN-2","w":800,"h":600}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("no mode at that size"));
+        // Nothing recorded, nothing armed.
+        assert_eq!(state.remembered_display("HDMI-A-1"), None);
+        assert!(!state.display_mode_dirty);
+    }
+
+    #[test]
+    fn display_output_refuses_the_primary_output() {
+        // The primary's mode is fixed at startup — Settings shows
+        // it read-only, and the bridge refuses a change even
+        // though the size is one the connector reports.
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-output","output":"SEVYN-1","w":1280,"h":800}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(
+            response.error.as_deref(),
+            Some("primary output mode is fixed")
+        );
+        assert_eq!(state.remembered_display("eDP-1"), None);
+        assert!(!state.display_mode_dirty);
+    }
+
+    #[test]
+    fn display_output_refuses_an_unknown_output() {
+        // The nested backend claims no DRM output, so it has no
+        // entry at all — the same refusal a nested client gets.
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-output","output":"SEVYN-9","w":1920,"h":1080}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("unknown output"));
+        assert!(!state.display_mode_dirty);
+    }
+
+    #[test]
+    fn display_output_rejects_malformed_requests() {
+        let (_display, mut state) = two_output_state();
+        for line in [
+            r#"{"v":1,"op":"display-output","w":1920,"h":1080}"#,
+            r#"{"v":1,"op":"display-output","output":"SEVYN-2","h":1080}"#,
+            r#"{"v":1,"op":"display-output","output":"SEVYN-2","w":1920}"#,
+            r#"{"v":1,"op":"display-output","output":"SEVYN-2","w":0,"h":1080}"#,
+            r#"{"v":1,"op":"display-output","output":"SEVYN-2","w":1920,"h":0}"#,
+        ] {
+            let response = bridge(&mut state, line);
+            assert!(!response.ok, "line {line} must fail");
+            assert_eq!(response.error.as_deref(), Some("malformed request"));
+        }
+        assert_eq!(state.remembered_display("HDMI-A-1"), None);
+        assert!(!state.display_mode_dirty);
+    }
+
+    #[test]
+    fn display_output_in_mirror_remembers_the_mode_for_extend() {
+        // The mode is armed in mirror (the default): the op
+        // records it in the per-display memory, and it is still
+        // there after extend is armed — the backend's apply reads
+        // exactly this memory (see `drm.rs`
+        // `apply_display_mode_change`).
+        use crate::display::RememberedDisplay;
+        let (_display, mut state) = two_output_state();
+        assert_eq!(state.display_mode.as_str(), "mirror");
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-output","output":"SEVYN-2","w":1280,"h":720}"#,
+        );
+        assert!(response.ok);
+        assert_eq!(
+            state.remembered_display("HDMI-A-1"),
+            Some(RememberedDisplay {
+                side: crate::display::DisplaySide::Right,
+                mode: (1280, 720),
+            })
+        );
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-mode","mode":"extend","side":"left"}"#,
+        );
+        assert!(response.ok);
+        assert_eq!(state.display_mode.as_str(), "extend");
+        assert_eq!(
+            state.remembered_display("HDMI-A-1"),
+            Some(RememberedDisplay {
+                side: crate::display::DisplaySide::Right,
+                mode: (1280, 720),
+            })
+        );
+    }
+
+    #[test]
+    fn display_output_keeps_a_remembered_side() {
+        // The side precedence in the op: a remembered side wins
+        // over the current arrangement's side, which wins over the
+        // Right default. A display that lived on the left stays on
+        // the left when its mode changes.
+        use crate::display::{DisplaySide, RememberedDisplay};
+        let (_display, mut state) = two_output_state();
+        state.remember_display("HDMI-A-1", DisplaySide::Left, (1280, 720));
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-output","output":"SEVYN-2","w":1920,"h":1080}"#,
+        );
+        assert!(response.ok);
+        assert_eq!(
+            state.remembered_display("HDMI-A-1"),
+            Some(RememberedDisplay {
+                side: DisplaySide::Left,
+                mode: (1920, 1080),
+            })
+        );
+    }
+
+    #[test]
+    fn display_mode_arms_extend_left_and_mirror() {
+        use crate::display::{DisplayMode, DisplaySide};
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-mode","mode":"extend","side":"left"}"#,
+        );
+        assert!(response.ok);
+        assert_eq!(response.mode.as_deref(), Some("extend"));
+        assert_eq!(
+            state.display_mode,
+            DisplayMode::Extend {
+                side: DisplaySide::Left
+            }
+        );
+        assert!(state.display_mode_dirty);
+        let response = bridge(&mut state, r#"{"v":1,"op":"display-mode","mode":"mirror"}"#);
+        assert!(response.ok);
+        assert_eq!(response.mode.as_deref(), Some("mirror"));
+        assert_eq!(state.display_mode, DisplayMode::Mirror);
+        assert!(state.display_mode_dirty);
+    }
+
+    #[test]
+    fn display_mode_defaults_to_the_right_side() {
+        use crate::display::{DisplayMode, DisplaySide};
+        let (_display, mut state) = two_output_state();
+        let response = bridge(&mut state, r#"{"v":1,"op":"display-mode","mode":"extend"}"#);
+        assert!(response.ok);
+        assert_eq!(
+            state.display_mode,
+            DisplayMode::Extend {
+                side: DisplaySide::Right
+            }
+        );
+    }
+
+    #[test]
+    fn display_mode_rejects_a_bad_mode_and_a_bad_side() {
+        let (_display, mut state) = two_output_state();
+        for line in [
+            r#"{"v":1,"op":"display-mode","mode":"sideways"}"#,
+            r#"{"v":1,"op":"display-mode"}"#,
+            r#"{"v":1,"op":"display-mode","mode":"extend","side":"up"}"#,
+        ] {
+            let response = bridge(&mut state, line);
+            assert!(!response.ok, "line {line} must fail");
+            assert_eq!(response.error.as_deref(), Some("malformed request"));
+        }
+        // Nothing armed by the bad requests.
+        assert_eq!(state.display_mode.as_str(), "mirror");
+        assert!(!state.display_mode_dirty);
+    }
+
+    #[test]
+    fn display_mode_rearming_the_same_mode_is_a_no_op() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge(&mut state, r#"{"v":1,"op":"display-mode","mode":"extend"}"#);
+        assert!(response.ok);
+        assert!(state.display_mode_dirty);
+        // Simulate the backend applying it (the apply owns the
+        // clear — see `drm.rs`); re-arming the same mode arms
+        // nothing.
+        state.display_mode_dirty = false;
+        let response = bridge(&mut state, r#"{"v":1,"op":"display-mode","mode":"extend"}"#);
+        assert!(response.ok);
+        assert!(!state.display_mode_dirty);
+    }
+
+    #[test]
+    fn display_status_reports_modes_side_and_primary() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge(&mut state, r#"{"v":1,"op":"display-status"}"#);
+        assert!(response.ok);
+        assert_eq!(response.mode.as_deref(), Some("mirror"));
+        assert!(response.side.is_none());
+        let outputs = response.outputs.as_ref().unwrap();
+        assert_eq!(outputs.len(), 2);
+        // The primary: current mode + its reported modes, flagged.
+        assert_eq!(outputs[0].name, "SEVYN-1");
+        assert!(outputs[0].primary);
+        assert_eq!(outputs[0].mode_w, 1280);
+        assert_eq!(outputs[0].mode_h, 800);
+        assert_eq!(outputs[0].refresh, 60);
+        assert_eq!(outputs[0].modes.len(), 1);
+        assert_eq!(outputs[0].modes[0].w, 1280);
+        // The secondary: the mode in effect + every reported mode,
+        // largest first — the order the claim recorded.
+        assert_eq!(outputs[1].name, "SEVYN-2");
+        assert!(!outputs[1].primary);
+        assert_eq!(outputs[1].mode_w, 1920);
+        assert_eq!(outputs[1].mode_h, 1080);
+        assert_eq!(outputs[1].refresh, 60);
+        assert_eq!(outputs[1].modes.len(), 3);
+        assert_eq!(outputs[1].modes[0].w, 3840);
+        assert_eq!(outputs[1].modes[0].h, 2160);
+        assert!(outputs[1].modes[1].preferred);
+        // After extend is armed, the status carries the side.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-mode","mode":"extend","side":"left"}"#,
+        );
+        assert!(response.ok);
+        let response = bridge(&mut state, r#"{"v":1,"op":"display-status"}"#);
+        assert_eq!(response.mode.as_deref(), Some("extend"));
+        assert_eq!(response.side.as_deref(), Some("left"));
+    }
+
+    #[test]
+    fn display_status_without_display_info_falls_back_to_geometry() {
+        // No DRM output claimed (nested mode, or an output from
+        // before P5's map): the geometry is the mode size at scale
+        // 1, there is no refresh to report, and there is no mode
+        // list to pick from — the UI shows the output read-only.
+        use smithay::utils::Size;
+        let display = smithay::reexports::wayland_server::Display::<GenesisState>::new()
+            .expect("wayland display");
+        let mut state = GenesisState::new(display.handle(), Size::from((1280, 800)));
+        let response = bridge(&mut state, r#"{"v":1,"op":"display-status"}"#);
+        assert!(response.ok);
+        let outputs = response.outputs.as_ref().unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].name, "SEVYN-1");
+        assert!(outputs[0].primary);
+        assert_eq!(outputs[0].mode_w, 1280);
+        assert_eq!(outputs[0].mode_h, 800);
+        assert_eq!(outputs[0].refresh, 0);
+        assert!(outputs[0].modes.is_empty());
+        assert_eq!(outputs[0].scale, 1);
+    }
+
     #[test]
     fn old_ops_still_parse() {
         let ping = parse(r#"{"v":1,"op":"ping"}"#);

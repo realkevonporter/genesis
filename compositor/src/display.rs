@@ -466,4 +466,75 @@ mod tests {
         // No mode at the size.
         assert_eq!(mode_at_size(&modes, 800, 600), None);
     }
+
+    #[test]
+    fn dedup_modes_keeps_preferred_and_plain_at_the_same_size_and_refresh() {
+        // The dedup key is (size, refresh, preferred): a preferred
+        // entry and a plain entry at the same size and refresh are
+        // two different modes, not a duplicate — and the preferred
+        // one sorts first (the picker shows the native mode on top).
+        let modes = [mode(1920, 1080, 60, false), mode(1920, 1080, 60, true)];
+        assert_eq!(
+            dedup_modes(&modes),
+            vec![mode(1920, 1080, 60, true), mode(1920, 1080, 60, false)]
+        );
+    }
+
+    #[test]
+    fn mode_at_size_returns_none_for_an_empty_list() {
+        assert_eq!(mode_at_size(&[], 1920, 1080), None);
+    }
+
+    #[test]
+    fn mode_at_size_ignores_modes_at_other_sizes() {
+        let modes = [mode(3840, 2160, 60, true), mode(1280, 720, 60, false)];
+        assert_eq!(mode_at_size(&modes, 1920, 1080), None);
+        assert_eq!(
+            mode_at_size(&modes, 3840, 2160),
+            Some(mode(3840, 2160, 60, true))
+        );
+    }
+
+    #[test]
+    fn display_mode_side_is_none_in_mirror() {
+        assert_eq!(DisplayMode::Mirror.side(), None);
+        assert_eq!(
+            DisplayMode::Extend {
+                side: DisplaySide::Left
+            }
+            .side(),
+            Some(DisplaySide::Left)
+        );
+        assert_eq!(
+            DisplayMode::Extend {
+                side: DisplaySide::Right
+            }
+            .side(),
+            Some(DisplaySide::Right)
+        );
+    }
+
+    #[test]
+    fn display_side_parse_rejects_case_and_whitespace() {
+        // The bridge spelling is exact: only "left" / "right".
+        assert_eq!(DisplaySide::parse("Left"), None);
+        assert_eq!(DisplaySide::parse("LEFT"), None);
+        assert_eq!(DisplaySide::parse(" left"), None);
+        assert_eq!(DisplaySide::parse("right "), None);
+    }
+
+    #[test]
+    fn logical_size_clamps_a_non_positive_scale_to_one() {
+        // A scale of 0 (or negative) never divides by zero: the
+        // derivation clamps to 1, so the logical size is the
+        // physical size.
+        assert_eq!(
+            logical_size(Size::from((1920, 1080)), 0, Transform::Normal),
+            size(1920, 1080)
+        );
+        assert_eq!(
+            logical_size(Size::from((1920, 1080)), -2, Transform::Normal),
+            size(1920, 1080)
+        );
+    }
 }
