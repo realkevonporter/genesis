@@ -136,6 +136,29 @@ pub fn is_roundable(_maximized: bool, fullscreen: bool) -> bool {
     !fullscreen
 }
 
+/// Compile the rounded-corner program on this renderer, or `None`
+/// on failure (the caller renders square and remembers the failure
+/// so it never retries every frame). A compiled program is a GL
+/// object in its renderer's context: it must be compiled once per
+/// renderer and is not valid on any other renderer — P2 (mirror)
+/// compiles one per DRM device, because a secondary device has its
+/// own renderer (see `drm.rs`).
+pub fn compile_rounded_program(renderer: &mut GlesRenderer) -> Option<GlesTexProgram> {
+    match renderer.compile_custom_texture_shader(
+        ROUNDED_FRAG,
+        &[
+            UniformName::new("u_size", UniformType::_2f),
+            UniformName::new("u_radius", UniformType::_1f),
+        ],
+    ) {
+        Ok(program) => Some(program),
+        Err(err) => {
+            diag!("rounded-corner program failed to compile ({err:?}); windows stay square");
+            None
+        }
+    }
+}
+
 /// Compile the rounded-corner program once (lazily, on the first frame
 /// — the renderer does not exist at `GenesisState::new`) and store it
 /// on the state. On failure log once and remember it: the compositor
@@ -144,20 +167,13 @@ pub fn ensure_rounded_program(state: &mut GenesisState, renderer: &mut GlesRende
     if state.rounded_program.is_some() || state.rounded_program_failed {
         return;
     }
-    match renderer.compile_custom_texture_shader(
-        ROUNDED_FRAG,
-        &[
-            UniformName::new("u_size", UniformType::_2f),
-            UniformName::new("u_radius", UniformType::_1f),
-        ],
-    ) {
-        Ok(program) => {
+    match compile_rounded_program(renderer) {
+        Some(program) => {
             state.rounded_program = Some(program);
             marker!("ROUNDED PROGRAM compiled");
         }
-        Err(err) => {
+        None => {
             state.rounded_program_failed = true;
-            diag!("rounded-corner program failed to compile ({err:?}); windows stay square");
         }
     }
 }

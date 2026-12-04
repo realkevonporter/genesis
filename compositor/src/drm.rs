@@ -37,10 +37,30 @@
 //!   the connector, so the re-probe is the source of truth. A newly
 //!   appearing DRM device arrives as `UdevEvent::Added` and is
 //!   claimed the same way as at startup.
-//! * Mode setting is each connector's native (preferred, else
-//!   largest) mode at startup (P2 picks a common mode for mirror).
+//! * Mode setting is the mirror mode at startup (P2): the common
+//!   mode (§3(d) of the HDMI scope) — the highest size every claimed
+//!   connector supports, preferring the external display's preferred
+//!   mode when it is in the intersection; each connector keeps its
+//!   native mode (preferred, else largest) when there is no common
+//!   size. A hotplugged connector joins the mirror at the primary's
+//!   mode size when it supports it, else its native mode — the
+//!   primary's mode never changes after startup, so a hotplug never
+//!   re-modesets the internal display.
 //!   Integer scale (`--scale`, default 1) and static rotation
 //!   (`--rotate`, set at startup) only.
+//! * Rendering (P2): the same scene — the primary output's scene,
+//!   layer surfaces included — is rendered through every claimed
+//!   output's `DrmCompositor`. The scene is collected once per
+//!   renderer (for the primary output) and the same element list is
+//!   presented on each output of that renderer's device, so the
+//!   external display shows the desktop, not just the windows:
+//!   layer surfaces live only on the primary output's layer map, so
+//!   collecting per output would leave the shell (wallpaper, top
+//!   bar, dock) off the external display. Frame callbacks and
+//!   presentation feedback are sent once per round, when any output
+//!   presented. A secondary output's render failure is logged and
+//!   skipped, never fatal — the internal display is never disturbed
+//!   by the external one.
 //! * Rendering is the GLES renderer primary
 //!   (`backend::renderer::gles` + `wayland::dmabuf` + GBM allocator)
 //!   with the Pixman renderer as fallback when GLES init fails or when
@@ -134,7 +154,7 @@ use smithay::{
                 memory::MemoryRenderBufferRenderElement, surface::WaylandSurfaceRenderElement,
                 utils::CropRenderElement, Element, RenderElement, Wrap,
             },
-            gles::{GlesRenderer, GlesTexture},
+            gles::{GlesRenderer, GlesTexProgram, GlesTexture},
             pixman::PixmanRenderer,
             Bind, Color32F, ExportMem, ImportAll, ImportDma, ImportDmaWl, ImportMem, ImportMemWl,
             Offscreen, Renderer, Texture,
@@ -288,9 +308,19 @@ struct DrmDeviceState {
     /// The renderer for this device's outputs. `None` on the primary
     /// device: its renderer lives in `GenesisState.drm_renderer`
     /// (the dmabuf handler imports client buffers into it).
-    /// Secondary devices keep theirs here; P2 renders the secondary
-    /// output through it.
+    /// Secondary devices keep theirs here; P2 renders their outputs
+    /// through it (see `render_drm`).
     renderer: Option<DrmRenderer>,
+    /// The rounded-corner program compiled on this device's
+    /// renderer, if any. A GL program lives in its renderer's
+    /// context and is not valid on another device's renderer, so
+    /// each device compiles its own (P2) — see
+    /// `rounded::compile_rounded_program`. `None` on the primary
+    /// device: its program lives in `GenesisState.rounded_program`.
+    rounded_program: Option<GlesTexProgram>,
+    /// Whether this device's rounded-corner program failed to
+    /// compile: the device renders square and never retries.
+    rounded_program_failed: bool,
     /// Outputs claimed on this device, primary first within the device.
     outputs: Vec<DrmOutput>,
     /// The DRM notifier for this device, until its calloop source is
@@ -366,11 +396,12 @@ pub struct DrmOutput {
     connector: connector::Handle,
     /// The CRTC driving the output.
     crtc: crtc::Handle,
-    /// The output's mode (the connector's native mode, picked at
-    /// claim). Nothing in P1 reads it back — the mode is consumed
-    /// by the surface at claim time — but P2's per-output render
-    /// reads it (frame rate, mode info).
-    #[allow(dead_code)]
+    /// The output's mode (the mirror mode at claim — the common
+    /// mode at startup, the primary's mode size on hotplug — or the
+    /// connector's native mode when there is no common size). Read
+    /// back by P2: the primary output's mode size is the mirror size
+    /// a hotplugged connector joins at (see
+    /// `DrmBackend::mirror_mode_size`).
     mode: DrmMode,
     /// The wl output this DRM output drives (the same object as the
     /// entry in `GenesisState.outputs`).
@@ -399,12 +430,19 @@ struct DrmBackend {
 }
 
 impl DrmBackend {
-    /// The primary output's DRM state, if any. The primary output is
-    /// the first output claimed at startup (the internal panel when
-    /// one is claimed — the choice is inline in `run_standalone`,
-    /// step 4).
-    fn primary_output_mut(&mut self) -> Option<&mut DrmOutput> {
-        self.devices.first_mut()?.outputs.first_mut()
+    /// The mirror mode's size: the primary output's mode size. A
+    /// hotplugged connector joins the mirror at this size when it
+    /// supports it (P2); the primary's mode never changes after
+    /// startup, so the internal display is never re-modeset by a
+    /// hotplug event. `(0, 0)` when there is no primary output —
+    /// it matches no real mode, so a join with it falls back to the
+    /// connector's native mode.
+    fn mirror_mode_size(&self) -> (u16, u16) {
+        self.devices
+            .first()
+            .and_then(|device| device.outputs.first())
+            .map(|output| output.mode.size())
+            .unwrap_or((0, 0))
     }
 
     /// Find a device by kernel device id.
@@ -481,8 +519,37 @@ struct PickedConnector {
     connector: connector::Handle,
     crtc: crtc::Handle,
     mode: DrmMode,
+    /// Every mode the connector reports: the mirror-mode selection
+    /// (P2) needs the full list, not just the native mode — and a
+    /// hotplugged connector joins the mirror at the primary's mode
+    /// size only when its list contains a mode at that size.
+    modes: Vec<DrmMode>,
     physical_mm: Option<(u32, u32)>,
     is_internal: bool,
+}
+
+impl PickedConnector {
+    /// Set this pick's mode to the connector's mode for the mirror
+    /// size (P2): its preferred mode at that size, else the highest
+    /// refresh at that size. Returns `false` — and the pick keeps
+    /// its native mode — when the connector reports no mode at that
+    /// size (no common size: the external display scales, HDMI
+    /// §3(d) fallback).
+    fn apply_mirror_size(&mut self, size: (u16, u16)) -> bool {
+        let mirror_modes: Vec<MirrorMode> = self.modes.iter().map(MirrorMode::from).collect();
+        let Some(want) = mirror_mode_for_size(&mirror_modes, size) else {
+            return false;
+        };
+        let Some(mode) = self
+            .modes
+            .iter()
+            .find(|mode| MirrorMode::from(*mode) == want)
+        else {
+            return false;
+        };
+        self.mode = *mode;
+        true
+    }
 }
 
 impl PickedConnector {
@@ -534,6 +601,94 @@ fn pick_crtc(
             .find(|crtc| !used_crtcs.contains(crtc))
             .copied()
     })
+}
+
+/// A connector mode reduced to what mirror selection needs: size,
+/// refresh, and whether it is the connector's preferred mode.
+/// `DrmMode` wraps the raw `drm_mode_modeinfo` and has no public
+/// constructor, so the selection logic works on this plain struct
+/// and converts at the boundary — which also keeps the selection
+/// unit-testable without a DRM device. Two connectors' `DrmMode`s
+/// for "the same" mode differ in clock and blanking timings, so
+/// modes are never compared with `==`: only by size (and, within a
+/// size, by refresh / preferred).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MirrorMode {
+    width: u16,
+    height: u16,
+    refresh: u32,
+    preferred: bool,
+}
+
+impl From<&DrmMode> for MirrorMode {
+    fn from(mode: &DrmMode) -> Self {
+        let (width, height) = mode.size();
+        Self {
+            width,
+            height,
+            refresh: mode.vrefresh(),
+            preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+        }
+    }
+}
+
+/// Pick the mirror size for a set of claimed connectors (HDMI
+/// §3(d)). `connectors` is one `(modes, is_internal, native_size)`
+/// per claimed connector, primary first: the connector's reported
+/// modes, whether it is an internal panel, and the size of the mode
+/// it would use on its own (its native mode).
+///
+/// - No external connector: the primary's native size — a single
+///   output keeps exactly today's behaviour.
+/// - Otherwise: the largest size every connector supports (by
+///   area), preferring the first external connector's preferred
+///   mode's size when it is in the intersection.
+/// - `None` when the size intersection is empty: each connector
+///   keeps its native mode and the external display scales (the
+///   §3(d) fallback).
+fn pick_mirror_size(connectors: &[(&[MirrorMode], bool, (u16, u16))]) -> Option<(u16, u16)> {
+    let (_, _, native_size) = connectors.first()?;
+    if !connectors.iter().any(|(_, is_internal, _)| !is_internal) {
+        return Some(*native_size);
+    }
+    let mut common: HashSet<(u16, u16)> = connectors[0]
+        .0
+        .iter()
+        .map(|mode| (mode.width, mode.height))
+        .collect();
+    for (modes, _, _) in &connectors[1..] {
+        let sizes: HashSet<(u16, u16)> =
+            modes.iter().map(|mode| (mode.width, mode.height)).collect();
+        common.retain(|size| sizes.contains(size));
+    }
+    if common.is_empty() {
+        return None;
+    }
+    let external_preferred = connectors
+        .iter()
+        .find(|(_, is_internal, _)| !is_internal)
+        .and_then(|(modes, _, _)| modes.iter().find(|mode| mode.preferred))
+        .map(|mode| (mode.width, mode.height));
+    if let Some(size) = external_preferred {
+        if common.contains(&size) {
+            return Some(size);
+        }
+    }
+    common
+        .into_iter()
+        .max_by_key(|(width, height)| (u32::from(*width) * u32::from(*height), *width, *height))
+}
+
+/// The mode for a mirror size, from one connector's modes: its
+/// preferred mode at that size, else the highest refresh at that
+/// size. `None` when the connector reports no mode at that size —
+/// the caller keeps the connector's native mode.
+fn mirror_mode_for_size(modes: &[MirrorMode], size: (u16, u16)) -> Option<MirrorMode> {
+    modes
+        .iter()
+        .filter(|mode| (mode.width, mode.height) == size)
+        .max_by_key(|mode| (mode.preferred, mode.refresh))
+        .copied()
 }
 
 /// A connector's native mode: the preferred mode, else the largest by
@@ -597,11 +752,32 @@ fn pick_all_outputs(
             connector: *handle,
             crtc,
             mode,
+            modes: info.modes().to_vec(),
             physical_mm: info.size(),
             is_internal,
         });
     }
     Ok(picks)
+}
+
+/// The mirror size for a set of picks (P2): [`pick_mirror_size`]
+/// over the picks' mode lists, primary first. Used at startup, over
+/// every claimed connector on every device, before any output is
+/// claimed — the picks' modes are rewritten to it by the caller.
+fn pick_mirror_size_for_picks<'a>(
+    picks: impl Iterator<Item = &'a PickedConnector>,
+) -> Option<(u16, u16)> {
+    let picks: Vec<&PickedConnector> = picks.collect();
+    let converted: Vec<Vec<MirrorMode>> = picks
+        .iter()
+        .map(|pick| pick.modes.iter().map(MirrorMode::from).collect())
+        .collect();
+    let connectors: Vec<(&[MirrorMode], bool, (u16, u16))> = picks
+        .iter()
+        .zip(converted.iter())
+        .map(|(pick, modes)| (modes.as_slice(), pick.is_internal, pick.mode.size()))
+        .collect();
+    pick_mirror_size(&connectors)
 }
 
 /// An opened DRM device that yielded at least one connected
@@ -660,15 +836,43 @@ fn create_gles_renderer(
 /// the frame itself failed or was empty: the offscreen render is
 /// independent of the DRM compositor's damage tracker and page-flip
 /// queue, so a capture request always gets its reply.
+/// Render one frame through the DRM compositor, if there is damage.
+/// Returns `true` when a frame was queued on any output
+/// (page-flip scheduled). The renderer is taken out of the state for
+/// the render and put back afterwards: the borrow cannot overlap the
+/// state's own borrow.
+///
+/// P2 (mirror): the scene is collected once per renderer — for the
+/// primary output — and the same element list is presented on every
+/// claimed output of that renderer's device (see `render_with` and
+/// the `render_device_*` helpers). Layer surfaces live only on the
+/// primary output's layer map, so collecting per output would leave
+/// the shell (wallpaper, top bar, dock) off the external display;
+/// the primary's scene is the whole desktop, and every output shows
+/// it. A secondary output's render failure is logged and skipped,
+/// never fatal — the internal display is never disturbed by the
+/// external one (HDMI §3(b)).
+///
+/// Frame callbacks and presentation feedback are sent once per
+/// round, after every output has rendered, when any output
+/// presented — not per output, and not inside `render_with`.
+///
+/// A pending capture is served after the presented frame, even when
+/// the frame itself failed or was empty: the offscreen render is
+/// independent of the DRM compositor's damage tracker and page-flip
+/// queue, so a capture request always gets its reply. The capture
+/// renders the primary's scene only.
 fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Error>> {
     let StandaloneLoop { state, drm, .. } = data;
     if drm.paused {
         crate::capture::fail_pending_capture(state, "output paused");
         return Ok(false);
     }
-    // P1 renders the primary output only; secondary outputs are
-    // claimed and modeset (black) until P2 renders the scene on them.
-    let Some(output) = drm.primary_output_mut() else {
+    let Some(primary_device) = drm.devices.first_mut() else {
+        crate::capture::fail_pending_capture(state, "no output");
+        return Ok(false);
+    };
+    let Some((primary_output, extra_outputs)) = primary_device.outputs.split_first_mut() else {
         crate::capture::fail_pending_capture(state, "no output");
         return Ok(false);
     };
@@ -676,23 +880,47 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
         crate::capture::fail_pending_capture(state, "no renderer");
         return Ok(false);
     };
-    let presented = match renderer {
+    let mut presented_any = false;
+    let mut presented_primary = false;
+    // The primary render's error propagates, as before: a frame
+    // collect failure or a primary present failure is the render
+    // error for the round. Secondary outputs never propagate (see
+    // the `render_device_*` helpers).
+    let mut primary_result: Result<(), Box<dyn std::error::Error>> = Ok(());
+    match renderer {
         DrmRenderer::Gles(mut renderer) => {
             // Polish surface (b): compile the rounded-corner program on
             // the first frame (lazy — the renderer is created above).
             ensure_rounded_program(state, &mut renderer);
+            let program = state.rounded_program.clone();
             // The frame and the capture collect independently, as
             // before: a frame collect failure propagates as the render
             // error, while a capture collect failure becomes the
             // capture's error reply.
-            let result = match collect_drm_elements_gles(state, &mut renderer) {
+            match collect_drm_elements_gles(state, &mut renderer, program.as_ref()) {
                 Ok(elements) => {
-                    render_with(state, &mut output.compositor, &mut *renderer, &elements)
+                    match render_with(&mut primary_output.compositor, &mut *renderer, &elements) {
+                        Ok(true) => {
+                            presented_primary = true;
+                            presented_any = true;
+                        }
+                        Ok(false) => {}
+                        Err(err) => primary_result = Err(err),
+                    }
+                    for output in extra_outputs.iter_mut() {
+                        match render_with(&mut output.compositor, &mut *renderer, &elements) {
+                            Ok(true) => presented_any = true,
+                            Ok(false) => {}
+                            Err(err) => {
+                                diag!("render failed on output {}: {err}", output.output.name())
+                            }
+                        }
+                    }
                 }
-                Err(err) => Err(err),
-            };
+                Err(err) => primary_result = Err(err),
+            }
             if let Some(request) = state.capture_request.take() {
-                match collect_drm_elements_gles(state, &mut renderer) {
+                match collect_drm_elements_gles(state, &mut renderer, program.as_ref()) {
                     Ok(elements) => run_capture_drm::<
                         GlesRenderer,
                         GlesTexture,
@@ -706,15 +934,30 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                 }
             }
             state.drm_renderer = Some(DrmRenderer::Gles(renderer));
-            result?
         }
         DrmRenderer::Pixman(mut renderer) => {
-            let result = match collect_drm_elements(state, &mut renderer) {
+            match collect_drm_elements(state, &mut renderer) {
                 Ok(elements) => {
-                    render_with(state, &mut output.compositor, &mut renderer, &elements)
+                    match render_with(&mut primary_output.compositor, &mut renderer, &elements) {
+                        Ok(true) => {
+                            presented_primary = true;
+                            presented_any = true;
+                        }
+                        Ok(false) => {}
+                        Err(err) => primary_result = Err(err),
+                    }
+                    for output in extra_outputs.iter_mut() {
+                        match render_with(&mut output.compositor, &mut renderer, &elements) {
+                            Ok(true) => presented_any = true,
+                            Ok(false) => {}
+                            Err(err) => {
+                                diag!("render failed on output {}: {err}", output.output.name())
+                            }
+                        }
+                    }
                 }
-                Err(err) => Err(err),
-            };
+                Err(err) => primary_result = Err(err),
+            }
             if let Some(request) = state.capture_request.take() {
                 match collect_drm_elements(state, &mut renderer) {
                     Ok(elements) => run_capture_drm::<
@@ -730,10 +973,40 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                 }
             }
             state.drm_renderer = Some(DrmRenderer::Pixman(renderer));
-            result?
         }
-    };
-    if presented && state.frames_presented == 0 {
+    }
+    // Secondary devices: each renders the same scene through its own
+    // renderer (see the `render_device_*` helpers). Their errors are
+    // logged there, never propagated.
+    for device_state in drm.devices.iter_mut().skip(1) {
+        let Some(renderer) = device_state.renderer.take() else {
+            continue;
+        };
+        match renderer {
+            DrmRenderer::Gles(mut renderer) => {
+                if render_device_gles(state, device_state, &mut renderer) {
+                    presented_any = true;
+                }
+                device_state.renderer = Some(DrmRenderer::Gles(renderer));
+            }
+            DrmRenderer::Pixman(mut renderer) => {
+                if render_device_pixman(state, device_state, &mut renderer) {
+                    presented_any = true;
+                }
+                device_state.renderer = Some(DrmRenderer::Pixman(renderer));
+            }
+        }
+    }
+    // The primary render's error propagates (as before): no frame
+    // callbacks, and `needs_redraw` stays set so the next round
+    // retries.
+    primary_result?;
+    if presented_any {
+        let time = state.start_time.elapsed().as_millis() as u32;
+        send_frames(state, time);
+        send_presentation_feedback(state);
+    }
+    if presented_primary && state.frames_presented == 0 {
         let first_frame_ms = state.start_time.elapsed().as_millis();
         marker!(
             "FIRST FRAME PRESENTED output={}x{} backend=drm first_frame_ms={}",
@@ -751,14 +1024,86 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
             data.started_at.elapsed().as_millis()
         );
     }
-    if presented {
+    if presented_primary {
         state.frames_presented += 1;
         // A cleared frame was just presented while locked: the pending
         // lock confirmation may now be sent (see `session_lock.rs`).
         state.confirm_pending_lock();
     }
     state.needs_redraw = false;
-    Ok(presented)
+    Ok(presented_any)
+}
+
+/// Render the primary's scene on every output of one secondary
+/// device through that device's GLES renderer; returns whether any
+/// output presented a frame. The scene is collected once (for the
+/// primary output — see `render_drm`) and the same element list is
+/// presented on each of the device's outputs, so the external
+/// display shows the whole desktop including the shell. A
+/// per-output failure is logged and skipped, never fatal.
+fn render_device_gles(
+    state: &mut GenesisState,
+    device: &mut DrmDeviceState,
+    renderer: &mut GlesRenderer,
+) -> bool {
+    if device.rounded_program.is_none() && !device.rounded_program_failed {
+        match crate::rounded::compile_rounded_program(renderer) {
+            Some(program) => device.rounded_program = Some(program),
+            None => device.rounded_program_failed = true,
+        }
+    }
+    let program = device.rounded_program.clone();
+    let elements = match collect_drm_elements_gles(state, renderer, program.as_ref()) {
+        Ok(elements) => elements,
+        Err(err) => {
+            diag!(
+                "cannot collect scene for DRM device {}: {err}",
+                device.dev_id
+            );
+            return false;
+        }
+    };
+    let mut presented = false;
+    for output in device.outputs.iter_mut() {
+        match render_with(&mut output.compositor, renderer, &elements) {
+            Ok(true) => presented = true,
+            Ok(false) => {}
+            Err(err) => diag!("render failed on output {}: {err}", output.output.name()),
+        }
+    }
+    presented
+}
+
+/// Render the primary's scene on every output of one secondary
+/// device through that device's Pixman renderer; returns whether
+/// any output presented a frame. Same contract as
+/// `render_device_gles` (a per-output failure is logged and
+/// skipped, never fatal); the Pixman path renders square, as the
+/// primary device's Pixman fallback does.
+fn render_device_pixman(
+    state: &mut GenesisState,
+    device: &mut DrmDeviceState,
+    renderer: &mut PixmanRenderer,
+) -> bool {
+    let elements = match collect_drm_elements(state, renderer) {
+        Ok(elements) => elements,
+        Err(err) => {
+            diag!(
+                "cannot collect scene for DRM device {}: {err}",
+                device.dev_id
+            );
+            return false;
+        }
+    };
+    let mut presented = false;
+    for output in device.outputs.iter_mut() {
+        match render_with(&mut output.compositor, renderer, &elements) {
+            Ok(true) => presented = true,
+            Ok(false) => {}
+            Err(err) => diag!("render failed on output {}: {err}", output.output.name()),
+        }
+    }
+    presented
 }
 
 /// Assemble the DRM scene's element list in front-to-back order
@@ -804,6 +1149,12 @@ fn assemble_drm_scene<E>(cursor: Option<E>, popups: Vec<E>, space: Vec<E>) -> Ve
 /// frame and the capture pass so both render the same scene —
 /// including the cursor, which the standalone backend draws but the
 /// nested backend leaves to the parent compositor.
+///
+/// The scene is always collected for the PRIMARY output
+/// (`state.output`): P2 renders this same list on every claimed
+/// output (see `render_drm`), because the layer surfaces live only
+/// on the primary output's layer map — collecting per output would
+/// leave the shell off the external display.
 ///
 /// Generic over the element enum `E` so the GLES and Pixman paths
 /// share one scene body: the GLES path uses the concrete
@@ -908,12 +1259,18 @@ where
 /// toplevel windows rounded (polish surface (b)). The swap is the
 /// same shape as the nested backend's (`backend.rs`): only Wrapped
 /// roots are replaced, in place, so stacking order is preserved.
+/// `rounded_program` is the program compiled on THIS renderer
+/// (`None` when compilation failed — windows render square): a
+/// program is a GL object in its renderer's context and is not
+/// valid on another renderer's (P2: each DRM device compiles its
+/// own — see `rounded::compile_rounded_program`).
 fn collect_drm_elements_gles(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
+    rounded_program: Option<&GlesTexProgram>,
 ) -> Result<Vec<DrmGlesRenderElements>, Box<dyn std::error::Error>> {
     let mut elements = collect_drm_scene(state, renderer)?;
-    if let Some(program) = &state.rounded_program {
+    if let Some(program) = rounded_program {
         let roundable = roundable_windows(state);
         if !roundable.is_empty() {
             let scale = Scale::from(state.output_scale as f64);
@@ -1008,9 +1365,13 @@ fn run_capture_drm<R, T, E>(
 /// memory-backed element, not a surface element. The element list is
 /// collected by the caller (`render_drm` arm) so the GLES path can use
 /// the concrete `DrmGlesRenderElements` and the Pixman path the generic
-/// `DrmRenderElements<R>`.
+/// `DrmRenderElements<R>`. Frame callbacks and presentation-time
+/// feedback are NOT sent here: P2 presents the same scene on several
+/// outputs, and the caller (`render_drm`) sends them once per round,
+/// when any output presented — a surface's content is "presented"
+/// only when it reaches a screen, and it reaches every screen in
+/// the same round.
 fn render_with<R, E>(
-    state: &mut GenesisState,
     compositor: &mut GenesisDrmCompositor,
     renderer: &mut R,
     elements: &[E],
@@ -1054,12 +1415,6 @@ where
         return Ok(false);
     }
     compositor.queue_frame(())?;
-    let time = state.start_time.elapsed().as_millis() as u32;
-    send_frames(state, time);
-    // Presentation-time feedback is sent only for a frame that was
-    // actually queued: a surface's content is "presented" only when
-    // it reaches the screen.
-    send_presentation_feedback(state);
     Ok(true)
 }
 
@@ -1160,9 +1515,12 @@ impl DrmDeviceState {
     /// output, register it with the state, modeset its surface, and
     /// build its DRM compositor. `renderer_formats` / `cursor_size`
     /// come from this device's renderer (the primary device's live
-    /// in the state — see the caller). The output is NOT rendered
-    /// yet (P2) — the modeset leaves it black until then. The
-    /// caller pushes the returned `DrmOutput` into `self.outputs`.
+    /// in the state — see the caller). The caller pushes the returned
+    /// `DrmOutput` into `self.outputs`. Claiming requests a redraw:
+    /// a hotplugged output must light up with the desktop in the
+    /// next round, not wait for the next damage event — and its
+    /// compositor's damage tracker starts with the scene damaged, so
+    /// the first render presents (P2).
     fn claim_output(
         &mut self,
         dh: &DisplayHandle,
@@ -1176,6 +1534,7 @@ impl DrmDeviceState {
         let name = spec.name;
         let wl_output = output_mod::create_output_with(dh, spec);
         state.add_output(wl_output.clone(), Point::from((0, 0)));
+        state.needs_redraw = true;
         let conn_name = connector_name(&self.device, pick.connector);
         let surface = self
             .device
@@ -1294,7 +1653,11 @@ fn release_output(
 /// it has connected connectors, build its device state (GBM +
 /// renderer) and claim its outputs. A device with no connected
 /// connector is logged and ignored. The notifier is recorded for the
-/// per-round drain (`pending_notifiers`).
+/// per-round drain (`pending_notifiers`). `mirror_size` is the
+/// primary output's mode size (P2): a connector on the new device
+/// joins the mirror at that size when it supports it, else its
+/// native mode — the primary's mode never changes (see
+/// `DrmBackend::mirror_mode_size`).
 #[allow(clippy::too_many_arguments)]
 fn claim_new_device(
     session: &mut LibSeatSession,
@@ -1308,6 +1671,7 @@ fn claim_new_device(
     rotate: Transform,
     no_gles: bool,
     next_output_number: &mut u32,
+    mirror_size: (u16, u16),
 ) {
     let (device, device_fd, notifier) = match open_drm_device(session, path) {
         Ok(triple) => triple,
@@ -1316,7 +1680,7 @@ fn claim_new_device(
             return;
         }
     };
-    let picks = match pick_all_outputs(&device, &HashSet::new(), false) {
+    let mut picks = match pick_all_outputs(&device, &HashSet::new(), false) {
         Ok(picks) => picks,
         Err(err) => {
             diag!(
@@ -1332,6 +1696,22 @@ fn claim_new_device(
             path.display()
         );
         return;
+    }
+    // P2: join the mirror at the primary's mode size when the
+    // connector supports it; `(0, 0)` means no primary output (it
+    // matches no real mode) and every pick keeps its native mode.
+    if mirror_size != (0, 0) {
+        for pick in picks.iter_mut() {
+            if !pick.apply_mirror_size(mirror_size) {
+                diag!(
+                    "new DRM device {}: connector {:?} has no mode for mirror size {}x{}; using native",
+                    path.display(),
+                    pick.connector,
+                    mirror_size.0,
+                    mirror_size.1
+                );
+            }
+        }
     }
     let gbm = match GbmDevice::new(device_fd.clone()) {
         Ok(gbm) => gbm,
@@ -1356,6 +1736,8 @@ fn claim_new_device(
         gbm,
         egl_display,
         renderer: Some(renderer),
+        rounded_program: None,
+        rounded_program_failed: false,
         outputs: Vec::new(),
         notifier: Some(notifier),
         notifier_token: None,
@@ -1400,7 +1782,11 @@ fn claim_new_device(
 /// the connector, so the re-probe (`force_probe = true`) is the
 /// source of truth. Returns `true` when the primary connector was
 /// lost — the caller takes the fatal path; the primary output is
-/// never released here.
+/// never released here. `mirror_size` is the primary output's mode
+/// size (P2): a newly connected connector joins the mirror at that
+/// size when it supports it, else its native mode — the primary's
+/// mode never changes, so the internal display is never re-modeset
+/// (see `DrmBackend::mirror_mode_size`).
 #[allow(clippy::too_many_arguments)]
 fn reprobe_device(
     device_state: &mut DrmDeviceState,
@@ -1410,6 +1796,7 @@ fn reprobe_device(
     rotate: Transform,
     primary_connector: Option<connector::Handle>,
     next_output_number: &mut u32,
+    mirror_size: (u16, u16),
 ) -> bool {
     // The renderer formats come from this device's renderer — the
     // primary device's lives in the state, secondary devices keep
@@ -1459,10 +1846,11 @@ fn reprobe_device(
             diag!("hotplugged connector {handle:?} has no free CRTC (all pipes in use)");
             continue;
         };
-        let pick = PickedConnector {
+        let mut pick = PickedConnector {
             connector: *handle,
             crtc,
             mode: native_mode(info),
+            modes: info.modes().to_vec(),
             physical_mm: info.size(),
             is_internal: matches!(
                 info.interface(),
@@ -1471,6 +1859,17 @@ fn reprobe_device(
                     | connector::Interface::DSI
             ),
         };
+        // P2: join the mirror at the primary's mode size when the
+        // connector supports it; `(0, 0)` means no primary output
+        // (it matches no real mode) and the pick keeps its native
+        // mode.
+        if mirror_size != (0, 0) && !pick.apply_mirror_size(mirror_size) {
+            diag!(
+                "hotplugged connector {handle:?} has no mode for mirror size {}x{}; using native",
+                mirror_size.0,
+                mirror_size.1
+            );
+        }
         let name = format!("SEVYN-{next_output_number}");
         *next_output_number += 1;
         let conn_name = connector_name(&device_state.device, pick.connector);
@@ -1597,6 +1996,45 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         return Err(format!("no usable DRM output on any device: {last_error}").into());
     }
 
+    // 3b. P2 (mirror): one mode for every claimed output — the
+    // common mode (HDMI §3(d)): the highest size every connector
+    // supports, preferring the first external connector's preferred
+    // mode when it is in the intersection. Each pick's mode becomes
+    // its connector's mode for that size; a connector with no mode
+    // at the size keeps its native mode (no common size — the
+    // external display scales). The primary pick below therefore
+    // already carries the mirror mode, and the `READY` / `OUTPUT
+    // CLAIMED` lines name it per output — the GF65 proof reads the
+    // picked mode from the log.
+    {
+        let total: usize = opened.iter().map(|device| device.picks.len()).sum();
+        match pick_mirror_size_for_picks(opened.iter().flat_map(|device| device.picks.iter())) {
+            Some(size) => {
+                let mut applied = 0;
+                for opened_device in opened.iter_mut() {
+                    for pick in opened_device.picks.iter_mut() {
+                        if pick.apply_mirror_size(size) {
+                            applied += 1;
+                        }
+                    }
+                }
+                marker!(
+                    "MIRROR MODE mode={}x{} outputs={} common={}/{}",
+                    size.0,
+                    size.1,
+                    total,
+                    applied,
+                    total
+                );
+            }
+            None => {
+                marker!(
+                    "MIRROR MODE fallback=native-per-output reason=no-common-mode outputs={total}"
+                );
+            }
+        }
+    }
+
     // 4. The primary output: the internal panel when one is claimed,
     // else the first output claimed. The
     // primary device is moved first and its primary pick first, so
@@ -1635,7 +2073,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
     ));
     let primary_name = connector_name(&opened[0].device, primary_pick.connector);
     diag!(
-        "DRM output: {primary_name} native mode {mode_w}x{mode_h}@{mode_refresh} scale={} rotate={:?}",
+        "DRM output: {primary_name} mode {mode_w}x{mode_h}@{mode_refresh} scale={} rotate={:?}",
         config.scale,
         config.rotate
     );
@@ -1697,6 +2135,8 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
             gbm,
             egl_display,
             renderer: None,
+            rounded_program: None,
+            rounded_program_failed: false,
             outputs: Vec::new(),
             notifier: Some(notifier),
             notifier_token: None,
@@ -1870,6 +2310,9 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         move |event, _, data: &mut StandaloneLoop| match event {
             UdevEvent::Added { device_id, path } => {
                 let dh = data.display.handle();
+                // Computed before the mutable borrows below: the
+                // mirror size is a value, copied out here.
+                let mirror_size = data.drm.mirror_mode_size();
                 claim_new_device(
                     &mut data.drm.session,
                     &mut data.drm.devices,
@@ -1882,6 +2325,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     rotate,
                     no_gles,
                     &mut data.next_output_number,
+                    mirror_size,
                 );
             }
             UdevEvent::Changed { device_id } => {
@@ -1892,6 +2336,8 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     .first()
                     .and_then(|device| device.outputs.first())
                     .map(|output| output.connector);
+                // Computed before the mutable device borrow below.
+                let mirror_size = data.drm.mirror_mode_size();
                 let Some(device_state) = data.drm.device_mut(device_id) else {
                     diag!("DRM device changed: id {device_id} (not claimed)");
                     return;
@@ -1904,6 +2350,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     rotate,
                     primary_connector,
                     &mut data.next_output_number,
+                    mirror_size,
                 );
                 if primary_lost {
                     marker!("DRM OUTPUT LOST device={device_id} (primary connector disconnected)");
@@ -2241,5 +2688,119 @@ mod tests {
         let assembled = assemble_drm_scene(None, vec![popup], vec![space]);
         let actual: Vec<Id> = assembled.iter().map(|e| e.id().clone()).collect();
         assert_eq!(actual, expected);
+    }
+
+    /// A `MirrorMode` literal for the selection tests.
+    fn mode(width: u16, height: u16, refresh: u32, preferred: bool) -> MirrorMode {
+        MirrorMode {
+            width,
+            height,
+            refresh,
+            preferred,
+        }
+    }
+
+    /// §3(d), single output: the mirror size is the primary's native
+    /// size — a single output keeps exactly today's behaviour, even
+    /// when the connector lists a larger non-preferred mode.
+    #[test]
+    fn mirror_size_single_output_keeps_native() {
+        let modes = [mode(1920, 1080, 60, true), mode(2560, 1440, 60, false)];
+        let connectors: [(&[MirrorMode], bool, (u16, u16)); 1] = [(&modes, true, (1920, 1080))];
+        assert_eq!(pick_mirror_size(&connectors), Some((1920, 1080)));
+    }
+
+    /// §3(d), the typical GF65 case: laptop 1080p + 4K TV → mirror
+    /// at 1080p, the highest size both support (the TV upscales).
+    #[test]
+    fn mirror_size_laptop_plus_4k_tv_is_1080p() {
+        let internal = [mode(1920, 1080, 60, true), mode(1280, 720, 60, false)];
+        let external = [
+            mode(3840, 2160, 30, true),
+            mode(1920, 1080, 60, false),
+            mode(1280, 720, 60, false),
+        ];
+        let connectors: [(&[MirrorMode], bool, (u16, u16)); 2] = [
+            (&internal, true, (1920, 1080)),
+            (&external, false, (3840, 2160)),
+        ];
+        assert_eq!(pick_mirror_size(&connectors), Some((1920, 1080)));
+    }
+
+    /// §3(d): the external's preferred mode wins when it is in the
+    /// intersection, even when a larger size is also common.
+    #[test]
+    fn mirror_size_prefers_external_preferred_when_in_intersection() {
+        let internal = [mode(3840, 2160, 30, true), mode(1920, 1080, 60, false)];
+        let external = [mode(1920, 1080, 60, true), mode(3840, 2160, 30, false)];
+        let connectors: [(&[MirrorMode], bool, (u16, u16)); 2] = [
+            (&internal, true, (3840, 2160)),
+            (&external, false, (1920, 1080)),
+        ];
+        assert_eq!(pick_mirror_size(&connectors), Some((1920, 1080)));
+    }
+
+    /// §3(d): the external's preferred mode is outside the
+    /// intersection, so the mirror is the largest common size.
+    #[test]
+    fn mirror_size_external_preferred_outside_intersection_falls_to_largest_common() {
+        let internal = [mode(2560, 1440, 60, true), mode(1920, 1080, 60, false)];
+        let external = [mode(3840, 2160, 30, true), mode(1920, 1080, 60, false)];
+        let connectors: [(&[MirrorMode], bool, (u16, u16)); 2] = [
+            (&internal, true, (2560, 1440)),
+            (&external, false, (3840, 2160)),
+        ];
+        assert_eq!(pick_mirror_size(&connectors), Some((1920, 1080)));
+    }
+
+    /// §3(d) fallback: no common size → `None`, and each connector
+    /// keeps its native mode (the external display scales).
+    #[test]
+    fn mirror_size_empty_intersection_is_none() {
+        let internal = [mode(1920, 1080, 60, true)];
+        let external = [mode(1280, 1024, 60, true)];
+        let connectors: [(&[MirrorMode], bool, (u16, u16)); 2] = [
+            (&internal, true, (1920, 1080)),
+            (&external, false, (1280, 1024)),
+        ];
+        assert_eq!(pick_mirror_size(&connectors), None);
+    }
+
+    /// The mirror matches on size, not on refresh: the two
+    /// connectors need not agree on a refresh rate for the size to
+    /// be common (each CRTC runs its own timing for the size).
+    #[test]
+    fn mirror_size_matches_on_size_not_refresh() {
+        let internal = [mode(1920, 1080, 60, true)];
+        let external = [mode(1920, 1080, 50, false), mode(1920, 1080, 59, true)];
+        let connectors: [(&[MirrorMode], bool, (u16, u16)); 2] = [
+            (&internal, true, (1920, 1080)),
+            (&external, false, (1920, 1080)),
+        ];
+        assert_eq!(pick_mirror_size(&connectors), Some((1920, 1080)));
+    }
+
+    /// The per-connector mode for a mirror size — the hotplug join
+    /// rule: a connector joining the mirror at the primary's mode
+    /// size uses its preferred mode at that size, else the highest
+    /// refresh at that size; `None` (keep native) when it reports
+    /// no mode at that size.
+    #[test]
+    fn mirror_mode_for_size_prefers_preferred_then_highest_refresh() {
+        let modes = [
+            mode(1920, 1080, 50, false),
+            mode(1920, 1080, 60, true),
+            mode(1920, 1080, 75, false),
+        ];
+        assert_eq!(
+            mirror_mode_for_size(&modes, (1920, 1080)),
+            Some(mode(1920, 1080, 60, true))
+        );
+        let modes = [mode(1920, 1080, 50, false), mode(1920, 1080, 75, false)];
+        assert_eq!(
+            mirror_mode_for_size(&modes, (1920, 1080)),
+            Some(mode(1920, 1080, 75, false))
+        );
+        assert_eq!(mirror_mode_for_size(&modes, (1280, 720)), None);
     }
 }
