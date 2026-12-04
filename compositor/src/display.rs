@@ -118,6 +118,67 @@ pub struct RememberedDisplay {
     pub mode: (u16, u16),
 }
 
+/// One mode an output reports (P5): the size, the refresh rate,
+/// and whether the display marks it preferred (its native mode).
+/// The bridge `display-status` reply lists these per output, and
+/// `display-output` validates a requested size against them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeInfo {
+    pub w: u16,
+    pub h: u16,
+    pub refresh: u32,
+    pub preferred: bool,
+}
+
+/// Per-output display info (P5): the connector name, the mode in
+/// effect, and every mode the connector reports — the state-side
+/// copy the bridge `display-output` / `display-status` ops read
+/// (`GenesisState::output_display`, keyed by the wl output name).
+/// Populated by the standalone backend at claim, pruned on release,
+/// updated on re-modeset (see `drm.rs`). The nested backend claims
+/// no DRM output, so it never populates this map — the status op
+/// falls back to the space geometry there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputDisplay {
+    pub connector: String,
+    pub mode: ModeInfo,
+    pub modes: Vec<ModeInfo>,
+}
+
+/// Deduplicate a mode list by (size, refresh, preferred) and order
+/// it largest-first (by area, ties by highest refresh) — the order
+/// the Settings mode picker shows. A connector that reports the
+/// same mode twice (two refresh entries for one size, or a
+/// duplicated preferred flag) collapses to one entry.
+pub fn dedup_modes(modes: &[ModeInfo]) -> Vec<ModeInfo> {
+    let mut out: Vec<ModeInfo> = Vec::new();
+    for mode in modes {
+        if !out.contains(mode) {
+            out.push(*mode);
+        }
+    }
+    out.sort_by_key(|mode| {
+        (
+            std::cmp::Reverse(u32::from(mode.w) * u32::from(mode.h)),
+            std::cmp::Reverse(mode.refresh),
+            std::cmp::Reverse(mode.preferred),
+        )
+    });
+    out
+}
+
+/// The mode at a size, from a mode list: the display's preferred
+/// mode at that size, else the highest refresh at that size. `None`
+/// when the list has no mode at that size — the caller keeps the
+/// current mode (the `display-output` op refuses it instead).
+pub fn mode_at_size(modes: &[ModeInfo], w: u16, h: u16) -> Option<ModeInfo> {
+    modes
+        .iter()
+        .filter(|mode| mode.w == w && mode.h == h)
+        .max_by_key(|mode| (mode.preferred, mode.refresh))
+        .copied()
+}
+
 /// The logical size of a mode: the mode's physical size through the
 /// output transform, divided by the integer scale — the same
 /// derivation `run_standalone` uses for the primary output.
@@ -347,5 +408,62 @@ mod tests {
             logical_size(Size::from((1920, 1080)), 1, Transform::_90),
             size(1080, 1920)
         );
+    }
+
+    fn mode(w: u16, h: u16, refresh: u32, preferred: bool) -> ModeInfo {
+        ModeInfo {
+            w,
+            h,
+            refresh,
+            preferred,
+        }
+    }
+
+    #[test]
+    fn dedup_modes_collapses_duplicates_and_orders_largest_first() {
+        let modes = [
+            mode(1920, 1080, 60, false),
+            mode(3840, 2160, 60, true),
+            mode(1920, 1080, 60, false),
+            mode(1920, 1080, 144, false),
+            mode(1280, 720, 60, false),
+        ];
+        let deduped = dedup_modes(&modes);
+        assert_eq!(
+            deduped,
+            vec![
+                mode(3840, 2160, 60, true),
+                mode(1920, 1080, 144, false),
+                mode(1920, 1080, 60, false),
+                mode(1280, 720, 60, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn dedup_modes_of_an_empty_list_is_empty() {
+        assert!(dedup_modes(&[]).is_empty());
+    }
+
+    #[test]
+    fn mode_at_size_prefers_preferred_then_highest_refresh() {
+        let modes = [
+            mode(1920, 1080, 144, false),
+            mode(1920, 1080, 60, true),
+            mode(3840, 2160, 60, true),
+        ];
+        // Preferred wins over a higher refresh at the same size.
+        assert_eq!(
+            mode_at_size(&modes, 1920, 1080),
+            Some(mode(1920, 1080, 60, true))
+        );
+        // Without a preferred entry, the highest refresh wins.
+        let no_preferred = [mode(1920, 1080, 60, false), mode(1920, 1080, 120, false)];
+        assert_eq!(
+            mode_at_size(&no_preferred, 1920, 1080),
+            Some(mode(1920, 1080, 120, false))
+        );
+        // No mode at the size.
+        assert_eq!(mode_at_size(&modes, 800, 600), None);
     }
 }

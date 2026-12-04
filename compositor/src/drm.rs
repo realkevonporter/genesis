@@ -201,7 +201,7 @@ use smithay::{
 
 use crate::{
     diag,
-    display::{DisplayMode, DisplaySide},
+    display::{dedup_modes, DisplayMode, DisplaySide, ModeInfo, OutputDisplay},
     input as input_mod, marker, output as output_mod,
     render::{
         adopted_elements, cursor_element, default_cursor_element, lock_surface_elements,
@@ -1862,6 +1862,19 @@ impl DrmDeviceState {
             "OUTPUT CLAIMED name={name} connector={conn_name} mode={mode_w}x{mode_h}@{}",
             pick.mode.vrefresh()
         );
+        // P5: record the per-output display info (connector, current
+        // mode, reported modes) in the state, so the bridge
+        // `display-output` / `display-status` ops can read it
+        // without the DRM devices.
+        let modes: Vec<ModeInfo> = pick.modes.iter().map(mode_info).collect();
+        state.output_display.insert(
+            name.to_string(),
+            OutputDisplay {
+                connector: conn_name.clone(),
+                mode: mode_info(&pick.mode),
+                modes: dedup_modes(&modes),
+            },
+        );
         Ok(DrmOutput {
             connector: pick.connector,
             crtc: pick.crtc,
@@ -1889,6 +1902,18 @@ fn native_mode_from_modes(modes: &[DrmMode]) -> DrmMode {
             (preferred, w as u32 * h as u32, mode.vrefresh())
         })
         .expect("modes is non-empty")
+}
+
+/// A DRM mode as bridge-facing mode info (P5): size, refresh, and
+/// whether the display marks it preferred.
+fn mode_info(mode: &DrmMode) -> ModeInfo {
+    let (w, h) = mode.size();
+    ModeInfo {
+        w,
+        h,
+        refresh: mode.vrefresh(),
+        preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+    }
 }
 
 /// The space location for a newly claimed output (P3): mirror maps
@@ -2019,6 +2044,9 @@ fn release_output(
     // never recorded — see `record_display_memory`).
     let conn_name = connector_name(&device_state.device, removed.connector);
     record_display_memory(state, &conn_name, &removed);
+    // P5: drop its per-output display info with it — a re-plug
+    // re-claims the output and re-populates the entry.
+    state.output_display.remove(removed.output.name().as_str());
     if !state.remove_output(&removed.output) {
         diag!(
             "OUTPUT RELEASED name={} connector={connector:?}: not in state outputs",
@@ -2440,6 +2468,14 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
                         } else {
                             output.mode = mode;
                             effective_mode = mode;
+                            // P5: the mode in effect changed — keep
+                            // the state-side display info in sync, so
+                            // the bridge `display-status` reply
+                            // reports the real mode, not the
+                            // pre-switch one.
+                            if let Some(entry) = state.output_display.get_mut(wl.name().as_str()) {
+                                entry.mode = mode_info(&mode);
+                            }
                             let (w, h) = mode.size();
                             marker!(
                                 "DISPLAY MODESET name={} connector={conn_name} mode={w}x{h}@{}",
