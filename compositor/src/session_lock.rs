@@ -38,7 +38,7 @@
 //!   Smithay calls [`SessionLockHandler::unlock`], Genesis clears the
 //!   locked state and restores focus to the topmost window.
 //!
-//! ## Fail-closed
+//! ## Fail-closed — and the supervisor recovery (A3)
 //!
 //! Smithay 0.7.0 has no `destroyed` handler for the lock object: a lock
 //! client that disconnects (killed, crashed) without unlocking never
@@ -47,10 +47,21 @@
 //! (pruned by `prune_lock_surfaces`, run every loop iteration), the
 //! scene renders the clear colour only, and input goes nowhere. A
 //! later lock attempt is refused (`finished`) while the flag stands.
-//! Recovery is a reboot (a fresh compositor starts unlocked); there is
-//! no unlock-by-other-means, by design. The session-lock check proves
-//! this by killing the lock client and asserting the session is still
-//! locked (see `compositor/tests/session-lock-check.sh`, L4).
+//! The session-lock check proves this by killing the lock client and
+//! asserting the session is still locked (see
+//! `compositor/tests/session-lock-check.sh`, L4).
+//!
+//! The one recovery that is not a reboot is the supervisor-initiated
+//! unlock (A3, Kevon's decision 2026-12-04): the Runtime — the session
+//! supervisor, pid-bound at launch via `--runtime-pid` — may ask the
+//! compositor over the bridge (`supervisor-unlock`, see
+//! `runtime_bridge.rs`) to unlock a session whose lock client is dead.
+//! It is gated twice: the request must come from the supervisor's pid,
+//! and the session must have no live lock surface (the lock client
+//! really is dead). A live lock surface refuses it — the supervisor
+//! cannot unlock a lock screen that is still up. This is a recovery
+//! path for a dead lock client, not a general unlock API: there is
+//! still no unlock-by-other-means for anyone else.
 //!
 //! ## What is NOT locked
 //!
@@ -198,6 +209,72 @@ impl GenesisState {
         self.keyboard_focus_id = None;
         self.needs_redraw = true;
     }
+    /// The unlock itself, shared by the client's `unlock()` and the
+    /// supervisor recovery below: confirm any pending lock, clear the
+    /// locked flag and the lock surfaces, request a redraw, and
+    /// restore keyboard focus to the topmost window plus pointer
+    /// focus at the current pointer location (A2's re-dispatch — see
+    /// `unlock`). The caller is responsible for the gating: the
+    /// client path is the protocol's own `unlock`, and the supervisor
+    /// path is gated in [`GenesisState::supervisor_unlock`].
+    fn unlock_locked_session(&mut self) {
+        // The client asked to unlock before the cleared frame was
+        // presented (a ~one-frame race): confirm first, so the pending
+        // confirmation is not dropped into a `finished` for a client
+        // that already unlocked. In practice the client only unlocks
+        // after receiving `locked`, so this is normally a no-op.
+        self.confirm_pending_lock();
+        self.session_lock.locked = false;
+        self.session_lock.surfaces.clear();
+        self.needs_redraw = true;
+        marker!("SEVYN UNLOCK");
+        // Focus returns to the topmost window, exactly like a focused
+        // toplevel going away (see `reconcile_surfaces`).
+        let topmost = self.space.elements().next_back().cloned();
+        self.set_keyboard_focus(topmost.as_ref());
+        // Pointer focus too: it still points at the cleared lock
+        // surface (lock() cleared it to nothing, and nothing has
+        // re-dispatched it since), so re-dispatch it at the current
+        // pointer location — the client under the pointer gets a
+        // motion event and the POINTER FOCUS marker moves off the
+        // lock surface. Without this, pointer input after unlock goes
+        // nowhere until the user moves the pointer.
+        let location = self.pointer_location;
+        let serial = self.next_serial();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        crate::input::pointer_motion(self, location, serial, time);
+    }
+
+    /// Supervisor-initiated unlock (A3): recover a session whose lock
+    /// client died with no live lock surface. The supervisor is the
+    /// Runtime (see `runtime_bridge.rs` — the caller has already
+    /// verified the request came from the supervisor's pid). The gate
+    /// here is the lock state itself:
+    ///
+    /// * not locked → `Err("not locked")`: nothing to recover;
+    /// * locked with a live lock surface → `Err("lock client alive")`:
+    ///   the lock screen is still up, and the supervisor must not be
+    ///   able to unlock it — this is a recovery path, not a general
+    ///   unlock API;
+    /// * locked with no live lock surface → the same unlock the client
+    ///   itself would have taken, plus the `SEVYN SUPERVISOR UNLOCK`
+    ///   marker so the recovery is distinguishable in the log.
+    pub fn supervisor_unlock(&mut self) -> Result<(), &'static str> {
+        if !self.session_lock.locked {
+            return Err("not locked");
+        }
+        if self
+            .session_lock
+            .surfaces
+            .iter()
+            .any(|surface| surface.alive())
+        {
+            return Err("lock client alive");
+        }
+        marker!("SEVYN SUPERVISOR UNLOCK");
+        self.unlock_locked_session();
+        Ok(())
+    }
 }
 
 impl SessionLockHandler for GenesisState {
@@ -237,31 +314,7 @@ impl SessionLockHandler for GenesisState {
     }
 
     fn unlock(&mut self) {
-        // The client asked to unlock before the cleared frame was
-        // presented (a ~one-frame race): confirm first, so the pending
-        // confirmation is not dropped into a `finished` for a client
-        // that already unlocked. In practice the client only unlocks
-        // after receiving `locked`, so this is normally a no-op.
-        self.confirm_pending_lock();
-        self.session_lock.locked = false;
-        self.session_lock.surfaces.clear();
-        self.needs_redraw = true;
-        marker!("SEVYN UNLOCK");
-        // Focus returns to the topmost window, exactly like a focused
-        // toplevel going away (see `reconcile_surfaces`).
-        let topmost = self.space.elements().next_back().cloned();
-        self.set_keyboard_focus(topmost.as_ref());
-        // Pointer focus too: it still points at the cleared lock
-        // surface (lock() cleared it to nothing, and nothing has
-        // re-dispatched it since), so re-dispatch it at the current
-        // pointer location — the client under the pointer gets a
-        // motion event and the POINTER FOCUS marker moves off the
-        // lock surface. Without this, pointer input after unlock goes
-        // nowhere until the user moves the pointer.
-        let location = self.pointer_location;
-        let serial = self.next_serial();
-        let time = self.start_time.elapsed().as_millis() as u32;
-        crate::input::pointer_motion(self, location, serial, time);
+        self.unlock_locked_session();
     }
 
     fn new_surface(&mut self, surface: LockSurface, _output: WlOutput) {
