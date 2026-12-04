@@ -86,7 +86,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use smithay::{
-    desktop::{layer_map_for_output, Window},
+    desktop::Window,
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel::State as ToplevelState,
         wayland_server::{
@@ -764,6 +764,10 @@ impl GenesisState {
         let maximized = retained.maximized;
         let fullscreen = retained.fullscreen;
         let minimized = retained.minimized;
+        // P3 (extend): the expanded geometry comes from the output
+        // the window is on — the primary here, since `place_window`
+        // just put it there.
+        let output = self.output_for_window(&window);
         toplevel.with_pending_state(|pending| {
             if maximized {
                 pending.states.set(ToplevelState::Maximized);
@@ -772,9 +776,9 @@ impl GenesisState {
                 pending.states.set(ToplevelState::Fullscreen);
             }
             pending.size = if fullscreen {
-                Some(self.output_size)
+                Some(self.output_logical_size(&output))
             } else if maximized {
-                Some(maximized_content_size(self.work_area().size))
+                Some(maximized_content_size(self.work_area_for(&output).size))
             } else {
                 None
             };
@@ -795,12 +799,18 @@ impl GenesisState {
                 self.set_keyboard_focus(topmost.as_ref());
             }
         } else if fullscreen {
-            // Fullscreen has no frame: the surface fills the output.
-            self.space.map_element(window, (0, 0), false);
+            // Fullscreen has no frame: the surface fills the output
+            // it is on (P3 — the output's origin, not always (0, 0)).
+            let loc = self
+                .space
+                .output_geometry(&output)
+                .map(|geo| geo.loc)
+                .unwrap_or(Point::from((0, 0)));
+            self.space.map_element(window, loc, false);
         } else if maximized {
             // Maximized: the surface sits so the frame lands at the
             // work-area origin.
-            let location = surface_location_for_frame_origin(self.work_area().loc);
+            let location = surface_location_for_frame_origin(self.work_area_for(&output).loc);
             self.space.map_element(window, location, false);
         }
         // A windowed (neither maximized nor fullscreen) restore
@@ -1100,18 +1110,6 @@ impl GenesisState {
         marker!("MANAGER MINIMIZE id={surface_id} minimized={minimized}");
     }
 
-    /// The work area: the output minus the shell's exclusive zone (the
-    /// top bar). A maximized window fills this, not the whole output —
-    /// the top bar stays visible (layout manifest §3, polish surface
-    /// (b)). With no exclusive zone reserved the work area IS the
-    /// output, so this is behavior-preserving until the shell sets its
-    /// zone (the SevynOS shell reserves 48px with the surface-(b)
-    /// SevynOS PR; surface (c) sets 32px and maximize follows
-    /// automatically — no second Genesis change).
-    fn work_area(&self) -> Rectangle<i32, Logical> {
-        layer_map_for_output(&self.output).non_exclusive_zone()
-    }
-
     /// Manager `set_maximized` / `unset_maximized`: set the
     /// xdg-toplevel Maximized state and send a configure with a
     /// CONTENT size — maximized configures the work-area size minus
@@ -1128,6 +1126,10 @@ impl GenesisState {
     /// Maximized nor Fullscreen remains. Maximizing a minimized
     /// window restores it first — a maximized window is visible by
     /// definition, so the two states are contradictory.
+    ///
+    /// P3 (extend): the work area and the fullscreen size come from
+    /// the output the window is on — a window maximized on the
+    /// second display fills the second display, not the primary.
     pub fn manager_set_maximized(&mut self, surface_id: u64, maximized: bool) {
         self.ensure_entry_for_record(surface_id);
         if maximized && self.is_minimized(surface_id) {
@@ -1141,6 +1143,8 @@ impl GenesisState {
             marker!("MANAGER MAXIMIZE UNKNOWN id={surface_id}");
             return;
         };
+        // P3: the output the window is on decides the geometry.
+        let output = self.output_for_window(&window);
         let already = toplevel
             .with_pending_state(|pending| pending.states.contains(ToplevelState::Maximized));
         if already == maximized {
@@ -1160,9 +1164,9 @@ impl GenesisState {
                 // Otherwise the configure carries the CONTENT size:
                 // the work-area size minus the frame insets (G4).
                 pending.size = if pending.states.contains(ToplevelState::Fullscreen) {
-                    Some(self.output_size)
+                    Some(self.output_logical_size(&output))
                 } else {
-                    Some(maximized_content_size(self.work_area().size))
+                    Some(maximized_content_size(self.work_area_for(&output).size))
                 };
             } else {
                 pending.states.unset(ToplevelState::Maximized);
@@ -1184,7 +1188,7 @@ impl GenesisState {
             }
         });
         toplevel.send_configure();
-        self.move_for_expanded_state(surface_id, &window, maximized, false);
+        self.move_for_expanded_state(surface_id, &window, maximized, false, &output);
         self.send_manager_state(surface_id);
         marker!("MANAGER MAXIMIZE id={surface_id} maximized={maximized}");
     }
@@ -1193,17 +1197,32 @@ impl GenesisState {
     /// xdg-toplevel Fullscreen state and send a configure (with the
     /// output size while fullscreen — fullscreen is a mode, not a
     /// maximize: the content fills the screen with NO frame, as on
-    /// macOS). The request's output is only a hint and is ignored —
-    /// Genesis has exactly one output. The window moves to (0, 0)
-    /// while fullscreen, like maximize. Entering fullscreen on a
-    /// minimized window restores it first, like maximize. Exiting
-    /// fullscreen onto a still-maximized window lands maximized: the
-    /// configure carries the maximized content size and the window
-    /// moves to the work-area origin (a sizeless configure would
-    /// leave the client at fullscreen geometry). Exiting to windowed
-    /// restores the content size saved on entry (G4 — see
+    /// macOS). The window fullscreens on the output it is on, unless
+    /// the caller names one (see `manager_set_fullscreen_on`). The
+    /// window moves to that output's origin while fullscreen, like
+    /// maximize. Entering fullscreen on a minimized window restores
+    /// it first, like maximize. Exiting fullscreen onto a
+    /// still-maximized window lands maximized: the configure carries
+    /// the maximized content size and the window moves to the
+    /// work-area origin (a sizeless configure would leave the
+    /// client at fullscreen geometry). Exiting to windowed restores
+    /// the content size saved on entry (G4 — see
     /// `move_for_expanded_state`).
     pub fn manager_set_fullscreen(&mut self, surface_id: u64, fullscreen: bool) {
+        self.manager_set_fullscreen_on(surface_id, fullscreen, None);
+    }
+
+    /// Fullscreen with an explicit target output (P3): the output
+    /// the client named in its `fullscreen_request`, or `None` for
+    /// the output the window is on. The configure size and the
+    /// placement both come from the target — a window fullscreened
+    /// on the external display fills the external display only.
+    pub fn manager_set_fullscreen_on(
+        &mut self,
+        surface_id: u64,
+        fullscreen: bool,
+        target: Option<smithay::output::Output>,
+    ) {
         self.ensure_entry_for_record(surface_id);
         if fullscreen && self.is_minimized(surface_id) {
             self.manager_set_minimized(surface_id, false);
@@ -1216,6 +1235,10 @@ impl GenesisState {
             marker!("MANAGER FULLSCREEN UNKNOWN id={surface_id}");
             return;
         };
+        // P3: the target output decides the geometry — the named
+        // output when the caller gave one, else the output the
+        // window is on.
+        let target = target.unwrap_or_else(|| self.output_for_window(&window));
         let already = toplevel
             .with_pending_state(|pending| pending.states.contains(ToplevelState::Fullscreen));
         if already == fullscreen {
@@ -1227,7 +1250,7 @@ impl GenesisState {
         toplevel.with_pending_state(|pending| {
             if fullscreen {
                 pending.states.set(ToplevelState::Fullscreen);
-                pending.size = Some(self.output_size);
+                pending.size = Some(self.output_logical_size(&target));
             } else {
                 pending.states.unset(ToplevelState::Fullscreen);
                 // Exiting fullscreen onto a still-maximized window
@@ -1237,7 +1260,7 @@ impl GenesisState {
                 // A windowed exit restores the content size saved
                 // on entry (G4 — see `move_for_expanded_state`).
                 pending.size = if pending.states.contains(ToplevelState::Maximized) {
-                    Some(maximized_content_size(self.work_area().size))
+                    Some(maximized_content_size(self.work_area_for(&target).size))
                 } else {
                     self.foreign_toplevel_manager_state
                         .entry_mut(surface_id)
@@ -1246,9 +1269,12 @@ impl GenesisState {
             }
         });
         toplevel.send_configure();
-        self.move_for_expanded_state(surface_id, &window, fullscreen, true);
+        self.move_for_expanded_state(surface_id, &window, fullscreen, true, &target);
         self.send_manager_state(surface_id);
-        marker!("MANAGER FULLSCREEN id={surface_id} fullscreen={fullscreen}");
+        marker!(
+            "MANAGER FULLSCREEN id={surface_id} fullscreen={fullscreen} output={}",
+            target.name()
+        );
     }
 
     /// Whether the toplevel currently carries the Maximized state
@@ -1325,6 +1351,7 @@ impl GenesisState {
         window: &Window,
         entering: bool,
         fullscreen: bool,
+        target: &smithay::output::Output,
     ) {
         if entering {
             let location = self.space.element_location(window);
@@ -1347,9 +1374,16 @@ impl GenesisState {
             // with it). Arming maximized underneath a fullscreen
             // window moves nothing: the window stays fullscreen
             // (at the output size — see manager_set_maximized)
-            // until fullscreen exits.
+            // until fullscreen exits. P3: the placement is on the
+            // target output — fullscreen maps to the target's
+            // origin, maximized to the target's work-area origin.
             if fullscreen {
-                self.space.map_element(window.clone(), (0, 0), false);
+                let loc = self
+                    .space
+                    .output_geometry(target)
+                    .map(|geo| geo.loc)
+                    .unwrap_or(Point::from((0, 0)));
+                self.space.map_element(window.clone(), loc, false);
             } else if !self
                 .registry
                 .get(surface_id)
@@ -1364,7 +1398,7 @@ impl GenesisState {
                 // the work-area origin (the surface sits (1, 41)
                 // inside the frame); mapping the surface to the
                 // origin would put the frame at (-1, -41).
-                let location = surface_location_for_frame_origin(self.work_area().loc);
+                let location = surface_location_for_frame_origin(self.work_area_for(target).loc);
                 self.space.map_element(window.clone(), location, false);
             }
         } else {
@@ -1409,11 +1443,50 @@ impl GenesisState {
                 // it lands maximized, its frame at the work-area
                 // origin (below the top bar). The saved location
                 // stays put for the later unmaximize restore.
-                let location = surface_location_for_frame_origin(self.work_area().loc);
+                let location = surface_location_for_frame_origin(self.work_area_for(target).loc);
                 self.space.map_element(window.clone(), location, false);
             }
         }
         self.needs_redraw = true;
+    }
+
+    /// Retarget every manager entry's saved restore locations that
+    /// point at a removed output (`from`) onto the primary (`to`) —
+    /// P3 unplug migration (see `GenesisState::
+    /// migrate_windows_from_output` in `server.rs`). The saved
+    /// location (pre-maximize / pre-fullscreen) and the minimized
+    /// location are both restore points: left pointing at a gone
+    /// output, a later unmaximize / unfullscreen / unminimize would
+    /// restore the window off-screen. Locations already on the
+    /// primary are untouched.
+    pub fn retarget_manager_locations(
+        &mut self,
+        from: Rectangle<i32, Logical>,
+        to: Rectangle<i32, Logical>,
+    ) {
+        let ids: Vec<u64> = self
+            .registry
+            .records()
+            .iter()
+            .map(|record| record.id)
+            .collect();
+        for id in ids {
+            let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(id) else {
+                continue;
+            };
+            for location in [&mut entry.saved_location, &mut entry.minimized_location] {
+                if let Some(point) = location.as_mut() {
+                    if from.contains(*point) {
+                        *point = crate::display::migrate_location(
+                            *point,
+                            from,
+                            to,
+                            crate::display::MIN_VISIBLE_PX,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Manager `set_rectangle`: store the minimize hint. It is NOT

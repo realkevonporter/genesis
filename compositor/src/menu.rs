@@ -502,7 +502,11 @@ impl GenesisState {
 
 /// One level of the open menu chain: its items, placed rect, and
 /// live hover / pressed / scroll state. Top-first; the submenu
-/// levels inherit the top level's width (`rect.size.w`).
+/// levels inherit the top level's width (`rect.size.w`). The rect
+/// is in global space (placed against the outputs' union — see
+/// `menu_levels`); `insert_menu_elements` clones the level with
+/// the rect translated into one output's local space.
+#[derive(Clone)]
 struct MenuLevel {
     items: Vec<MenuItem>,
     rect: Rectangle<i32, Logical>,
@@ -524,11 +528,17 @@ fn menu_levels(state: &GenesisState, open: &OpenMenu) -> Vec<MenuLevel> {
         return Vec::new();
     };
     let content_height = menu_content_height(&items);
-    let rect = place_menu(
+    // P3 (extend): the anchor is in global space, so the rect is
+    // placed against the union of the outputs, not the single
+    // (0, 0)-based primary output — a menu anchored on the second
+    // display clamps to the union, never off-screen, never shoved
+    // onto the wrong display. Hit-testing reads these same levels
+    // (`open_menu_levels`), so it stays in global space too.
+    let rect = place_menu_in(
         Point::from((open.x, open.y)),
         width,
         content_height,
-        state.output_size,
+        state.union_rect(),
     );
     let mut levels = vec![MenuLevel {
         items,
@@ -563,12 +573,15 @@ fn menu_levels(state: &GenesisState, open: &OpenMenu) -> Vec<MenuLevel> {
             break;
         };
         let content_height = menu_content_height(&sub_items);
-        let rect = place_submenu(
+        // P3 (extend): placed against the union, like the top
+        // level — a submenu on the second display flips and
+        // clamps against the union, not the primary output.
+        let rect = place_submenu_in(
             parent_rect,
             row_rect.loc.y,
             width,
             content_height,
-            state.output_size,
+            state.union_rect(),
         );
         levels.push(MenuLevel {
             items: sub_items,
@@ -1178,27 +1191,54 @@ pub fn menu_content_height(items: &[MenuItem]) -> i32 {
 /// past the bottom edge, clamped to the output on both axes, and
 /// capped at 70% of the output height (manifest §5). Pure — the
 /// unit tests pin every branch.
+// Kept beside the union-aware form: this clone predates M3 (merged
+// on main after this clone's base), and M3's hit-testing may call
+// this (0, 0)-based form — deleting it risks breaking the merge.
+// The render path uses `place_menu_in`.
+#[allow(dead_code)]
 pub fn place_menu(
     anchor: Point<i32, Logical>,
     width: i32,
     content_height: i32,
     output_size: Size<i32, Logical>,
 ) -> Rectangle<i32, Logical> {
-    let max_height = (output_size.h as f64 * MENU_MAX_HEIGHT_FRACTION).floor() as i32;
+    place_menu_in(
+        anchor,
+        width,
+        content_height,
+        Rectangle::new(Point::from((0, 0)), output_size),
+    )
+}
+
+/// The placed rect for a menu anchored at `anchor`, inside `area` —
+/// the same flip + clamp + max-height rules as [`place_menu`], but
+/// against an arbitrary area instead of a (0, 0)-based output. P3
+/// (extend): `area` is the union of the outputs, so a menu anchored
+/// on the second display clamps to the union — never off-screen,
+/// never shoved onto the wrong display. (An extend-left union
+/// starts left of the origin, which a size-only clamp cannot
+/// express — hence the rect form.)
+pub fn place_menu_in(
+    anchor: Point<i32, Logical>,
+    width: i32,
+    content_height: i32,
+    area: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let max_height = (area.size.h as f64 * MENU_MAX_HEIGHT_FRACTION).floor() as i32;
     let height = content_height.min(max_height).max(0);
     let mut top = anchor.y;
-    if top + height > output_size.h {
+    if top + height > area.loc.y + area.size.h {
         top = anchor.y - height;
     }
-    if top < 0 {
-        top = 0;
+    if top < area.loc.y {
+        top = area.loc.y;
     }
     let mut left = anchor.x;
-    if left + width > output_size.w {
-        left = output_size.w - width;
+    if left + width > area.loc.x + area.size.w {
+        left = area.loc.x + area.size.w - width;
     }
-    if left < 0 {
-        left = 0;
+    if left < area.loc.x {
+        left = area.loc.x;
     }
     Rectangle::new(Point::from((left, top)), Size::from((width, height)))
 }
@@ -1312,6 +1352,10 @@ pub fn menu_zone_for_rect(
 /// 70% of the output height (the same cap as `place_menu`).
 /// `row_y` is the row's top in output coordinates (see
 /// `menu_row_rect`). Pure — the unit tests pin every branch.
+// Kept beside the union-aware form, like `place_menu` beside
+// `place_menu_in`: the single-output form for the (0, 0)-based
+// output. The render path uses `place_submenu_in`.
+#[allow(dead_code)]
 pub fn place_submenu(
     parent_rect: Rectangle<i32, Logical>,
     row_y: i32,
@@ -1319,21 +1363,44 @@ pub fn place_submenu(
     content_height: i32,
     output_size: Size<i32, Logical>,
 ) -> Rectangle<i32, Logical> {
-    let max_height = (output_size.h as f64 * MENU_MAX_HEIGHT_FRACTION).floor() as i32;
+    place_submenu_in(
+        parent_rect,
+        row_y,
+        width,
+        content_height,
+        Rectangle::new(Point::from((0, 0)), output_size),
+    )
+}
+
+/// The placed rect for a submenu inside `area` — the same flip +
+/// clamp + max-height rules as [`place_submenu`], but against an
+/// arbitrary area instead of a (0, 0)-based output. P3 (extend):
+/// `area` is the union of the outputs, so a submenu anchored on
+/// the second display flips and clamps against the union. (An
+/// extend-left union starts left of the origin, which a size-only
+/// clamp cannot express — hence the rect form.)
+pub fn place_submenu_in(
+    parent_rect: Rectangle<i32, Logical>,
+    row_y: i32,
+    width: i32,
+    content_height: i32,
+    area: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let max_height = (area.size.h as f64 * MENU_MAX_HEIGHT_FRACTION).floor() as i32;
     let height = content_height.min(max_height).max(0);
     let mut left = parent_rect.loc.x + parent_rect.size.w;
-    if left + width > output_size.w {
+    if left + width > area.loc.x + area.size.w {
         left = parent_rect.loc.x - width;
     }
-    if left < 0 {
-        left = 0;
+    if left < area.loc.x {
+        left = area.loc.x;
     }
     let mut top = row_y;
-    if top + height > output_size.h {
-        top = output_size.h - height;
+    if top + height > area.loc.y + area.size.h {
+        top = area.loc.y + area.size.h - height;
     }
-    if top < 0 {
-        top = 0;
+    if top < area.loc.y {
+        top = area.loc.y;
     }
     Rectangle::new(Point::from((left, top)), Size::from((width, height)))
 }
@@ -1918,12 +1985,15 @@ fn menu_element(
 /// screen is topmost), when no menu is open, when the registered
 /// menu is gone, or when the placed rect is degenerate. The cache is
 /// pruned to the open chain's keys, so it holds at most one buffer
-/// per open level.
+/// per open level. P3 (extend): the levels are placed in global
+/// space, so each level is translated into this output's local
+/// space and skipped when it does not overlap this output.
 pub fn insert_menu_elements<E>(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
     elements: Vec<E>,
     scale: i32,
+    output_geo: Rectangle<i32, Logical>,
 ) -> Vec<E>
 where
     E: Element + From<MenuElement>,
@@ -1947,7 +2017,23 @@ where
         if level.rect.size.w <= 0 || level.rect.size.h <= 0 {
             continue;
         }
-        let Some(element) = menu_element(state, renderer, level, &open.menu_id, scale) else {
+        // P3: the levels are placed in global space (clamped to
+        // the union of the outputs) — translate into this output's
+        // local space. A level anchored on the other display does
+        // not belong in this output's scene at all. The cache key
+        // and the raster depend on size, not location, so the
+        // translated clone reuses the same buffer.
+        let local = Rectangle::new(level.rect.loc - output_geo.loc, level.rect.size);
+        let local_area = Rectangle::new(Point::from((0, 0)), output_geo.size);
+        if !local.overlaps(local_area) {
+            continue;
+        }
+        let local_level = MenuLevel {
+            rect: local,
+            ..level.clone()
+        };
+        let Some(element) = menu_element(state, renderer, &local_level, &open.menu_id, scale)
+        else {
             continue;
         };
         menu_elements.push(E::from(element));
@@ -2219,6 +2305,35 @@ mod tests {
         assert_eq!(
             rect,
             Rectangle::new(Point::from((0, 100)), Size::from((220, 101)))
+        );
+    }
+
+    #[test]
+    fn placement_in_extend_union_clamps_to_the_union() {
+        // Extend-right: the union spans both outputs, origin (0, 0).
+        // A menu anchored on the second display stays there — the
+        // old size-only clamp would have shoved it onto the primary.
+        let union = Rectangle::new(Point::from((0, 0)), Size::from((3840, 1080)));
+        let rect = place_menu_in(Point::from((3700, 100)), 220, 101, union);
+        assert_eq!(
+            rect,
+            Rectangle::new(Point::from((3620, 100)), Size::from((220, 101)))
+        );
+        // Extend-left: the union starts left of the origin. A menu
+        // anchored on the second display stays there — the old
+        // size-only clamp would have shoved it onto the primary.
+        let union = Rectangle::new(Point::from((-1920, 0)), Size::from((3840, 1080)));
+        let rect = place_menu_in(Point::from((-1800, 100)), 220, 101, union);
+        assert_eq!(
+            rect,
+            Rectangle::new(Point::from((-1800, 100)), Size::from((220, 101)))
+        );
+        // Anchored outside the union's left edge, the menu clamps
+        // to that edge — not to x=0.
+        let rect = place_menu_in(Point::from((-1950, 100)), 220, 101, union);
+        assert_eq!(
+            rect,
+            Rectangle::new(Point::from((-1920, 100)), Size::from((220, 101)))
         );
     }
 

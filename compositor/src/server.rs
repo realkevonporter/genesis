@@ -78,6 +78,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::server::{
 use crate::{
     adoption::Adoption,
     cursor::{build_default_cursor_buffer, effective_shape, CursorTheme},
+    display::{DisplayMode, DisplaySide, RememberedDisplay},
     drm::DrmRenderer,
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
     frame::{CachedFrameBuffer, CachedShadowBuffer, FrameButton},
@@ -221,6 +222,23 @@ pub struct GenesisState {
     /// removed, and `outputs` is never empty while the compositor
     /// runs (losing the primary is fatal; see `drm.rs`).
     pub outputs: Vec<smithay::output::Output>,
+    /// Display arrangement (HDMI P3 — extend mode; see
+    /// `display.rs`). Mirror is the default at every boot (P2's
+    /// behaviour, unchanged); extend maps the outputs side by side
+    /// in the space. The nested backend has one output, so the mode
+    /// is meaningless there.
+    pub display_mode: DisplayMode,
+    /// True after the bridge `display-mode` op changed
+    /// `display_mode`, until the standalone backend applies it
+    /// (re-modeset + remap — see `drm.rs`,
+    /// `apply_display_mode_change`). The bridge handler only owns
+    /// the state, not the DRM devices, so the apply is a pending
+    /// flag — the same pattern as `capture_request` / `wants_dpms`.
+    pub display_mode_dirty: bool,
+    /// Per-display memory (P3): arrangement side + mode size per
+    /// connector name, recorded when a secondary output is released
+    /// and consulted when one is claimed (see `display.rs`).
+    pub display_memory: HashMap<String, RememberedDisplay>,
     /// The output size in logical pixels (== physical at scale 1).
     pub output_size: Size<i32, Logical>,
     /// The integer output scale (1 in nested mode; `--scale` standalone).
@@ -496,6 +514,11 @@ impl GenesisState {
     /// drops the last `Output` handle, destroying its `wl_output`
     /// global — clients see the output go away, which is the
     /// correct hotplug signal.
+    ///
+    /// P3 (extend): windows that lived on the removed output migrate
+    /// to the primary (see `migrate_windows_from_output`) — no window
+    /// may be left stranded off-screen — and the pointer is clamped
+    /// back into the new union.
     pub fn remove_output(&mut self, output: &smithay::output::Output) -> bool {
         if self
             .outputs
@@ -507,9 +530,258 @@ impl GenesisState {
         let Some(position) = self.outputs.iter().position(|o| o == output) else {
             return false;
         };
+        let removed_geo = self.space.output_geometry(output);
         let removed = self.outputs.remove(position);
         self.space.unmap_output(&removed);
+        if let Some(removed_geo) = removed_geo {
+            self.migrate_windows_from_output(removed_geo);
+        }
         true
+    }
+
+    /// The bounding rect of all mapped outputs — the union the
+    /// pointer roams and windows live in. In mirror every output is
+    /// at (0, 0), so the union is the primary's rect; in extend it
+    /// spans the outputs. Falls back to the primary-sized rect at
+    /// the origin when no output is mapped (never in a running
+    /// compositor — `outputs` is never empty).
+    pub fn union_rect(&self) -> Rectangle<i32, Logical> {
+        let rects: Vec<Rectangle<i32, Logical>> = self
+            .outputs
+            .iter()
+            .filter_map(|output| self.space.output_geometry(output))
+            .collect();
+        crate::display::union_rect(&rects)
+            .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), self.output_size))
+    }
+
+    /// The output containing a point in global logical space — the
+    /// output the point is on. Falls back to the primary when no
+    /// mapped output contains it (a point on a removed output, or
+    /// in the gap between outputs — extend never leaves a gap, but
+    /// a window mid-migration can sit in one).
+    pub fn output_for_point(&self, point: Point<i32, Logical>) -> smithay::output::Output {
+        for output in &self.outputs {
+            if let Some(geo) = self.space.output_geometry(output) {
+                if geo.contains(point) {
+                    return output.clone();
+                }
+            }
+        }
+        self.output.clone()
+    }
+
+    /// The output a window is on, by its centre point — the output
+    /// its fullscreen/maximize geometry comes from (P3). A window
+    /// straddling the shared edge belongs to the output holding its
+    /// centre.
+    pub fn output_for_window(&self, window: &Window) -> smithay::output::Output {
+        let Some(location) = self.space.element_location(window) else {
+            return self.output.clone();
+        };
+        let size = window.geometry().size;
+        let centre = Point::from((location.x + size.w / 2, location.y + size.h / 2));
+        self.output_for_point(centre)
+    }
+
+    /// An output's logical size, from its space geometry. Falls back
+    /// to the primary's size when the output is not mapped.
+    pub fn output_logical_size(&self, output: &smithay::output::Output) -> Size<i32, Logical> {
+        self.space
+            .output_geometry(output)
+            .map(|geo| geo.size)
+            .unwrap_or(self.output_size)
+    }
+
+    /// The work area of an output: the output minus the shell's
+    /// exclusive zone (the top bar). A maximized window fills this,
+    /// not the whole output. Secondary outputs have no layer
+    /// surfaces, so their work area IS the whole output — no top bar
+    /// to stay clear of. (The primary-only `work_area` this replaces
+    /// is in `foreign_toplevel.rs`.)
+    pub fn work_area_for(&self, output: &smithay::output::Output) -> Rectangle<i32, Logical> {
+        layer_map_for_output(output).non_exclusive_zone()
+    }
+
+    /// Set the display arrangement (bridge `display-mode` op). The
+    /// standalone backend applies the change (re-modeset + remap)
+    /// from the pending flag on its next round — see `drm.rs`.
+    /// Returns whether the mode changed.
+    pub fn set_display_mode(&mut self, mode: DisplayMode) -> bool {
+        if self.display_mode == mode {
+            return false;
+        }
+        self.display_mode = mode;
+        self.display_mode_dirty = true;
+        self.needs_redraw = true;
+        true
+    }
+
+    /// Remember a secondary output's arrangement side + mode size,
+    /// keyed by connector name (P3 per-display memory). Recorded by
+    /// the standalone backend when the output is released.
+    pub fn remember_display(&mut self, connector: &str, side: DisplaySide, mode: (u16, u16)) {
+        self.display_memory
+            .insert(connector.to_string(), RememberedDisplay { side, mode });
+    }
+
+    /// The remembered arrangement for a connector, if any.
+    pub fn remembered_display(&self, connector: &str) -> Option<RememberedDisplay> {
+        self.display_memory.get(connector).copied()
+    }
+
+    /// Clamp the pointer back into the union of the mapped outputs
+    /// (after an output is removed or the arrangement changes — the
+    /// pointer may have been standing on the gone output).
+    pub fn clamp_pointer_to_union(&mut self) {
+        let union = self.union_rect();
+        self.pointer_location = Point::from((
+            self.pointer_location
+                .x
+                .clamp(union.loc.x as f64, (union.loc.x + union.size.w) as f64),
+            self.pointer_location
+                .y
+                .clamp(union.loc.y as f64, (union.loc.y + union.size.h) as f64),
+        ));
+    }
+
+    /// Migrate every window that lived on a removed output
+    /// (`removed_geo` — the output's geometry before it was
+    /// unmapped) to the primary. Fullscreen windows come back
+    /// maximized on the primary (HDMI §3(c)); maximized windows
+    /// re-maximize there (their configured size was the removed
+    /// output's work area); plain windows move to the same relative
+    /// spot on the primary, clamped on-screen. Saved restore
+    /// locations (maximized/fullscreen/minimized) are retargeted
+    /// the same way, so a later unmaximize/unminimize never restores
+    /// off-screen. Windows already on the primary never move.
+    pub fn migrate_windows_from_output(&mut self, removed: Rectangle<i32, Logical>) {
+        let Some(primary_geo) = self.space.output_geometry(&self.output.clone()) else {
+            return;
+        };
+        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        for window in &windows {
+            let Some(location) = self.space.element_location(window) else {
+                continue;
+            };
+            let size = window.geometry().size;
+            let centre = Point::from((location.x + size.w / 2, location.y + size.h / 2));
+            if !removed.contains(centre) {
+                continue;
+            }
+            let Some(id) = self
+                .registry
+                .records()
+                .iter()
+                .find(|record| record.window == *window)
+                .map(|record| record.id)
+            else {
+                continue;
+            };
+            if self.manager_is_fullscreen(id) {
+                // Fullscreen → maximized on the primary (HDMI
+                // §3(c)): exit fullscreen (the window lands at its
+                // saved location, off-screen on the removed output
+                // — invisible, immediately re-maximized), then
+                // maximize onto the primary's work area. A window
+                // with maximized armed underneath lands maximized
+                // from the exit alone; the second call is then a
+                // no-op.
+                self.manager_set_fullscreen(id, false);
+                self.manager_set_maximized(id, true);
+            } else if self.manager_is_maximized(id) {
+                // Maximized on the removed output: unmaximize (the
+                // saved size/location restore is invisible) and
+                // re-maximize onto the primary's work area, so the
+                // configured size matches the primary.
+                self.manager_set_maximized(id, false);
+                self.manager_set_maximized(id, true);
+            } else {
+                let to = crate::display::migrate_location(
+                    location,
+                    removed,
+                    primary_geo,
+                    crate::display::MIN_VISIBLE_PX,
+                );
+                self.space.map_element(window.clone(), to, false);
+            }
+        }
+        // Saved restore locations live in the manager entries (see
+        // `foreign_toplevel.rs`): retarget any that point at the
+        // removed output, so a later unmaximize / unfullscreen /
+        // unminimize never restores off-screen.
+        self.retarget_manager_locations(removed, primary_geo);
+        self.clamp_pointer_to_union();
+        self.needs_redraw = true;
+    }
+
+    /// Move the windows on one output along with it when the
+    /// arrangement changes underneath them (P3): a side flip
+    /// (`extend right` → `extend left`) re-maps the output to the
+    /// other side of the primary, and a mode change re-sizes it.
+    /// Windows centred on the output's old geometry follow it to
+    /// the new one instead of stranding off-screen:
+    ///
+    /// * fullscreen windows exit and re-enter on the moved output,
+    ///   so the configure size and the placement both come from the
+    ///   output's new mode and location (re-entering directly is a
+    ///   no-op — `manager_set_fullscreen_on` early-returns when the
+    ///   state is unchanged, without moving the window);
+    /// * maximized windows re-maximize onto the moved output — the
+    ///   saved locations are retargeted first, so the unmaximize
+    ///   restores onto the output's new geometry and the re-maximize
+    ///   (which keys off the window's location) targets it;
+    /// * plain windows translate by the delta.
+    ///
+    /// The caller must have remapped the output already (so
+    /// `output_geometry` and `output_for_window` see the new
+    /// geometry) and passes the moved output as `target`.
+    pub fn shift_windows_from_output(
+        &mut self,
+        from: Rectangle<i32, Logical>,
+        delta: Point<i32, Logical>,
+        target: &smithay::output::Output,
+    ) {
+        if delta == Point::from((0, 0)) {
+            return;
+        }
+        let to = Rectangle::new(from.loc + delta, from.size);
+        // Retarget saved restore locations first: the unmaximize
+        // below restores onto the moved output, and the re-maximize
+        // keys off the window's location.
+        self.retarget_manager_locations(from, to);
+        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        for window in &windows {
+            let Some(location) = self.space.element_location(window) else {
+                continue;
+            };
+            let size = window.geometry().size;
+            let centre = Point::from((location.x + size.w / 2, location.y + size.h / 2));
+            if !from.contains(centre) {
+                continue;
+            }
+            let Some(id) = self
+                .registry
+                .records()
+                .iter()
+                .find(|record| record.window == *window)
+                .map(|record| record.id)
+            else {
+                continue;
+            };
+            if self.manager_is_fullscreen(id) {
+                self.manager_set_fullscreen(id, false);
+                self.manager_set_fullscreen_on(id, true, Some(target.clone()));
+            } else if self.manager_is_maximized(id) {
+                self.manager_set_maximized(id, false);
+                self.manager_set_maximized(id, true);
+            } else {
+                self.space
+                    .map_element(window.clone(), location + delta, false);
+            }
+        }
+        self.clamp_pointer_to_union();
+        self.needs_redraw = true;
     }
 
     fn new_inner(
@@ -650,6 +922,9 @@ impl GenesisState {
             space,
             output,
             outputs,
+            display_mode: DisplayMode::default(),
+            display_mode_dirty: false,
+            display_memory: HashMap::new(),
             output_size,
             output_scale,
             output_transform,

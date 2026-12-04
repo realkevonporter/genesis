@@ -163,11 +163,20 @@ pub(crate) fn physical_to_logical(
     Point::from((transformed.x / scale as f64, transformed.y / scale as f64))
 }
 
-/// Clamp a logical pointer location inside the output.
+/// Clamp a logical pointer location inside the union of the mapped
+/// outputs. P3 (extend): the pointer roams the union, crossing the
+/// shared edge between displays. In mirror every output is at
+/// (0, 0), so the union is the primary's rect — the clamp is
+/// unchanged there.
 fn clamp_to_output(state: &GenesisState, location: Point<f64, Logical>) -> Point<f64, Logical> {
+    let union = state.union_rect();
     Point::from((
-        location.x.clamp(0.0, state.output_size.w as f64),
-        location.y.clamp(0.0, state.output_size.h as f64),
+        location
+            .x
+            .clamp(union.loc.x as f64, (union.loc.x + union.size.w) as f64),
+        location
+            .y
+            .clamp(union.loc.y as f64, (union.loc.y + union.size.h) as f64),
     ))
 }
 

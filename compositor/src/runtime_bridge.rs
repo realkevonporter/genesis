@@ -62,6 +62,12 @@
 //!   (fail-closed — an unverified request is never honored). A live
 //!   lock surface refuses it as well (`"lock client alive"`): the
 //!   supervisor cannot unlock a lock screen that is still up.
+//!   HDMI extend adds `display-mode` / `display-status` (see
+//!   `display.rs`): `{"v": 1, "op": "display-mode", "mode":
+//!   "extend", "side": "right"}` arms extend (side defaults to
+//!   right; `"mirror"` arms mirror), replying the mode in effect;
+//!   `display-status` replies the mode plus every output's name,
+//!   space geometry, and which is primary.
 //!
 //! What does NOT exist yet (documented next steps, not silent gaps):
 //!
@@ -227,6 +233,23 @@ struct BridgeRequest {
     x: Option<i32>,
     /// The anchor (`menu-open` only).
     y: Option<i32>,
+    /// The display mode, for `display-mode` only (`"mirror"` /
+    /// `"extend"`).
+    mode: Option<String>,
+    /// The extend side, for `display-mode` only (`"left"` /
+    /// `"right"`; defaults to `"right"`).
+    side: Option<String>,
+}
+
+/// One output in a `display-status` reply.
+#[derive(Debug, Serialize)]
+struct DisplayStatusOutput {
+    name: String,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    primary: bool,
 }
 
 /// One bridge response (one JSON object per line).
@@ -251,6 +274,14 @@ struct BridgeResponse {
     /// The locked state, for `lock-status` only (see `session_lock.rs`).
     #[serde(skip_serializing_if = "Option::is_none")]
     locked: Option<bool>,
+    /// The display mode, for `display-mode` / `display-status`
+    /// only (`"mirror"` / `"extend"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    /// The outputs, for `display-status` only: name, space
+    /// geometry, and which is primary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outputs: Option<Vec<DisplayStatusOutput>>,
 }
 
 impl BridgeResponse {
@@ -265,6 +296,8 @@ impl BridgeResponse {
             height: None,
             path: None,
             locked: None,
+            mode: None,
+            outputs: None,
         }
     }
 
@@ -279,6 +312,8 @@ impl BridgeResponse {
             height: None,
             path: None,
             locked: None,
+            mode: None,
+            outputs: None,
         }
     }
 
@@ -293,6 +328,8 @@ impl BridgeResponse {
             height: None,
             path: None,
             locked: Some(locked),
+            mode: None,
+            outputs: None,
         }
     }
 
@@ -307,6 +344,27 @@ impl BridgeResponse {
             height: Some(height),
             path: Some(path.to_string()),
             locked: None,
+            mode: None,
+            outputs: None,
+        }
+    }
+
+    /// The `display-mode` / `display-status` reply: the mode in
+    /// effect, plus the outputs (status only — the mode switch
+    /// itself carries no output list).
+    fn display_ok(op: &str, mode: &str, outputs: Option<Vec<DisplayStatusOutput>>) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: Some(mode.to_string()),
+            outputs,
         }
     }
 }
@@ -721,6 +779,74 @@ fn handle_bridge_request(
     match request.op.as_str() {
         "ping" => Some(BridgeResponse::ok("ping", None)),
         "lock-status" => Some(BridgeResponse::lock_status_ok(state.is_locked())),
+        // Display arrangement (HDMI P3, see `display.rs` + `drm.rs`):
+        // `{"v": 1, "op": "display-mode", "mode": "extend",
+        // "side": "left"}` arms extend (side defaults to "right");
+        // `"mode": "mirror"` arms mirror. The op only sets the mode
+        // + the dirty flag — the standalone backend applies it
+        // (re-modeset + remap + window migration) on its next round,
+        // and the nested backend ignores it (one output). Allowed
+        // with a single output: the mode is armed and applies when
+        // a second display hotplugs. `display-status` reports the
+        // mode in effect plus every output's space geometry.
+        "display-mode" => {
+            use crate::display::{DisplayMode, DisplaySide};
+            let mode = match request.mode.as_deref() {
+                Some("mirror") => DisplayMode::Mirror,
+                Some("extend") => {
+                    let side = match request.side.as_deref() {
+                        None => DisplaySide::Right,
+                        Some(text) => match DisplaySide::parse(text) {
+                            Some(side) => side,
+                            None => {
+                                return Some(BridgeResponse::err(
+                                    "display-mode",
+                                    "malformed request",
+                                ));
+                            }
+                        },
+                    };
+                    DisplayMode::Extend { side }
+                }
+                _ => {
+                    return Some(BridgeResponse::err("display-mode", "malformed request"));
+                }
+            };
+            state.set_display_mode(mode);
+            Some(BridgeResponse::display_ok(
+                "display-mode",
+                state.display_mode.as_str(),
+                None,
+            ))
+        }
+        "display-status" => {
+            let outputs = state
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(index, output)| {
+                    let geo = state.space.output_geometry(output).unwrap_or_else(|| {
+                        smithay::utils::Rectangle::new(
+                            smithay::utils::Point::from((0, 0)),
+                            state.output_size,
+                        )
+                    });
+                    DisplayStatusOutput {
+                        name: output.name(),
+                        x: geo.loc.x,
+                        y: geo.loc.y,
+                        w: geo.size.w,
+                        h: geo.size.h,
+                        primary: index == 0,
+                    }
+                })
+                .collect();
+            Some(BridgeResponse::display_ok(
+                "display-status",
+                state.display_mode.as_str(),
+                Some(outputs),
+            ))
+        }
         // Supervisor unlock (A3, see `session_lock.rs`): recover a
         // session whose lock client died. Honored only from the
         // supervisor — the Runtime, pid-bound at launch. Without a

@@ -55,6 +55,7 @@ mod backend;
 mod capture;
 mod clipboard;
 mod cursor;
+mod display;
 mod drm;
 mod foreign_toplevel;
 mod frame;
