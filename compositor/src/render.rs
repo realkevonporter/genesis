@@ -439,9 +439,11 @@ fn collect_popups<R: Renderer + ImportAll>(
 /// The cursor element for the client-set cursor surface, if any,
 /// positioned at the pointer location minus the hotspot. Returns
 /// `None` when no client set a cursor surface (named cursors carry no
-/// buffer; hidden means hidden). The caller appends it last so it is
-/// topmost — which is also what lets the DRM compositor consider it
-/// for the hardware cursor plane.
+/// buffer; hidden means hidden). The caller puts it first in the DRM
+/// scene list (topmost in front-to-back order — see
+/// `assemble_drm_scene` in `drm.rs`); the hardware cursor plane is
+/// disabled (A1), so the DRM compositor composites it into the
+/// primary plane via GL instead of considering it for that plane.
 pub fn cursor_element<R: Renderer + ImportAll>(
     state: &GenesisState,
     renderer: &mut R,

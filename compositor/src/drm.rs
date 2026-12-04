@@ -761,11 +761,49 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
     Ok(presented)
 }
 
-/// Collect the DRM scene's element list (space + adopted + popups +
-/// cursor), in draw order. Shared by the presented frame and the
-/// capture pass so both render the same scene — including the cursor,
-/// which the standalone backend draws but the nested backend leaves
-/// to the parent compositor.
+/// Assemble the DRM scene's element list in front-to-back order
+/// (topmost first), as `DrmCompositor::render_frame` requires
+/// (Smithay 0.7: "`elements` for this frame in front-to-back
+/// order"). The space elements already arrive front-to-back
+/// (`render_elements_for_output` sorts by descending z-index, and
+/// `splice_adopted` keeps adopted content above its Browser window);
+/// the cursor and the popups do not, so they are placed here:
+///
+/// - the cursor first: it is the topmost element in the scene. The
+///   old code appended it last ("last so it is topmost"), which is
+///   painter's order — but `render_frame` walks the list
+///   front-to-back and the damage tracker reverses it to draw, so
+///   the cursor was drawn FIRST (bottommost) in the framebuffer and
+///   every opaque surface drawn after it covered it. That is the
+///   GF65 symptom: the cursor showed through the transparent
+///   dock/top-bar glass but vanished over the opaque wallpaper and
+///   app windows. (Overlay-plane scanout is off — see `render_with`
+///   — so no plane covered it; the draw order did.)
+/// - popups next, above the space: the nested backend draws them on
+///   top of the space, and a popup under the wallpaper would be
+///   invisible. They sit below the cursor, which is always topmost.
+/// - the space last (bottommost), adopted already spliced in.
+///
+/// While locked the space is the lock surfaces only and the popups
+/// are empty (`popup_elements` returns none then); the cursor still
+/// goes first, above the lock surface.
+fn assemble_drm_scene<E>(cursor: Option<E>, popups: Vec<E>, space: Vec<E>) -> Vec<E> {
+    let mut elements =
+        Vec::with_capacity(usize::from(cursor.is_some()) + popups.len() + space.len());
+    if let Some(cursor) = cursor {
+        elements.push(cursor);
+    }
+    elements.extend(popups);
+    elements.extend(space);
+    elements
+}
+
+/// Collect the DRM scene's element list (cursor + popups + space +
+/// adopted), in front-to-back order (topmost first) — the order
+/// `DrmCompositor::render_frame` requires. Shared by the presented
+/// frame and the capture pass so both render the same scene —
+/// including the cursor, which the standalone backend draws but the
+/// nested backend leaves to the parent compositor.
 ///
 /// Generic over the element enum `E` so the GLES and Pixman paths
 /// share one scene body: the GLES path uses the concrete
@@ -800,7 +838,7 @@ where
     // `render::lock_surface_elements`): the space, adoptions, and
     // popups are all skipped. The cursor still renders — the pointer
     // is over the lock surface, and the lock client needs to see it.
-    let mut elements: Vec<E> = if state.is_locked() {
+    let mut space: Vec<E> = if state.is_locked() {
         lock_surface_elements(state, renderer, scale)
             .into_iter()
             .map(E::from)
@@ -826,31 +864,30 @@ where
                 .into_iter()
                 .map(|(window, cropped)| (window, cropped.into_iter().map(E::from).collect()))
                 .collect();
-        elements = splice_adopted(elements, adopted);
+        space = splice_adopted(space, adopted);
     }
-    elements.extend(
-        popup_elements(state, renderer, scale)
-            .into_iter()
-            .map(E::from),
-    );
-    // The cursor, last so it is topmost. The client-set surface wins
-    // when it rendered; when it did not — no surface set, or a set
-    // surface that yielded no element (Bug 1: a client cursor surface
-    // with no committed buffer, which used to blank the pointer
-    // because the default arrow was suppressed whenever a surface
-    // merely existed) — the built-in arrow is the fallback, so the
-    // scene is never cursor-less except when the focused client
-    // explicitly hid the cursor.
+    let popups: Vec<E> = popup_elements(state, renderer, scale)
+        .into_iter()
+        .map(E::from)
+        .collect();
+    // The cursor. The client-set surface wins when it rendered; when
+    // it did not — no surface set, or a set surface that yielded no
+    // element (Bug 1: a client cursor surface with no committed
+    // buffer, which used to blank the pointer because the default
+    // arrow was suppressed whenever a surface merely existed) — the
+    // built-in arrow is the fallback, so the scene is never
+    // cursor-less except when the focused client explicitly hid the
+    // cursor. `assemble_drm_scene` puts it first (topmost in
+    // front-to-back order); the old code appended it last, which
+    // drew it bottommost and hid it under every opaque surface.
     let client_cursor = cursor_element(state, renderer, scale);
     let client_cursor_rendered = client_cursor.is_some();
-    if let Some(cursor) = client_cursor {
-        elements.push(E::from(cursor));
-    } else if let Some(cursor) =
-        default_cursor_element(state, renderer, scale, client_cursor_rendered)
-    {
-        elements.push(E::from(cursor));
-    }
-    Ok(elements)
+    let cursor: Option<E> = if let Some(cursor) = client_cursor {
+        Some(E::from(cursor))
+    } else {
+        default_cursor_element(state, renderer, scale, client_cursor_rendered).map(E::from)
+    };
+    Ok(assemble_drm_scene(cursor, popups, space))
 }
 
 /// The Pixman path's scene: the generic enum, no rounding (the Pixman
@@ -960,10 +997,10 @@ fn run_capture_drm<R, T, E>(
 /// regions redraw, and an unchanged scene reports an empty frame, in
 /// which case nothing is queued. A queued frame is submitted to the
 /// CRTC and presented on the next page-flip (vsync); the cursor
-/// element, appended last and marked `Kind::Cursor`, is composited
-/// into the primary plane via GL — the hardware cursor plane is
-/// disabled (A1: it does not display on the GF65's Intel GPU, so
-/// the cursor was invisible). The client-set surface when it
+/// element, first in the front-to-back list and marked `Kind::Cursor`,
+/// is composited into the primary plane via GL — the hardware cursor
+/// plane is disabled (A1: it does not display on the GF65's Intel
+/// GPU, so the cursor was invisible). The client-set surface when it
 /// rendered, the built-in default arrow otherwise, including when
 /// a client-set surface yielded no element
 /// (see `render::default_cursor_element`). Elements are
@@ -992,10 +1029,17 @@ where
     // invisible on every app. Overlay-plane scanout must stay OFF:
     // an app window promoted to an overlay plane sits above the
     // primary plane, so a cursor composited into the framebuffer is
-    // hidden underneath it. That is exactly the GF65 symptom after
-    // S1 (cursor visible over the desktop/dock, invisible over every
-    // app window): the window covers the cursor. Keeping every
-    // element in the primary plane costs direct scanout for
+    // hidden underneath it. (That was the first guess for the GF65
+    // symptom — cursor visible over the desktop/dock, invisible over
+    // every app window — but it was refuted: only
+    // ALLOW_PRIMARY_PLANE_SCANOUT is passed here, so no element is
+    // ever assigned to an overlay plane. The real cause was the
+    // scene order: the cursor was appended last in `collect_drm_scene`
+    // ("last so it is topmost", painter's order), but `render_frame`
+    // expects front-to-back and the damage tracker reverses the list
+    // to draw, so the cursor was drawn FIRST — bottommost — and every
+    // opaque surface covered it. See `assemble_drm_scene`.) Keeping
+    // every element in the primary plane costs direct scanout for
     // fullscreen video, but a missing pointer makes the desktop
     // unusable. Revisit only with a cursor-plane guarantee (a
     // proven-displaying hardware cursor plane, above every overlay
@@ -2148,5 +2192,54 @@ mod tests {
         assert!(parse_rotate("360").is_err());
         assert!(parse_rotate("-90").is_err());
         assert!(parse_rotate("ninety").is_err());
+    }
+
+    /// The DRM scene list is front-to-back (topmost first): the
+    /// cursor first, then popups, then the space. A cursor appended
+    /// last would be drawn bottommost in the framebuffer and covered
+    /// by every opaque surface — the GF65 symptom (visible over the
+    /// transparent dock/top bar, invisible over the wallpaper and
+    /// app windows).
+    #[test]
+    fn drm_scene_order_is_front_to_back_cursor_first() {
+        use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+        use smithay::backend::renderer::element::{Id, Kind};
+        use smithay::backend::renderer::utils::CommitCounter;
+        use smithay::utils::{Point, Rectangle, Size};
+
+        fn solid(kind: Kind) -> SolidColorRenderElement {
+            SolidColorRenderElement::new(
+                Id::new(),
+                Rectangle::new(Point::from((0, 0)), Size::from((10, 10))),
+                CommitCounter::default(),
+                Color32F::new(1.0, 0.0, 0.0, 1.0),
+                kind,
+            )
+        }
+
+        let cursor = solid(Kind::Cursor);
+        let popup_a = solid(Kind::Unspecified);
+        let popup_b = solid(Kind::Unspecified);
+        let space_a = solid(Kind::Unspecified);
+        let space_b = solid(Kind::Unspecified);
+        let expected = vec![
+            cursor.id().clone(),
+            popup_a.id().clone(),
+            popup_b.id().clone(),
+            space_a.id().clone(),
+            space_b.id().clone(),
+        ];
+        let assembled =
+            assemble_drm_scene(Some(cursor), vec![popup_a, popup_b], vec![space_a, space_b]);
+        let actual: Vec<Id> = assembled.iter().map(|e| e.id().clone()).collect();
+        assert_eq!(actual, expected);
+
+        // No cursor: popups still precede the space.
+        let popup = solid(Kind::Unspecified);
+        let space = solid(Kind::Unspecified);
+        let expected = vec![popup.id().clone(), space.id().clone()];
+        let assembled = assemble_drm_scene(None, vec![popup], vec![space]);
+        let actual: Vec<Id> = assembled.iter().map(|e| e.id().clone()).collect();
+        assert_eq!(actual, expected);
     }
 }
