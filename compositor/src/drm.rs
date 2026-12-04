@@ -131,6 +131,7 @@ use std::{
 use calloop::{
     generic::Generic,
     signals::{Signal, Signals},
+    timer::{TimeoutAction, Timer},
     EventLoop, Interest, LoopHandle, LoopSignal, Mode as CalloopMode, PostAction,
     RegistrationToken,
 };
@@ -489,6 +490,11 @@ struct StandaloneLoop {
     /// device was released on a hotplug `Removed` event). Drained
     /// with `pending_notifiers`.
     pending_notifier_removals: Vec<RegistrationToken>,
+    /// The one-shot submenu hover timer's token (M3), if armed: the
+    /// calloop `Timer` that wakes the loop at a pending submenu
+    /// hover's deadline (see `arm_menu_hover_timer`). `None` while
+    /// no hover is pending, so an idle compositor wakes for nothing.
+    menu_timer_token: Option<RegistrationToken>,
     /// The number for the next wl output name (`SEVYN-2`,
     /// `SEVYN-3`, …). The primary is `SEVYN-1`; the counter only
     /// ever increases, so a name is never reused within a run.
@@ -1465,6 +1471,36 @@ fn accept_client(data: &mut StandaloneLoop, stream: std::os::unix::net::UnixStre
 /// dead connections are removed in the same pass; the map is keyed
 /// by the watch dup's own fd number, which is unique while the dup
 /// lives, so a recycled stream number cannot alias a stale source.
+/// Arm the one-shot submenu hover timer (M3): when a submenu hover
+/// is pending and no timer is armed, insert a calloop `Timer` for
+/// its deadline. The timer's callback opens the submenu through
+/// `poll_menu_hover` and drops itself; a stale firing (the hover
+/// moved on, or the menu closed) is a no-op, and the next round
+/// re-arms for the current deadline — the loop is self-healing, and
+/// no timer exists while no hover is pending, so an idle compositor
+/// wakes for nothing. The round closure calls this after every
+/// dispatch (it holds the loop handle — the libinput callback that
+/// starts the hover does not).
+fn arm_menu_hover_timer(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut StandaloneLoop) {
+    if data.menu_timer_token.is_some() {
+        return;
+    }
+    let Some(deadline) = data.state.menu_hover_deadline() else {
+        return;
+    };
+    match handle.insert_source(
+        Timer::from_deadline(deadline),
+        |_, _, data: &mut StandaloneLoop| {
+            data.state.poll_menu_hover();
+            data.menu_timer_token = None;
+            TimeoutAction::Drop
+        },
+    ) {
+        Ok(token) => data.menu_timer_token = Some(token),
+        Err(err) => diag!("menu hover timer insert failed: {err}"),
+    }
+}
+
 fn sync_bridge_sources(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut StandaloneLoop) {
     let live: HashMap<RawFd, OwnedFd> = data
         .bridge
@@ -2470,6 +2506,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         bridge_sources: HashMap::new(),
         pending_notifiers: Vec::new(),
         pending_notifier_removals: Vec::new(),
+        menu_timer_token: None,
         next_output_number,
     };
 
@@ -2523,6 +2560,13 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         data.state.reconcile_surfaces();
         data.state.prune_lock_surfaces();
         data.state.pump_idle_timers();
+        // Menus (M3): open any submenu whose hover delay elapsed,
+        // and arm the one-shot timer for a pending hover — the loop
+        // blocks on events, so without the timer a stationary
+        // pointer would never open the submenu (see
+        // `arm_menu_hover_timer`).
+        data.state.poll_menu_hover();
+        arm_menu_hover_timer(&loop_handle, data);
         // Idle/DPMS (see `idle.rs`): a transition is reported exactly
         // once by `poll_idle`; the hardware call and its errors are
         // this backend's job. A failed DPMS set is logged, never fatal

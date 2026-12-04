@@ -897,6 +897,9 @@ fn handle_bridge_request(
                     match state.open_menu_by_id(&session_id, menu_id, x, y) {
                         Ok(()) => {
                             state.needs_redraw = true;
+                            // M3: the menu grabs the pointer +
+                            // keyboard until it closes (see `grabs.rs`).
+                            crate::grabs::start_menu_grabs(state);
                             Some(BridgeResponse::ok("menu-open", Some(session)))
                         }
                         Err(error) => Some(BridgeResponse::err("menu-open", error)),
@@ -913,6 +916,9 @@ fn handle_bridge_request(
                     }
                     state.open_menu_inline(&session_id, items.clone(), x, y);
                     state.needs_redraw = true;
+                    // M3: the menu grabs the pointer + keyboard
+                    // until it closes (see `grabs.rs`).
+                    crate::grabs::start_menu_grabs(state);
                     Some(BridgeResponse::ok("menu-open", Some(session)))
                 }
                 // Both or neither: ambiguous.

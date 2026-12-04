@@ -27,9 +27,12 @@
 use smithay::{
     backend::input::ButtonState,
     desktop::Window,
-    input::pointer::{
-        AxisFrame, ButtonEvent, Focus, GrabStartData, MotionEvent, PointerGrab, PointerInnerHandle,
-        RelativeMotionEvent,
+    input::{
+        keyboard::KeyboardGrab,
+        pointer::{
+            AxisFrame, ButtonEvent, Focus, GrabStartData, MotionEvent, PointerGrab,
+            PointerInnerHandle, RelativeMotionEvent,
+        },
     },
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
@@ -519,4 +522,362 @@ pub fn start_resize_grab(
         serial,
         Focus::Keep,
     );
+}
+
+// --- Menus (M3, see `menu.rs` + DESIGN.md §5.2) ---------------------------
+//
+// While a menu is open, Genesis holds a pointer grab + a keyboard
+// grab: no pointer or key event reaches a client until the menu
+// closes. The grabs are thin adapters over the state machine in
+// `menu.rs` — the machine is what the unit tests prove; the grabs
+// only translate Smithay callbacks into machine calls and unset
+// themselves when the machine closes the menu.
+//
+// Lifecycle: `start_menu_grabs` runs on every successful `menu-open`
+// (see `runtime_bridge.rs`) — opening another menu replaces the
+// grabs along with the menu (the menu-bar title-switching path).
+// Op closes (`menu-close`, `menu-clear`, a dropped session) do NOT
+// unset the grabs: the next input event finds `open_menu` gone and
+// the grab unsets itself and forwards the event normally (see
+// `menu_gone`), so no timestamp has to be invented for an op close.
+// The keyboard grab unsets the pointer grab through
+// `data.pointer` (a different lock — safe); the pointer grab
+// unsets the keyboard grab through `data.keyboard` (likewise).
+// Neither grab ever calls its own handle's `unset_grab` on the
+// OTHER device from inside the other's callback — only the
+// inner-handle path for itself, which needs no lock.
+// The same lock rule bans every other `KeyboardHandle` method
+// that locks the keyboard's internal state from inside the
+// keyboard grab's `input` — `current_focus()` included: the
+// dispatch already holds that lock, so calling one deadlocks the
+// compositor on the first keypress (caught by the C8 end-to-end
+// case, 2026-12-04 — the grab body must only use the inner
+// handle it is given and the state machine).
+
+use smithay::{
+    backend::input::KeyState,
+    input::{
+        keyboard::{KeyboardInnerHandle, ModifiersState},
+        SeatHandler,
+    },
+    utils::Serial,
+};
+
+/// The pointer grab for an open menu: motion tracks the hover,
+/// a press picks / opens a submenu / dismisses, release clears the
+/// pressed fill, the wheel scrolls a tall menu. Nothing is ever
+/// forwarded to a client while the menu is open.
+pub struct MenuGrab {
+    start_data: GrabStartData<GenesisState>,
+}
+
+impl MenuGrab {
+    pub fn new(start_data: GrabStartData<GenesisState>) -> Self {
+        Self { start_data }
+    }
+
+    /// The menu is gone (closed by an op while the grab was
+    /// installed): unset both grabs and let this event flow to the
+    /// client it was meant for. Returns true when the menu is gone.
+    fn menu_gone(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        serial: Serial,
+        time: u32,
+    ) -> bool {
+        if data.open_menu.is_some() {
+            return false;
+        }
+        handle.unset_grab(self, data, serial, time, true);
+        let keyboard = data.keyboard.clone();
+        keyboard.unset_grab(data);
+        true
+    }
+
+    /// The machine closed the menu (pick / dismiss): unset both
+    /// grabs. The event that closed it is consumed — it never
+    /// reaches a client (a click-away dismisses without activating
+    /// what is behind the menu).
+    fn menu_closed(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        serial: Serial,
+        time: u32,
+    ) {
+        handle.unset_grab(self, data, serial, time, true);
+        let keyboard = data.keyboard.clone();
+        keyboard.unset_grab(data);
+    }
+}
+
+impl PointerGrab<GenesisState> for MenuGrab {
+    fn motion(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        if self.menu_gone(data, handle, event.serial, event.time) {
+            handle.motion(data, focus, event);
+            return;
+        }
+        data.menu_pointer_motion(event.location);
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        // Relative motion carries no serial and its timestamp is
+        // microseconds; a stale-grab cleanup mints a serial and
+        // converts the timestamp for the unset.
+        let serial = data.next_serial();
+        if self.menu_gone(data, handle, serial, (event.utime / 1000) as u32) {
+            handle.relative_motion(data, focus, event);
+        }
+        // Relative motion carries no location: nothing to hover.
+    }
+
+    fn button(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        event: &ButtonEvent,
+    ) {
+        if self.menu_gone(data, handle, event.serial, event.time) {
+            handle.button(data, event);
+            return;
+        }
+        match event.state {
+            ButtonState::Pressed => {
+                if data.menu_pointer_press(data.pointer_location) {
+                    self.menu_closed(data, handle, event.serial, event.time);
+                }
+            }
+            ButtonState::Released => {
+                data.menu_pointer_release();
+            }
+        }
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        details: AxisFrame,
+    ) {
+        // The frame carries no serial (axis events have none), so a
+        // stale-grab cleanup mints one for the unset.
+        let serial = data.next_serial();
+        if self.menu_gone(data, handle, serial, details.time) {
+            handle.axis(data, details);
+            return;
+        }
+        // The frame carries the continuous amounts (see `input.rs`
+        // `axis_amounts`: a discrete wheel click is one line).
+        data.menu_pointer_axis(data.pointer_location, details.axis.1);
+    }
+
+    fn frame(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+    ) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        event: &smithay::input::pointer::GestureSwipeBeginEvent,
+    ) {
+        if data.open_menu.is_none() {
+            handle.gesture_swipe_begin(data, event);
+        }
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        event: &smithay::input::pointer::GestureSwipeUpdateEvent,
+    ) {
+        if data.open_menu.is_none() {
+            handle.gesture_swipe_update(data, event);
+        }
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        event: &smithay::input::pointer::GestureSwipeEndEvent,
+    ) {
+        if data.open_menu.is_none() {
+            handle.gesture_swipe_end(data, event);
+        }
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        event: &smithay::input::pointer::GesturePinchBeginEvent,
+    ) {
+        if data.open_menu.is_none() {
+            handle.gesture_pinch_begin(data, event);
+        }
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        event: &smithay::input::pointer::GesturePinchUpdateEvent,
+    ) {
+        if data.open_menu.is_none() {
+            handle.gesture_pinch_update(data, event);
+        }
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        event: &smithay::input::pointer::GesturePinchEndEvent,
+    ) {
+        if data.open_menu.is_none() {
+            handle.gesture_pinch_end(data, event);
+        }
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        event: &smithay::input::pointer::GestureHoldBeginEvent,
+    ) {
+        if data.open_menu.is_none() {
+            handle.gesture_hold_begin(data, event);
+        }
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut PointerInnerHandle<'_, GenesisState>,
+        event: &smithay::input::pointer::GestureHoldEndEvent,
+    ) {
+        if data.open_menu.is_none() {
+            handle.gesture_hold_end(data, event);
+        }
+    }
+
+    fn start_data(&self) -> &GrabStartData<GenesisState> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut GenesisState) {}
+}
+
+/// The keyboard grab for an open menu: every key goes to the menu
+/// machine (Down/Up/Left/Right/Enter/Space/Esc/Tab), never to the
+/// app behind the menu. Focus changes are swallowed while the grab
+/// is held — `keyboard_focus_id` does not change just because a
+/// menu is open (design §5.2); the pending focus is restored when
+/// the grab unsets.
+pub struct MenuKeyboardGrab {
+    start_data: smithay::input::keyboard::GrabStartData<GenesisState>,
+}
+
+impl MenuKeyboardGrab {
+    pub fn new(start_data: smithay::input::keyboard::GrabStartData<GenesisState>) -> Self {
+        Self { start_data }
+    }
+}
+
+impl KeyboardGrab<GenesisState> for MenuKeyboardGrab {
+    fn input(
+        &mut self,
+        data: &mut GenesisState,
+        handle: &mut KeyboardInnerHandle<'_, GenesisState>,
+        keycode: smithay::input::keyboard::Keycode,
+        key_state: KeyState,
+        modifiers: Option<ModifiersState>,
+        serial: Serial,
+        time: u32,
+    ) {
+        // The menu is gone (closed by an op while the grab was
+        // installed): unset both grabs and forward the key to the
+        // focused client.
+        if data.open_menu.is_none() {
+            handle.unset_grab(self, data, serial, true);
+            let pointer = data.pointer.clone();
+            pointer.unset_grab(data, serial, time);
+            handle.input(data, keycode, key_state, modifiers, serial, time);
+            return;
+        }
+        // Only presses act (a release is a no-op — the menu has no
+        // key-repeat behaviour and no held-key state).
+        if key_state != KeyState::Pressed {
+            return;
+        }
+        let keysym = handle.keysym_handle(keycode).modified_sym();
+        data.menu_key(keysym);
+        if data.open_menu.is_none() {
+            // The key closed the menu (pick / Esc / Tab): unset
+            // both grabs. The keyboard grab unsets itself through
+            // the inner handle (no lock — `KeyboardHandle::unset_grab`
+            // would deadlock on the lock this dispatch already holds);
+            // the pointer grab unsets through `data.pointer`.
+            handle.unset_grab(self, data, serial, true);
+            let pointer = data.pointer.clone();
+            pointer.unset_grab(data, serial, time);
+        }
+    }
+
+    fn set_focus(
+        &mut self,
+        _data: &mut GenesisState,
+        _handle: &mut KeyboardInnerHandle<'_, GenesisState>,
+        _focus: Option<<GenesisState as SeatHandler>::KeyboardFocus>,
+        _serial: Serial,
+    ) {
+        // Swallowed: the menu is a grab, not a focus change.
+    }
+
+    fn start_data(&self) -> &smithay::input::keyboard::GrabStartData<GenesisState> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut GenesisState) {}
+}
+
+/// Start the menu grabs on `pointer` + `keyboard`: the pointer
+/// focus clears (no client gets pointer events while the menu is
+/// open) and the keyboard focus stays where it is (the grab swallows
+/// focus changes). Called on every successful `menu-open` — opening
+/// another menu replaces the grabs along with the menu. No-op when
+/// no menu is open (a failed open leaves no grab behind).
+pub fn start_menu_grabs(data: &mut GenesisState) {
+    if data.open_menu.is_none() {
+        return;
+    }
+    let serial = data.next_serial();
+    let pointer = data.pointer.clone();
+    let start_data = grab_start_data(&pointer);
+    marker!("MENU GRAB START");
+    pointer.set_grab(data, MenuGrab::new(start_data), serial, Focus::Clear);
+    let keyboard = data.keyboard.clone();
+    let keyboard_start_data = smithay::input::keyboard::GrabStartData {
+        focus: keyboard.current_focus(),
+    };
+    keyboard.set_grab(data, MenuKeyboardGrab::new(keyboard_start_data), serial);
 }

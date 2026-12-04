@@ -33,6 +33,13 @@
 #       inside the arc is fill) and the drop shadow darkens the
 #       desktop just outside the frame and fades back to clear
 #       before its edge.
+#   C8. menu input + dispatch (M3): a pointer click on a row picks
+#       it (`menu-picked` with the right item), keyboard Down/Return
+#       picks it, a click outside the menu and Esc dismiss it
+#       (`menu-dismissed`, no pick), and hovering a submenu row
+#       opens the submenu (300 ms), which renders above the window.
+#       The shell drives the pointer + keys with xdotool; the
+#       holder asserts the bridge events.
 #
 # The PNG is decoded with a stdlib-only Python decoder (zlib +
 # struct, all five PNG filter types) — no Pillow, no pngcheck — and
@@ -49,8 +56,16 @@
 # at the GF65 gate).
 #
 # The parent stack is the same as nested-check.sh: Xvfb -> headless
-# Weston (x11 backend) -> nested compositor. No pointer input is
-# needed here, so xdotool is not required.
+# Weston (x11 backend) -> nested compositor. C8 drives the pointer
+# + keys with xdotool, so xdotool is required: the nested compositor
+# window is a Wayland surface inside Weston's single X window, so
+# xdotool coordinates are X coordinates — Weston's title bar over
+# the compositor content shifts Y by 30px (measured 2026-12-04:
+# the Open/Save boundary, compositor y=132, is X y=162; the menu's
+# left edge, compositor x=100, is X x=100 — no X shift). The C8
+# shell section converts every compositor point with that +30 Y
+# offset and aims at row centres, so a pixel or two of drift in the
+# decoration still lands in the right row.
 #
 # Usage:
 #   compositor/tests/capture-check.sh
@@ -92,6 +107,8 @@ LOCK_CLIENT_LOG="/tmp/sevyn-lock-client.log"
 # The C6 menu holder's log (defined here so fail() can print it even
 # when an earlier case aborts before C6 runs).
 MENU_HOLDER_LOG="$WORK/menu-holder.log"
+# The C8 menu-input holder's log (same reason).
+MENU_INPUT_HOLDER_LOG="$WORK/menu-input-holder.log"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -123,11 +140,13 @@ fail() {
     cat "$LOCK_CLIENT_LOG" >&2 || true
     echo "capture-check: --- menu holder log ---" >&2
     cat "$MENU_HOLDER_LOG" >&2 || true
+    echo "capture-check: --- menu input holder log ---" >&2
+    cat "$MENU_INPUT_HOLDER_LOG" >&2 || true
     exit 1
 }
 
 cleanup() {
-    for pid_file in "$WORK"/xvfb.pid "$WORK"/weston.pid "$WORK"/compositor.pid "$WORK"/client.pid "$WORK"/layer-client.pid "$WORK"/lock-client.pid "$WORK"/menu-holder.pid; do
+    for pid_file in "$WORK"/xvfb.pid "$WORK"/weston.pid "$WORK"/compositor.pid "$WORK"/client.pid "$WORK"/layer-client.pid "$WORK"/lock-client.pid "$WORK"/menu-holder.pid "$WORK"/menu-input-holder.pid; do
         if [ -f "$pid_file" ]; then
             kill "$(cat "$pid_file")" 2>/dev/null || true
         fi
@@ -162,6 +181,7 @@ wait_for() {
 command -v Xvfb >/dev/null || fail "Xvfb not found"
 command -v weston >/dev/null || fail "weston not found"
 command -v python3 >/dev/null || fail "python3 not found"
+command -v xdotool >/dev/null || fail "xdotool not found (C8 drives the pointer + keys with it)"
 command -v gcc >/dev/null || fail "gcc not found"
 command -v wayland-scanner >/dev/null || fail "wayland-scanner not found"
 command -v sha256sum >/dev/null || fail "sha256sum not found"
@@ -669,6 +689,258 @@ else
     ledger_fail "C6b" "see failures above"
 fi
 
+# --- C8: menu input + dispatch (M3) ----------------------------------------
+# The holder opens the File menu (Open / Save / separator / Export▸
+# (PDF,PNG) / Quit) at (100,100) once per case and asserts the bridge
+# events; the shell drives the pointer + keys with xdotool. Runs
+# while the M1 client is alive, after C6b (the scene is restored)
+# and before C2 (which re-proves the restored scene).
+#
+# The holder's reader thread is what makes this work: the bridge
+# sends unsolicited events (`menu-picked`, `menu-dismissed`,
+# `focus-changed`) on the same socket as the op replies, and an
+# event line can arrive between a request and its reply — a naive
+# one-line-per-request reader would mistake the event for the
+# reply (seen live 2026-12-04: a `focus-changed` event answered a
+# `menu-open`). So the reader buffers every line; `send()` matches
+# replies by `op`, `wait_event()` matches events by kind + item.
+cat >"$WORK/menu-input-holder.py" <<'PYEOF'
+import json
+import os
+import queue
+import socket
+import sys
+import threading
+import time
+
+sock_path = sys.argv[1]
+# The session is runtime:<pid> (SO_PEERCRED, see runtime_bridge.rs),
+# so the holder computes its own — the menu is owned by this session.
+session = f"runtime:{os.getpid()}"
+# File = Open / Save / separator / Export▸(PDF,PNG) / Quit, opened
+# at (100,100): 220x129, rows Open 104..132, Save 132..160,
+# separator 160..169, Export 169..197, Quit 197..225; the submenu
+# is (320,169)-(540,233). The same geometry the unit tests pin.
+menu = {
+    "id": "file",
+    "title": "File",
+    "items": [
+        {"id": "open", "label": "Open"},
+        {"id": "save", "label": "Save"},
+        {"separator": True},
+        {"id": "export", "label": "Export", "submenu": [
+            {"id": "pdf", "label": "PDF"},
+            {"id": "png", "label": "PNG"},
+        ]},
+        {"id": "quit", "label": "Quit"},
+    ],
+}
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+# No timeout on this socket: the reader thread below blocks in
+# `recv` indefinitely, and a timeout would kill it — `recv` raises
+# `TimeoutError` (an `OSError`) after 10 s idle, the `except
+# OSError: break` would end the reader, and every later reply
+# (e.g. the `menu-close` after C8e's 15 s hold) would never arrive.
+# The main thread still bounds each `send()` through the queue in
+# `pump()` instead. (Seen live 2026-12-04: the reader died at 10 s
+# idle and the C8e `menu-close` never got its reply.)
+sock.settimeout(None)
+sock.connect(sock_path)
+lines = queue.Queue()
+
+
+def reader():
+    buf = b""
+    while True:
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            # Defensive: a timeout is "no data yet", not a dead
+            # socket — keep reading (see the `settimeout(None)`
+            # note above; this only fires if a timeout is set).
+            continue
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            lines.put(line.decode())
+
+
+threading.Thread(target=reader, daemon=True).start()
+replies = {}
+events = []
+
+
+def pump(timeout=0.5):
+    end = time.time() + timeout
+    while True:
+        try:
+            line = lines.get(timeout=max(0, end - time.time()))
+        except queue.Empty:
+            return
+        msg = json.loads(line)
+        if "event" in msg:
+            events.append(msg)
+        elif "op" in msg:
+            replies[msg["op"]] = msg
+
+
+def send(payload, timeout=5):
+    replies.pop(payload["op"], None)
+    sock.sendall((json.dumps(payload) + "\n").encode())
+    end = time.time() + timeout
+    while time.time() < end:
+        pump(timeout=0.5)
+        if payload["op"] in replies:
+            reply = replies.pop(payload["op"])
+            if not reply.get("ok"):
+                raise RuntimeError(f"bridge op failed: {reply}")
+            return reply
+    raise RuntimeError(f"no reply for {payload['op']}")
+
+
+def open_menu():
+    send({"v": 1, "op": "menu-open", "session": session, "menu": "file", "x": 100, "y": 100})
+
+
+def wait_event(kind, item=None, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        pump(timeout=0.5)
+        for event in list(events):
+            if event.get("event") == kind and (item is None or event.get("item") == item):
+                events.remove(event)
+                return event
+    return None
+
+
+def fail(detail):
+    print(f"C8 FAIL {detail}", flush=True)
+    sys.exit(1)
+
+
+send({"v": 1, "op": "menu-set", "session": session, "menu": menu})
+
+# C8a: pointer pick — the shell clicks the Save row; the holder
+# expects menu-picked item save.
+open_menu()
+events.clear()
+print("C8A READY", flush=True)
+if wait_event("menu-picked", "save") is None:
+    fail("C8a: no menu-picked save after the pointer click")
+print("C8A PICKED save", flush=True)
+
+# C8b: keyboard pick — the shell sends Down Down Return; no hover
+# is set, so Down highlights Open, Down highlights Save, Return
+# picks it. (The pointer is still over the Save row from C8a, but
+# it did not move, so no motion re-set the hover.)
+open_menu()
+events.clear()
+print("C8B READY", flush=True)
+if wait_event("menu-picked", "save") is None:
+    fail("C8b: no menu-picked save after Down Down Return")
+print("C8B PICKED save", flush=True)
+
+# C8c: click-away — the shell clicks empty desktop; the holder
+# expects menu-dismissed and no pick at all.
+open_menu()
+events.clear()
+print("C8C READY", flush=True)
+if wait_event("menu-dismissed") is None:
+    fail("C8c: no menu-dismissed after the click-away")
+if any(e.get("event") == "menu-picked" for e in events):
+    fail("C8c: a pick fired on the click-away")
+print("C8C DISMISSED", flush=True)
+
+# C8d: Esc — the shell sends Escape; same expectation as C8c.
+open_menu()
+events.clear()
+print("C8D READY", flush=True)
+if wait_event("menu-dismissed") is None:
+    fail("C8d: no menu-dismissed after Escape")
+if any(e.get("event") == "menu-picked" for e in events):
+    fail("C8d: a pick fired on Escape")
+print("C8D DISMISSED", flush=True)
+
+# C8e: submenu hover-open — the shell moves the pointer onto the
+# Export row and leaves it there; the 300 ms hover opens the
+# submenu, and the holder holds it open for the shell's capture.
+open_menu()
+events.clear()
+print("C8E READY", flush=True)
+time.sleep(1.5)
+print("SUBMENU OPEN", flush=True)
+time.sleep(15)
+send({"v": 1, "op": "menu-close", "session": session})
+print("MENU CLOSED", flush=True)
+sock.close()
+print("C8 DONE", flush=True)
+PYEOF
+python3 "$WORK/menu-input-holder.py" "$RUNTIME_DIR/sevyn-compositor.sock" >"$MENU_INPUT_HOLDER_LOG" 2>&1 &
+echo $! >"$WORK/menu-input-holder.pid"
+# X coordinates are compositor coordinates + 30px in Y (Weston's
+# title bar — see the header); every click aims at a row centre.
+# C8a: pointer pick — click the Save row centre, compositor
+# (200,146) = X (200,176): Open is 104..132, Save 132..160.
+wait_for "$MENU_INPUT_HOLDER_LOG" "C8A READY" "C8a menu open"
+xdotool mousemove 200 176 click 1
+wait_for "$MENU_INPUT_HOLDER_LOG" "C8A PICKED save" "C8a pointer pick"
+# C8b: keyboard pick — Down Down Return picks Save. The C8a click
+# left X focus on the compositor window, so the keys reach it.
+wait_for "$MENU_INPUT_HOLDER_LOG" "C8B READY" "C8b menu open"
+xdotool key Down Down Return
+wait_for "$MENU_INPUT_HOLDER_LOG" "C8B PICKED save" "C8b keyboard pick"
+# C8c: click-away — compositor (600,600) = X (600,630), empty
+# desktop below the 800x300 client window: dismiss, no pick.
+wait_for "$MENU_INPUT_HOLDER_LOG" "C8C READY" "C8c menu open"
+xdotool mousemove 600 630 click 1
+wait_for "$MENU_INPUT_HOLDER_LOG" "C8C DISMISSED" "C8c click-away dismiss"
+# C8d: Esc dismisses, no pick.
+wait_for "$MENU_INPUT_HOLDER_LOG" "C8D READY" "C8d menu open"
+xdotool key Escape
+wait_for "$MENU_INPUT_HOLDER_LOG" "C8D DISMISSED" "C8d Esc dismiss"
+# C8e: submenu hover-open — move onto the Export row centre,
+# compositor (300,183) = X (300,213), and hold it: the submenu
+# (320,169)-(540,233) renders above the window, over subsurface
+# A's red at (330,175).
+wait_for "$MENU_INPUT_HOLDER_LOG" "C8E READY" "C8e menu open"
+xdotool mousemove 300 213
+wait_for "$MENU_INPUT_HOLDER_LOG" "SUBMENU OPEN" "C8e submenu open"
+C8_REPLY="$(capture)" || C8_REPLY=""
+C8_OK=1
+echo "$C8_REPLY" | grep -q '"ok":true' || { C8_OK=0; echo "capture-check: C8e: capture reply not ok: $C8_REPLY" >&2; }
+if [ -f "$CAPTURE_PNG" ]; then
+    # The submenu surface (RGB #1F2937) at (330,175) — inside the
+    # submenu's first row, left of the "PDF" label, over
+    # subsurface A's red: the submenu renders AND stacks above
+    # the window.
+    pngcheck "$CAPTURE_PNG" pixel-near 330 175 31 41 55 0 \
+        || { C8_OK=0; echo "capture-check: C8e: submenu surface pixel wrong" >&2; }
+else
+    C8_OK=0; echo "capture-check: C8e: no PNG written at $CAPTURE_PNG" >&2
+fi
+# The holder closes the menu and exits; its exit code + verdict
+# lines decide C8a–C8d (a missing line means that case's event
+# never arrived — the holder fails the case itself after 10 s).
+deadline=$((SECONDS + TIMEOUT))
+while kill -0 "$(cat "$WORK/menu-input-holder.pid")" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.2
+done
+kill -0 "$(cat "$WORK/menu-input-holder.pid")" 2>/dev/null && fail "menu input holder did not exit"
+wait "$(cat "$WORK/menu-input-holder.pid")"
+HOLDER_STATUS=$?
+[ "$HOLDER_STATUS" -eq 0 ] || { C8_OK=0; echo "capture-check: C8: holder exited $HOLDER_STATUS" >&2; }
+grep -q "C8 DONE" "$MENU_INPUT_HOLDER_LOG" || { C8_OK=0; echo "capture-check: C8: holder did not finish" >&2; }
+if [ "$C8_OK" = 1 ]; then
+    ledger_pass "C8 menu input + dispatch (pointer pick, keyboard pick, click-away + Esc dismiss, submenu hover-open + render)"
+else
+    ledger_fail "C8" "see failures above"
+fi
+
 # --- C2: a second capture overwrites the same single file ------------------
 if [ -n "$HASH_C1" ]; then
     C2_REPLY="$(capture)" || C2_REPLY=""
@@ -817,4 +1089,4 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "capture-check: FAIL — $FAIL_COUNT case(s) failed" >&2
     exit 1
 fi
-echo "capture-check: PASS — screen capture proven (valid PNG with real pixels, menu render + stacking + clean close, overwrite/no-history, S3 refusal for layer + toplevel, malformed requests harmless)"
+echo "capture-check: PASS — screen capture proven (valid PNG with real pixels, menu render + stacking + clean close, menu input + dispatch, overwrite/no-history, S3 refusal for layer + toplevel, malformed requests harmless)"
