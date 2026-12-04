@@ -489,13 +489,19 @@ where
 /// previous zone's arrow on screen. Only the standalone backend
 /// calls this; the nested backend leaves the cursor to the parent
 /// compositor.
-/// Created with [`Kind::Cursor`], so the DRM compositor considers it
-/// for the hardware cursor plane when the shape's native size fits
-/// the device's cursor size (16x16 always fits; 24x24 themed shapes
-/// fit most planes), and composites it by GL otherwise.
+/// Created with [`Kind::Cursor`]. The hardware cursor plane is
+/// disabled (A1), so the DRM compositor always composites it into
+/// the primary plane via GL.
+///
+/// The `scale` is the output scale: the location is computed in
+/// physical pixels from the logical pointer location (C2 — the
+/// unscaled location placed the cursor at half its correct position
+/// at scale 2). The size stays logical — Smithay scales it in
+/// `physical_size()`.
 pub fn default_cursor_element<R: Renderer + ImportAll + ImportMem>(
     state: &GenesisState,
     renderer: &mut R,
+    scale: f64,
     client_cursor_rendered: bool,
 ) -> Option<MemoryRenderBufferRenderElement<R>>
 where
@@ -507,9 +513,9 @@ where
     // The themed buffer for the effective shape (or the themed
     // arrow when the shape did not load); the built-in arrow is the
     // last resort, with its (0, 0) hotspot and 16x16 size. The
-    // location is the pointer location minus the hotspot, in logical
-    // coordinates — the same convention as `cursor_element` above;
-    // the render path applies the output scale and transform. A
+    // location is the pointer location minus the hotspot, in physical
+    // pixels — the pointer is logical, so it is scaled by the output
+    // scale (C2); the render path applies the output transform. A
     // centre-hotspot shape (I-beam, resize arrows) would float
     // ~11 px off its target if it were drawn at the pointer
     // location with a (0, 0) hotspot, as the old call did.
@@ -522,8 +528,8 @@ where
         None => (&state.default_cursor, (0, 0), (CURSOR_SIZE, CURSOR_SIZE)),
     };
     let location = Point::<f64, Physical>::from((
-        state.pointer_location.x - hotspot.0 as f64,
-        state.pointer_location.y - hotspot.1 as f64,
+        (state.pointer_location.x - hotspot.0 as f64) * scale,
+        (state.pointer_location.y - hotspot.1 as f64) * scale,
     ));
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,

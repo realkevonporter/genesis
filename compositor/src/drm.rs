@@ -845,7 +845,9 @@ where
     let client_cursor_rendered = client_cursor.is_some();
     if let Some(cursor) = client_cursor {
         elements.push(E::from(cursor));
-    } else if let Some(cursor) = default_cursor_element(state, renderer, client_cursor_rendered) {
+    } else if let Some(cursor) =
+        default_cursor_element(state, renderer, scale, client_cursor_rendered)
+    {
         elements.push(E::from(cursor));
     }
     Ok(elements)
@@ -958,10 +960,12 @@ fn run_capture_drm<R, T, E>(
 /// regions redraw, and an unchanged scene reports an empty frame, in
 /// which case nothing is queued. A queued frame is submitted to the
 /// CRTC and presented on the next page-flip (vsync); the cursor
-/// element, appended last and marked `Kind::Cursor`, is what the
-/// compositor considers for the hardware cursor plane — the
-/// client-set surface when it rendered, the built-in default arrow
-/// otherwise, including when a client-set surface yielded no element
+/// element, appended last and marked `Kind::Cursor`, is composited
+/// into the primary plane via GL — the hardware cursor plane is
+/// disabled (A1: it does not display on the GF65's Intel GPU, so
+/// the cursor was invisible). The client-set surface when it
+/// rendered, the built-in default arrow otherwise, including when
+/// a client-set surface yielded no element
 /// (see `render::default_cursor_element`). Elements are
 /// wrapped in a `DrmRenderElements` enum because the default arrow is a
 /// memory-backed element, not a surface element. The element list is
@@ -981,23 +985,26 @@ where
     E: RenderElement<R>,
 {
     // The cursor is compositor-owned (S1 removed the host's setCursor)
-    // and is drawn as the topmost element of the framebuffer scene —
-    // or on the hardware cursor plane when Smithay assigns it there.
-    // Overlay-plane scanout must stay OFF: an app window promoted to
-    // an overlay plane sits above the primary plane, so a cursor
-    // composited into the framebuffer is hidden underneath it. That
-    // is exactly the GF65 symptom after S1 (cursor visible over the
-    // desktop/dock, invisible over every app window): the window
-    // covers the cursor. Keeping every element in the primary plane
-    // costs direct scanout for fullscreen video, but a missing
-    // pointer makes the desktop unusable. Revisit only with a
-    // cursor-plane guarantee (the cursor on the hardware plane is
-    // above every overlay plane).
+    // and is drawn as the topmost element of the framebuffer scene,
+    // composited into the primary plane via GL. The hardware cursor
+    // plane is DISABLED (A1): Genesis #29 put the cursor on it, but
+    // it does not display on the GF65's Intel GPU, so the cursor was
+    // invisible on every app. Overlay-plane scanout must stay OFF:
+    // an app window promoted to an overlay plane sits above the
+    // primary plane, so a cursor composited into the framebuffer is
+    // hidden underneath it. That is exactly the GF65 symptom after
+    // S1 (cursor visible over the desktop/dock, invisible over every
+    // app window): the window covers the cursor. Keeping every
+    // element in the primary plane costs direct scanout for
+    // fullscreen video, but a missing pointer makes the desktop
+    // unusable. Revisit only with a cursor-plane guarantee (a
+    // proven-displaying hardware cursor plane, above every overlay
+    // plane).
     let frame = compositor.render_frame(
         renderer,
         elements,
         Color32F::new(0.05, 0.05, 0.08, 1.0),
-        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT,
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT,
     )?;
     if frame.is_empty {
         return Ok(false);
@@ -1680,6 +1687,12 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                 "OUTPUT CLAIMED name=SEVYN-1 connector={primary_name} mode={mode_w}x{mode_h}@{}",
                 mode_refresh
             );
+            // A1: the cursor-plane decision, logged once at startup so
+            // the GF65 log proves which plane the cursor is on. The
+            // hardware cursor plane is disabled (it does not display
+            // on the GF65's Intel GPU) — the cursor is composited
+            // into the primary plane via GL (see `render_with`).
+            marker!("CURSOR PLANE mode=gl");
             state.drm_renderer = Some(renderer);
             device_state.outputs.push(DrmOutput {
                 connector: primary_connector,
