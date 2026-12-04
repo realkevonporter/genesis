@@ -688,6 +688,7 @@ fi
 # The trigger file is the harness's stand-in for a correct passcode:
 # the lock client calls unlock_and_destroy and exits.
 FOCUS1_L5_BEFORE="$(count_grep "$COMPOSITOR_LOG" "FOCUS KEYBOARD surface=1")"
+POINTER1_L5_BEFORE="$(count_grep "$COMPOSITOR_LOG" "POINTER FOCUS surface=1")"
 M1_KEYFOCUS_L5_BEFORE="$(count_grep "$CLIENT_HARDCODED_LOG" "KEY FOCUS")"
 M1_BUTTON_L5_BEFORE="$(count_grep "$CLIENT_HARDCODED_LOG" "PTR BUTTON")"
 M1_KEY_L5_BEFORE="$(count_grep "$CLIENT_HARDCODED_LOG" "KEY .* key=30 state=pressed")"
@@ -704,6 +705,8 @@ echo "$L5_STATUS" | grep -q '"locked":false' \
     || { L5_OK=0; echo "session-lock-check: L5: lock-status not locked:false after unlock: $L5_STATUS" >&2; }
 [ "$(count_grep "$COMPOSITOR_LOG" "FOCUS KEYBOARD surface=1")" -gt "$FOCUS1_L5_BEFORE" ] \
     || { L5_OK=0; echo "session-lock-check: L5: keyboard focus did not return to surface 1" >&2; }
+[ "$(count_grep "$COMPOSITOR_LOG" "POINTER FOCUS surface=1")" -gt "$POINTER1_L5_BEFORE" ] \
+    || { L5_OK=0; echo "session-lock-check: L5: pointer focus did not return to surface 1" >&2; }
 [ "$(count_grep "$CLIENT_HARDCODED_LOG" "KEY FOCUS")" -gt "$M1_KEYFOCUS_L5_BEFORE" ] \
     || { L5_OK=0; echo "session-lock-check: L5: M1 client never re-got keyboard focus" >&2; }
 L5_REPLY="$(capture)" || L5_REPLY=""
