@@ -66,7 +66,7 @@ use smithay::{
             dpi::LogicalSize, platform::pump_events::PumpStatus, window::Window as WinitWindow,
         },
     },
-    utils::{Logical, Physical, Rectangle, Scale, Size, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform},
 };
 
 use crate::{
@@ -135,8 +135,13 @@ fn collect_nested_elements(
             }
         })
         .collect();
+    // The nested backend has one output at (0, 0): the scene's
+    // global coordinates ARE the output's local coordinates, so the
+    // per-output translation in the shared collectors is the
+    // identity (origin (0, 0), geometry the whole output).
+    let output_geo = Rectangle::new(Point::from((0, 0)), state.output_size);
     let adopted: Vec<(smithay::desktop::Window, Vec<NestedRenderElements>)> =
-        adopted_elements(state, renderer, 1.0)
+        adopted_elements(state, renderer, 1.0, output_geo)
             .into_iter()
             .map(|(window, cropped)| {
                 (
@@ -187,12 +192,16 @@ fn collect_nested_elements(
     // after its root element (below the client surface, above lower
     // windows). Runs after the rounding swap so a Rounded root is
     // matched by the same surface id. The nested backend is scale 1.
-    elements = crate::frame::insert_frame_elements(state, renderer, elements, 1);
+    elements =
+        crate::frame::insert_frame_elements(state, renderer, elements, 1, Point::from((0, 0)));
     // M2: the open menu, at the front of the list (topmost), above
     // the frames. Popups are drawn in a separate call after the
     // elements, so they stay above the menu.
-    elements = crate::menu::insert_menu_elements(state, renderer, elements, 1);
-    let popups = popup_elements(state, renderer, 1.0);
+    elements = crate::menu::insert_menu_elements(state, renderer, elements, 1, output_geo);
+    // Cloned: `popup_elements` takes `&mut state` and the output —
+    // the clone keeps the two borrows disjoint.
+    let output = state.output.clone();
+    let popups = popup_elements(state, renderer, 1.0, &output);
     Ok((elements, popups))
 }
 

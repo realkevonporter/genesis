@@ -187,12 +187,19 @@ impl XdgShellHandler for GenesisState {
         self.manager_set_maximized(id, false);
     }
 
-    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
         let Some(id) = self.registry.for_toplevel(&surface).map(|record| record.id) else {
             surface.send_configure();
             return;
         };
-        self.manager_set_fullscreen(id, true);
+        // P3: the client's requested output is real now — a window
+        // fullscreens on the output it names, or the one it is on.
+        // The named output resolves through the outputs the
+        // compositor owns; an unknown one (a stale resource) falls
+        // back to the window's output.
+        let target =
+            output.and_then(|wl| self.outputs.iter().find(|output| output.owns(&wl)).cloned());
+        self.manager_set_fullscreen_on(id, true, target);
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {

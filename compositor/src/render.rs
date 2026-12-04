@@ -136,6 +136,15 @@ smithay::backend::renderer::element::render_elements! {
 /// subtracted first) and cropped to the rect (global compositor
 /// coordinates, scaled to physical pixels by `scale`).
 ///
+/// `output_geo` is the target output's geometry in global logical
+/// space (P3 — extend): only adoptions whose global rect overlaps
+/// the output are collected, and their location + clip are
+/// translated by `-output_geo.loc` into the output's local space
+/// (the DRM compositor renders each output's framebuffer in local
+/// coordinates). A Browser window straddling the shared edge
+/// contributes its adopted content to both outputs' scenes, each
+/// clipped to its own half.
+///
 /// An adoption whose Browser window is not mapped, or whose Chromium
 /// surface has not committed a buffer yet, contributes an empty
 /// element list — it renders nothing this frame, and renders the
@@ -144,6 +153,7 @@ pub fn adopted_elements<R: Renderer + ImportAll>(
     state: &GenesisState,
     renderer: &mut R,
     scale: f64,
+    output_geo: Rectangle<i32, Logical>,
 ) -> Vec<(
     Window,
     Vec<CropRenderElement<WaylandSurfaceRenderElement<R>>>,
@@ -180,21 +190,32 @@ where
             out.push((browser, Vec::new()));
             continue;
         };
+        // P3: this output only shows the adoption when the adopted
+        // rect overlaps it — otherwise the spliced elements would
+        // land at the front of a scene whose Browser window is not
+        // there at all (see `splice_adopted`'s `unwrap_or(0)`).
+        if !clip.overlaps(output_geo) {
+            continue;
+        }
         // Logical → physical: the element location and the crop rect
         // are both scaled by the output scale, so they agree in the
         // physical space `CropRenderElement::from_element` expects.
+        // Both are translated into the output's local space first
+        // (P3 — the output's origin in the space is subtracted).
+        let local_location = location - output_geo.loc;
+        let local_clip = Rectangle::new(clip.loc - output_geo.loc, clip.size);
         let physical_location = Point::<i32, Physical>::from((
-            (location.x as f64 * scale) as i32,
-            (location.y as f64 * scale) as i32,
+            (local_location.x as f64 * scale) as i32,
+            (local_location.y as f64 * scale) as i32,
         ));
         let physical_clip = Rectangle::<i32, Physical>::new(
             Point::from((
-                (clip.loc.x as f64 * scale) as i32,
-                (clip.loc.y as f64 * scale) as i32,
+                (local_clip.loc.x as f64 * scale) as i32,
+                (local_clip.loc.y as f64 * scale) as i32,
             )),
             Size::from((
-                (clip.size.w as f64 * scale) as i32,
-                (clip.size.h as f64 * scale) as i32,
+                (local_clip.size.w as f64 * scale) as i32,
+                (local_clip.size.h as f64 * scale) as i32,
             )),
         );
         let elements = render_elements_from_surface_tree(
@@ -349,10 +370,18 @@ pub fn send_frames(state: &GenesisState, time: u32) {
 /// and every mapped layer surface, positioned above their parent
 /// toplevel / layer. Popups render above their parent; the scene
 /// itself holds only toplevels (layers come from the LayerMap).
+///
+/// `output` is the target output (P3 — extend): only popups whose
+/// parent window overlaps that output are collected, positioned in
+/// the output's local space (the parent's global location minus the
+/// output's origin), and layer popups come from that output's own
+/// layer map (secondary outputs have no layer surfaces, so no shell
+/// popups render there).
 pub fn popup_elements<R: Renderer + ImportAll>(
     state: &GenesisState,
     renderer: &mut R,
     scale: f64,
+    output: &smithay::output::Output,
 ) -> Vec<WaylandSurfaceRenderElement<R>>
 where
     R::TextureId: Clone + 'static,
@@ -363,15 +392,33 @@ where
     if state.is_locked() {
         return Vec::new();
     }
+    let output_geo = state
+        .space
+        .output_geometry(output)
+        .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), state.output_size));
+    let origin = output_geo.loc;
     let mut elements = Vec::new();
     for window in state.space.elements() {
         let Some(window_location) = state.space.element_location(window) else {
             continue;
         };
+        // P3: a popup belongs to this output only when its parent
+        // window overlaps it — a window entirely on the other
+        // display contributes no popups here.
+        let window_geo = Rectangle::new(window_location, window.geometry().size);
+        if !window_geo.overlaps(output_geo) {
+            continue;
+        }
         let Some(wl_surface) = window.wl_surface() else {
             continue;
         };
-        collect_popups(renderer, &wl_surface, window_location, scale, &mut elements);
+        collect_popups(
+            renderer,
+            &wl_surface,
+            window_location - origin,
+            scale,
+            &mut elements,
+        );
     }
     // Popups of adopted Chromium windows: the adopted window is not
     // in the Space (see `adoption.rs`), so its popups are collected
@@ -390,12 +437,22 @@ where
         let Some(location) = state.adopted_buffer_origin(&adoption) else {
             continue;
         };
-        collect_popups(renderer, &chromium, location, scale, &mut elements);
+        let Some(clip) = state.adopted_global_rect(&adoption) else {
+            continue;
+        };
+        // P3: the adopted window's popups belong to this output
+        // only when the adopted rect overlaps it.
+        if !clip.overlaps(output_geo) {
+            continue;
+        }
+        collect_popups(renderer, &chromium, location - origin, scale, &mut elements);
     }
     // Popups whose parent is a layer surface (dock menus, panel
-    // popups): the layer's arranged geometry is its location.
+    // popups): the layer's arranged geometry is its location. The
+    // map is the target output's own — secondary outputs have no
+    // layer surfaces, so this contributes nothing there.
     {
-        let layer_map = layer_map_for_output(&state.output);
+        let layer_map = layer_map_for_output(output);
         for layer in layer_map.layers() {
             let Some(geometry) = layer_map.layer_geometry(layer) else {
                 continue;
@@ -403,7 +460,7 @@ where
             collect_popups(
                 renderer,
                 layer.wl_surface(),
-                geometry.loc,
+                geometry.loc - origin,
                 scale,
                 &mut elements,
             );
@@ -444,19 +501,22 @@ fn collect_popups<R: Renderer + ImportAll>(
 /// `assemble_drm_scene` in `drm.rs`); the hardware cursor plane is
 /// disabled (A1), so the DRM compositor composites it into the
 /// primary plane via GL instead of considering it for that plane.
+///
+/// `pointer` is the pointer location in the target output's local
+/// space (P3 — the global location minus the output's origin); the
+/// caller only calls this for the output the pointer is on.
 pub fn cursor_element<R: Renderer + ImportAll>(
     state: &GenesisState,
     renderer: &mut R,
     scale: f64,
+    pointer: Point<f64, Logical>,
 ) -> Option<WaylandSurfaceRenderElement<R>>
 where
     R::TextureId: Clone + 'static,
 {
     let (surface, hotspot) = state.cursor_surface.clone()?;
-    let location = Point::<f64, Logical>::from((
-        state.pointer_location.x - hotspot.x as f64,
-        state.pointer_location.y - hotspot.y as f64,
-    ));
+    let location =
+        Point::<f64, Logical>::from((pointer.x - hotspot.x as f64, pointer.y - hotspot.y as f64));
     let mut elements = render_elements_from_surface_tree(
         renderer,
         &surface,
@@ -495,6 +555,10 @@ where
 /// disabled (A1), so the DRM compositor always composites it into
 /// the primary plane via GL.
 ///
+/// `pointer` is the pointer location in the target output's local
+/// space (P3 — the global location minus the output's origin); the
+/// caller only calls this for the output the pointer is on.
+///
 /// The `scale` is the output scale: the location is computed in
 /// physical pixels from the logical pointer location (C2 — the
 /// unscaled location placed the cursor at half its correct position
@@ -505,6 +569,7 @@ pub fn default_cursor_element<R: Renderer + ImportAll + ImportMem>(
     renderer: &mut R,
     scale: f64,
     client_cursor_rendered: bool,
+    pointer: Point<f64, Logical>,
 ) -> Option<MemoryRenderBufferRenderElement<R>>
 where
     R::TextureId: Clone + Send + 'static,
@@ -530,8 +595,8 @@ where
         None => (&state.default_cursor, (0, 0), (CURSOR_SIZE, CURSOR_SIZE)),
     };
     let location = Point::<f64, Physical>::from((
-        (state.pointer_location.x - hotspot.0 as f64) * scale,
-        (state.pointer_location.y - hotspot.1 as f64) * scale,
+        (pointer.x - hotspot.0 as f64) * scale,
+        (pointer.y - hotspot.1 as f64) * scale,
     ));
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,

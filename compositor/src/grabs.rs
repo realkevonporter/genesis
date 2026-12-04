@@ -42,7 +42,7 @@ use smithay::{
     wayland::shell::xdg::ToplevelSurface,
 };
 
-use crate::{marker, server::GenesisState};
+use crate::{display::MIN_VISIBLE_PX, marker, server::GenesisState};
 
 /// Linux input-event code for the left mouse button (`BTN_LEFT`,
 /// `0x110`). The grab ends when this button is released.
@@ -54,10 +54,6 @@ const BTN_LEFT: u32 = 272;
 /// from producing a degenerate configure.
 const MIN_RESIZE_W: i32 = 320;
 const MIN_RESIZE_H: i32 = 200;
-
-/// How much of a moved window must stay on the output (pixels).
-/// A drag may push a window partly off-screen, but never lose it.
-const MIN_VISIBLE_PX: i32 = 100;
 
 /// A grab that is no longer over a live window ends itself instead
 /// of moving a dead one.
@@ -104,12 +100,21 @@ impl PointerGrab<GenesisState> for MoveGrab {
         let delta = event.location - self.start_data.location;
         let new_loc: Point<i32, Logical> =
             (self.start_window_location.to_f64() + delta).to_i32_round();
-        let output = data.output_size;
+        // P3 (extend): the drag roams the union of the outputs, so
+        // a window can be dragged across the shared edge onto the
+        // second display. In mirror the union is the primary's rect
+        // — the clamp is unchanged there. The window may hang
+        // partly off the union's edges, but never lose more than
+        // `MIN_VISIBLE_PX` of itself.
+        let union = data.union_rect();
         let size = self.window.geometry().size;
-        let x = new_loc
-            .x
-            .clamp(MIN_VISIBLE_PX - size.w, output.w - MIN_VISIBLE_PX);
-        let y = new_loc.y.clamp(0, output.h - MIN_VISIBLE_PX);
+        let x = new_loc.x.clamp(
+            union.loc.x + MIN_VISIBLE_PX - size.w,
+            union.loc.x + union.size.w - MIN_VISIBLE_PX,
+        );
+        let y = new_loc
+            .y
+            .clamp(union.loc.y, union.loc.y + union.size.h - MIN_VISIBLE_PX);
         data.space.map_element(self.window.clone(), (x, y), false);
         data.needs_redraw = true;
     }
@@ -315,9 +320,13 @@ impl PointerGrab<GenesisState> for ResizeGrab {
             // Non-exhaustive: a future protocol value resizes nothing.
             _ => {}
         }
-        let output = data.output_size;
-        w = w.clamp(MIN_RESIZE_W, output.w);
-        h = h.clamp(MIN_RESIZE_H, output.h);
+        // P3 (extend): a resize may grow the window up to the union,
+        // not just the primary — a window on the second display
+        // resizes against the desktop it is on. In mirror the union
+        // is the primary's rect, unchanged.
+        let union = data.union_rect();
+        w = w.clamp(MIN_RESIZE_W, union.size.w);
+        h = h.clamp(MIN_RESIZE_H, union.size.h);
         // Left/top edges move the origin with the size, so the
         // opposite edge stays put. The origin anchors on the space
         // element location at grab start (see `start_location`),
@@ -328,13 +337,13 @@ impl PointerGrab<GenesisState> for ResizeGrab {
             self.edges,
             ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
         ) {
-            x = (self.start_location.x + (start.size.w - w)).max(0);
+            x = (self.start_location.x + (start.size.w - w)).max(union.loc.x);
         }
         if matches!(
             self.edges,
             ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight
         ) {
-            y = (self.start_location.y + (start.size.h - h)).max(0);
+            y = (self.start_location.y + (start.size.h - h)).max(union.loc.y);
         }
         let new_size = Size::from((w, h));
         let new_loc = Point::from((x, y));

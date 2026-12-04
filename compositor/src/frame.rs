@@ -645,6 +645,7 @@ fn shadow_element(
 }
 
 /// One window's frame, as the collect sites need it.
+#[derive(Clone)]
 struct FrameSpec {
     /// The window root element's id (the toplevel surface's
     /// Wayland-resource id) — the insertion match key.
@@ -1264,11 +1265,19 @@ fn frame_element(
 /// the Pixman path never calls it (renders square and shadowless, as
 /// today).
 /// `scale` is the backend's integer output scale (1 nested).
+/// `origin` is the target output's origin in the space (P3 — (0, 0)
+/// for the nested backend and for the primary output): the frame is
+/// built from the window's spec (global space coords), translated
+/// into the output's local space. A frame whose window is not in
+/// this output's scene never matches an element id, so it is built
+/// but never inserted — the buffer cache still benefits the output
+/// the window is on.
 pub fn insert_frame_elements<E>(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
     elements: Vec<E>,
     scale: i32,
+    origin: Point<i32, Logical>,
 ) -> Vec<E>
 where
     E: Element + From<FrameElement> + From<ShadowElement>,
@@ -1287,12 +1296,20 @@ where
     let mut by_id: HashMap<Id, FrameElement> = HashMap::new();
     let mut shadows: HashMap<Id, ShadowElement> = HashMap::new();
     for spec in &specs {
-        if let Some(element) = frame_element(state, renderer, spec, scale) {
+        // P3: the frame rect is global; the element is positioned in
+        // the output's local space. The cache keys (size, color,
+        // active, hover, pressed, title, icon) are position-free,
+        // so translating the rect never invalidates a buffer.
+        let spec = FrameSpec {
+            rect: Rectangle::new(spec.rect.loc - origin, spec.rect.size),
+            ..spec.clone()
+        };
+        if let Some(element) = frame_element(state, renderer, &spec, scale) {
             by_id.insert(spec.id.clone(), element);
             // The shadow rides with the frame: a frame that failed
             // to import this frame gets no shadow either, so a
             // shadow never floats under an invisible window.
-            if let Some(shadow) = shadow_element(state, renderer, spec, scale) {
+            if let Some(shadow) = shadow_element(state, renderer, &spec, scale) {
                 shadows.insert(spec.id.clone(), shadow);
             }
         }
