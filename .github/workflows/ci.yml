@@ -97,6 +97,17 @@ jobs:
       - name: Run the screencopy check
         run: compositor/tests/screencopy-check.sh
 
+      # The output-management check (Phase C2): boots the same nested
+      # stack and proves the wlr-output-management wiring — the
+      # manager advertises the head + modes, a scale / transform /
+      # custom-mode apply takes effect (succeeded + a new done +
+      # the wl_output state follows), a test changes nothing, a
+      # stale serial cancels, and a bad scale / omitted head raise
+      # protocol errors. No new dependencies: the check builds its
+      # client from the vendored crate copy.
+      - name: Run the output management check
+        run: compositor/tests/output-management-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

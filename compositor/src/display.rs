@@ -118,10 +118,14 @@ pub struct RememberedDisplay {
     pub mode: (u16, u16),
 }
 
-/// One mode an output reports (P5): the size, the refresh rate,
-/// and whether the display marks it preferred (its native mode).
-/// The bridge `display-status` reply lists these per output, and
-/// `display-output` validates a requested size against them.
+/// One mode an output reports (P5): the size, the refresh rate
+/// in millihertz, and whether the display marks it preferred (its
+/// native mode). The refresh is millihertz — the protocol's unit
+/// and Smithay's `Mode` unit — converted from the DRM mode's
+/// whole-hertz `vrefresh` at creation (see `mode_info`, `drm.rs`);
+/// the bridge `display-status` reply converts back to hertz (see
+/// `runtime_bridge.rs`). The bridge reply lists these per output,
+/// and `display-output` validates a requested size against them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeInfo {
     pub w: u16,
@@ -143,6 +147,62 @@ pub struct OutputDisplay {
     pub connector: String,
     pub mode: ModeInfo,
     pub modes: Vec<ModeInfo>,
+}
+
+/// Per-output runtime configuration (C2): what the
+/// `wlr-output-management` protocol can change at runtime — the
+/// mode size (and refresh), the integer scale, the transform, and
+/// whether the output is enabled — plus the space location the
+/// output currently sits at. One record per wl output, keyed by
+/// output name (`GenesisState::output_runtime`, like
+/// `output_display`). Initialized at claim from the global startup
+/// flags (`--scale`, `--rotate`) and the claimed mode, so a fresh
+/// boot matches the pre-C2 state exactly; the protocol (see
+/// `output_management.rs`) and the bridge ops mutate it, and the
+/// backend applies it (see `drm.rs`). A disabled output keeps its
+/// record so re-enabling restores the mode, scale, and transform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputRuntime {
+    /// The mode size in effect (physical pixels).
+    pub mode: (u16, u16),
+    /// The refresh rate in effect, in millihertz (the protocol's
+    /// unit). 0 when unknown.
+    pub refresh: u32,
+    /// The integer scale (1 = no scaling). Fractional protocol
+    /// scales round to the nearest integer (see `round_scale`).
+    pub scale: i32,
+    /// The output transform. Flipped transforms are refused by
+    /// the protocol layer, so this is always one of the four
+    /// rotations in practice.
+    pub transform: Transform,
+    /// Whether the output is enabled. A disabled output is powered
+    /// off (DPMS) and unmapped from the space; its record stays.
+    pub enabled: bool,
+    /// The space location (logical). The primary is always (0, 0);
+    /// a secondary's location is what the position-to-arrangement
+    /// translation reads (see `arrangement_for_positions`).
+    pub location: Point<i32, Logical>,
+}
+
+impl OutputRuntime {
+    /// A fresh record: the claimed mode at the global startup
+    /// scale/transform, enabled, at `location`.
+    pub fn new(
+        mode: (u16, u16),
+        refresh: u32,
+        scale: i32,
+        transform: Transform,
+        location: Point<i32, Logical>,
+    ) -> Self {
+        Self {
+            mode,
+            refresh,
+            scale: scale.max(1),
+            transform,
+            enabled: true,
+            location,
+        }
+    }
 }
 
 /// Deduplicate a mode list by (size, refresh, preferred) and order
@@ -189,6 +249,117 @@ pub fn logical_size(
 ) -> Size<i32, Logical> {
     let transformed = rotate.transform_size(physical);
     Size::from((transformed.w / scale.max(1), transformed.h / scale.max(1)))
+}
+
+/// Round a fractional protocol scale to the integer Genesis
+/// supports (C2): the protocol scale is a fixed-point value
+/// (`set_scale` carries an `f64`), and Genesis is integer-only
+/// until C3 (fractional scaling), so the scale rounds to the
+/// nearest integer, minimum 1 — the protocol explicitly allows a
+/// compositor to round when it doesn't support fractional scaling,
+/// and the rounded value is advertised back to the client.
+/// `None` for a non-positive scale (or NaN) — the caller
+/// protocol-errors with `InvalidScale`.
+pub fn round_scale(scale: f64) -> Option<i32> {
+    if scale.is_nan() || scale <= 0.0 {
+        return None;
+    }
+    Some(((scale + 0.5).floor() as i32).max(1))
+}
+
+/// Validate a custom mode (C2): a `set_custom_mode` asks for a
+/// mode the output does NOT report — that is the whole point of a
+/// custom mode (a reported size goes through `set_mode` instead) —
+/// so any non-zero size is accepted. A non-zero refresh is used
+/// as-is (the apply path fails the configuration if the hardware
+/// cannot do it); refresh 0 means "unspecified" — the refresh of a
+/// reported mode at that size if one exists, else the preferred
+/// mode's refresh, else the first reported mode's refresh, else
+/// 60 Hz. Returns the `ModeInfo` to apply, or `None` when the
+/// custom mode is invalid. A zero width or height is never valid.
+pub fn custom_mode(modes: &[ModeInfo], w: u16, h: u16, refresh: u32) -> Option<ModeInfo> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if refresh != 0 {
+        return Some(ModeInfo {
+            w,
+            h,
+            refresh,
+            preferred: false,
+        });
+    }
+    if let Some(mode) = mode_at_size(modes, w, h) {
+        return Some(mode);
+    }
+    let fallback = modes
+        .iter()
+        .find(|mode| mode.preferred)
+        .or_else(|| modes.first())
+        .map(|mode| mode.refresh)
+        .unwrap_or(60_000);
+    Some(ModeInfo {
+        w,
+        h,
+        refresh: fallback,
+        preferred: false,
+    })
+}
+
+/// One output's (name, location, logical size) — the input to
+/// the position-to-arrangement translation (C2).
+pub type OutputPosition = (String, Point<i32, Logical>, Size<i32, Logical>);
+
+/// Translate a set of output positions into an arrangement (C2):
+/// the `wlr-output-management` protocol lets a client place heads
+/// at arbitrary (x, y); Genesis only implements mirror and extend,
+/// so the positions must match one of those layouts, or the
+/// configuration fails.
+///
+/// `positions` is the (name, location, logical size) of every
+/// enabled output; `primary` is the primary output's name. All
+/// heads at (0, 0) is mirror. The primary at (0, 0) with every
+/// secondary at the primary's right edge is extend-right; at the
+/// primary's left edge (each secondary one of its own widths left
+/// of the origin) is extend-left. Anything else — the primary off
+/// (0, 0), a secondary at a y other than 0, a secondary not exactly
+/// abutting the primary, or a mix of mirror and extend — is `None`.
+pub fn arrangement_for_positions(
+    positions: &[OutputPosition],
+    primary: &str,
+) -> Option<DisplayMode> {
+    let primary_entry = positions.iter().find(|(name, _, _)| name == primary)?;
+    let (primary_loc, primary_size) = (primary_entry.1, primary_entry.2);
+    if primary_loc != Point::from((0, 0)) {
+        return None;
+    }
+    let secondaries: Vec<&OutputPosition> = positions
+        .iter()
+        .filter(|(name, _, _)| name != primary)
+        .collect();
+    if secondaries
+        .iter()
+        .all(|(_, loc, _)| *loc == Point::from((0, 0)))
+    {
+        return Some(DisplayMode::Mirror);
+    }
+    if secondaries
+        .iter()
+        .all(|(_, loc, _)| *loc == Point::from((primary_size.w, 0)))
+    {
+        return Some(DisplayMode::Extend {
+            side: DisplaySide::Right,
+        });
+    }
+    if secondaries
+        .iter()
+        .all(|(_, loc, size)| *loc == Point::from((-size.w, 0)))
+    {
+        return Some(DisplayMode::Extend {
+            side: DisplaySide::Left,
+        });
+    }
+    None
 }
 
 /// The location of a secondary output of `secondary_size` (logical)
@@ -536,5 +707,149 @@ mod tests {
             logical_size(Size::from((1920, 1080)), -2, Transform::Normal),
             size(1920, 1080)
         );
+    }
+
+    #[test]
+    fn round_scale_rounds_to_the_nearest_integer() {
+        assert_eq!(round_scale(1.0), Some(1));
+        assert_eq!(round_scale(1.49), Some(1));
+        assert_eq!(round_scale(1.5), Some(2));
+        assert_eq!(round_scale(2.0), Some(2));
+        assert_eq!(round_scale(0.4), Some(1));
+    }
+
+    #[test]
+    fn round_scale_rejects_non_positive_and_nan() {
+        assert_eq!(round_scale(0.0), None);
+        assert_eq!(round_scale(-1.0), None);
+        assert_eq!(round_scale(f64::NAN), None);
+    }
+
+    fn mode_info(w: u16, h: u16, refresh: u32, preferred: bool) -> ModeInfo {
+        ModeInfo {
+            w,
+            h,
+            refresh,
+            preferred,
+        }
+    }
+
+    #[test]
+    fn custom_mode_accepts_any_size_and_uses_the_requested_refresh() {
+        let modes = [
+            mode_info(1920, 1080, 60_000, true),
+            mode_info(1920, 1080, 120_000, false),
+            mode_info(1280, 720, 60_000, false),
+        ];
+        // Refresh 0 is unspecified: the preferred mode at the size.
+        assert_eq!(
+            custom_mode(&modes, 1920, 1080, 0),
+            Some(mode_info(1920, 1080, 60_000, true))
+        );
+        // A non-zero refresh is used as-is, even when no reported
+        // mode has it.
+        assert_eq!(
+            custom_mode(&modes, 1920, 1080, 75_000),
+            Some(mode_info(1920, 1080, 75_000, false))
+        );
+        // A size no mode reports is still a valid custom mode —
+        // that is what a custom mode is for.
+        assert_eq!(
+            custom_mode(&modes, 640, 400, 0),
+            Some(mode_info(640, 400, 60_000, false))
+        );
+        assert_eq!(
+            custom_mode(&modes, 640, 400, 50_000),
+            Some(mode_info(640, 400, 50_000, false))
+        );
+    }
+
+    #[test]
+    fn custom_mode_rejects_only_zero_sizes() {
+        let modes = [mode_info(1920, 1080, 60_000, true)];
+        assert_eq!(custom_mode(&modes, 0, 1080, 0), None);
+        assert_eq!(custom_mode(&modes, 1920, 0, 0), None);
+        assert_eq!(custom_mode(&modes, 0, 0, 60_000), None);
+    }
+
+    fn positions(
+        entries: &[(&str, (i32, i32), (i32, i32))],
+    ) -> Vec<(String, Point<i32, Logical>, Size<i32, Logical>)> {
+        entries
+            .iter()
+            .map(|(name, (x, y), (w, h))| (name.to_string(), point(*x, *y), size(*w, *h)))
+            .collect()
+    }
+
+    #[test]
+    fn arrangement_all_at_origin_is_mirror() {
+        let pos = positions(&[
+            ("SEVYN-1", (0, 0), (1920, 1080)),
+            ("SEVYN-2", (0, 0), (1920, 1080)),
+        ]);
+        assert_eq!(
+            arrangement_for_positions(&pos, "SEVYN-1"),
+            Some(DisplayMode::Mirror)
+        );
+    }
+
+    #[test]
+    fn arrangement_secondary_at_right_edge_is_extend_right() {
+        let pos = positions(&[
+            ("SEVYN-1", (0, 0), (1920, 1080)),
+            ("SEVYN-2", (1920, 0), (3840, 2160)),
+        ]);
+        assert_eq!(
+            arrangement_for_positions(&pos, "SEVYN-1"),
+            Some(DisplayMode::Extend {
+                side: DisplaySide::Right
+            })
+        );
+    }
+
+    #[test]
+    fn arrangement_secondary_left_of_origin_is_extend_left() {
+        let pos = positions(&[
+            ("SEVYN-1", (0, 0), (1920, 1080)),
+            ("SEVYN-2", (-1920, 0), (1920, 1080)),
+        ]);
+        assert_eq!(
+            arrangement_for_positions(&pos, "SEVYN-1"),
+            Some(DisplayMode::Extend {
+                side: DisplaySide::Left
+            })
+        );
+    }
+
+    #[test]
+    fn arrangement_rejects_mixed_and_off_origin_layouts() {
+        // Primary off (0, 0).
+        let pos = positions(&[
+            ("SEVYN-1", (100, 0), (1920, 1080)),
+            ("SEVYN-2", (0, 0), (1920, 1080)),
+        ]);
+        assert_eq!(arrangement_for_positions(&pos, "SEVYN-1"), None);
+        // One secondary mirrored, one extended.
+        let pos = positions(&[
+            ("SEVYN-1", (0, 0), (1920, 1080)),
+            ("SEVYN-2", (0, 0), (1920, 1080)),
+            ("SEVYN-3", (1920, 0), (1920, 1080)),
+        ]);
+        assert_eq!(arrangement_for_positions(&pos, "SEVYN-1"), None);
+        // Secondary not abutting the primary.
+        let pos = positions(&[
+            ("SEVYN-1", (0, 0), (1920, 1080)),
+            ("SEVYN-2", (2000, 0), (1920, 1080)),
+        ]);
+        assert_eq!(arrangement_for_positions(&pos, "SEVYN-1"), None);
+        // Secondary at a non-zero y.
+        let pos = positions(&[
+            ("SEVYN-1", (0, 0), (1920, 1080)),
+            ("SEVYN-2", (1920, 100), (1920, 1080)),
+        ]);
+        assert_eq!(arrangement_for_positions(&pos, "SEVYN-1"), None);
+        // Unknown primary.
+        let pos = positions(&[("SEVYN-1", (0, 0), (1920, 1080))]);
+        assert_eq!(arrangement_for_positions(&pos, "SEVYN-9"), None);
     }
 }

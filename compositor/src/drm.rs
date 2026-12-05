@@ -1031,6 +1031,11 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                 {
                     let is_primary = index == 0;
                     let wl = output.output.clone();
+                    // Phase C2: a disabled output is powered off
+                    // and unmapped — nothing is presented to it.
+                    if !state.output_enabled(&wl) {
+                        continue;
+                    }
                     match collect_drm_elements_gles(state, &mut renderer, program.as_ref(), &wl) {
                         Ok(elements) => {
                             match render_with(&mut output.compositor, &mut *renderer, &elements) {
@@ -1079,6 +1084,12 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                             Err(err) => primary_result = Err(err),
                         }
                         for output in extra_outputs.iter_mut() {
+                            // Phase C2: a disabled output is powered
+                            // off — nothing is presented to it (mirror
+                            // re-uses the primary's elements).
+                            if !state.output_enabled(&output.output) {
+                                continue;
+                            }
                             match render_with(&mut output.compositor, &mut *renderer, &elements) {
                                 Ok(true) => presented_any = true,
                                 Ok(false) => {}
@@ -1128,6 +1139,11 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                 {
                     let is_primary = index == 0;
                     let wl = output.output.clone();
+                    // Phase C2: a disabled output is powered off
+                    // and unmapped — nothing is presented to it.
+                    if !state.output_enabled(&wl) {
+                        continue;
+                    }
                     match collect_drm_elements(state, &mut renderer, &wl) {
                         Ok(elements) => {
                             match render_with(&mut output.compositor, &mut renderer, &elements) {
@@ -1175,6 +1191,12 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                             Err(err) => primary_result = Err(err),
                         }
                         for output in extra_outputs.iter_mut() {
+                            // Phase C2: a disabled output is powered
+                            // off — nothing is presented to it (mirror
+                            // re-uses the primary's elements).
+                            if !state.output_enabled(&output.output) {
+                                continue;
+                            }
                             match render_with(&mut output.compositor, &mut renderer, &elements) {
                                 Ok(true) => presented_any = true,
                                 Ok(false) => {}
@@ -1298,6 +1320,11 @@ fn render_device_gles(
         let mut presented = false;
         for output in device.outputs.iter_mut() {
             let wl = output.output.clone();
+            // Phase C2: a disabled output is powered off and
+            // unmapped — nothing is presented to it.
+            if !state.output_enabled(&wl) {
+                continue;
+            }
             match collect_drm_elements_gles(state, renderer, program.as_ref(), &wl) {
                 Ok(elements) => match render_with(&mut output.compositor, renderer, &elements) {
                     Ok(true) => presented = true,
@@ -1329,6 +1356,11 @@ fn render_device_gles(
     };
     let mut presented = false;
     for output in device.outputs.iter_mut() {
+        // Phase C2: a disabled output is powered off — nothing is
+        // presented to it.
+        if !state.output_enabled(&output.output) {
+            continue;
+        }
         match render_with(&mut output.compositor, renderer, &elements) {
             Ok(true) => presented = true,
             Ok(false) => {}
@@ -1353,6 +1385,11 @@ fn render_device_pixman(
         let mut presented = false;
         for output in device.outputs.iter_mut() {
             let wl = output.output.clone();
+            // Phase C2: a disabled output is powered off and
+            // unmapped — nothing is presented to it.
+            if !state.output_enabled(&wl) {
+                continue;
+            }
             match collect_drm_elements(state, renderer, &wl) {
                 Ok(elements) => match render_with(&mut output.compositor, renderer, &elements) {
                     Ok(true) => presented = true,
@@ -1384,6 +1421,11 @@ fn render_device_pixman(
     };
     let mut presented = false;
     for output in device.outputs.iter_mut() {
+        // Phase C2: a disabled output is powered off — nothing is
+        // presented to it.
+        if !state.output_enabled(&output.output) {
+            continue;
+        }
         match render_with(&mut output.compositor, renderer, &elements) {
             Ok(true) => presented = true,
             Ok(false) => {}
@@ -1476,7 +1518,9 @@ where
         + From<CropRenderElement<WaylandSurfaceRenderElement<R>>>
         + From<MemoryRenderBufferRenderElement<R>>,
 {
-    let scale = state.output_scale as f64;
+    // Phase C2: this output's runtime scale (the popups, cursor,
+    // and adopted elements take the scale explicitly).
+    let scale = state.output_scale_for(output) as f64;
     // `render_elements_for_output` takes the frame alpha, not the
     // scale: the space elements are scaled by the output itself.
     // Popups and the cursor take the integer scale explicitly.
@@ -1607,7 +1651,7 @@ fn collect_drm_elements_gles(
     if let Some(program) = rounded_program {
         let roundable = roundable_windows(state);
         if !roundable.is_empty() {
-            let scale = Scale::from(state.output_scale as f64);
+            let scale = Scale::from(state.output_scale_for(output) as f64);
             elements = elements
                 .into_iter()
                 .map(|element| {
@@ -1635,7 +1679,7 @@ fn collect_drm_elements_gles(
     // G2: frame elements, same insertion as the nested backend.
     // P3: the frames are translated into this output's local space
     // (see `frame::insert_frame_elements`).
-    let scale = state.output_scale;
+    let scale = state.output_scale_for(output);
     let output_geo = state
         .space
         .output_geometry(output)
@@ -2000,6 +2044,11 @@ impl DrmDeviceState {
                 modes: dedup_modes(&modes),
             },
         );
+        // Phase C2: advertise the head to every bound output
+        // manager now that the runtime record (`add_output`) and
+        // the mode list (above) both exist, so the head's modes
+        // are the full reported list.
+        crate::output_management::OutputManagementState::head_added(state, dh, name);
         Ok(DrmOutput {
             connector: pick.connector,
             crtc: pick.crtc,
@@ -2036,7 +2085,9 @@ fn mode_info(mode: &DrmMode) -> ModeInfo {
     ModeInfo {
         w,
         h,
-        refresh: mode.vrefresh(),
+        // `ModeInfo.refresh` is millihertz (the protocol's unit);
+        // the DRM mode's `vrefresh` is whole hertz.
+        refresh: mode.vrefresh() * 1000,
         preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
     }
 }
@@ -2559,35 +2610,125 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
         .and_then(|device| device.outputs.first())
         .map(|output| output.mode.size())
         .unwrap_or((0, 0));
+    // Phase C2: whether any output's effective state diverged from
+    // what the protocol / bridge asked for (a failed modeset or
+    // DPMS set) — only then is the corrected state re-broadcast;
+    // the requester already broadcast the intended state.
+    let mut needs_broadcast = false;
     // (old geometry, new geometry, wl output) per moved secondary,
     // for the window post-pass below.
     let mut moved: Vec<MovedOutput> = Vec::new();
+
+    // Phase C2: the primary's scale/transform (its mode is fixed —
+    // see `resolve_configuration`). A protocol scale/rotation on
+    // the primary updates the wl output state, the global scale /
+    // transform (the primary IS the global default), and the
+    // logical size; the secondaries' locations below follow the
+    // new primary width. A no-op when nothing changed.
+    {
+        let primary = state.output.clone();
+        if let Some(runtime) = state.output_runtime.get(&primary.name()).copied() {
+            // `output::Scale` (the wl-output scale enum), not
+            // `utils::Scale` (the render-element scale).
+            let current_scale = primary.current_scale().integer_scale();
+            if runtime.scale != current_scale || runtime.transform != primary.current_transform() {
+                primary.change_current_state(
+                    None,
+                    Some(runtime.transform),
+                    Some(smithay::output::Scale::Integer(runtime.scale)),
+                    Some(Point::from((0, 0))),
+                );
+                state.output_scale = runtime.scale;
+                state.output_transform = runtime.transform;
+                state.output_size = crate::display::logical_size(
+                    state.output_physical_size,
+                    runtime.scale,
+                    runtime.transform,
+                );
+                state.space.map_output(&primary, Point::from((0, 0)));
+            }
+        }
+    }
+
+    // Phase C2: power outputs on/off per their runtime record, in
+    // a separate pass — `set_dpms` borrows the device mutably, so
+    // it cannot run while an output is borrowed by the modeset loop
+    // below. The trigger is the space mapping, not the DPMS flag:
+    // the idle path powers panels off without unmapping, so only a
+    // mapping change (disabled ↔ enabled) means the protocol moved
+    // the output. An enabled output that is mapped, or a disabled
+    // one that is already unmapped, needs no call.
+    let mut dpms_actions: Vec<(usize, connector::Handle, bool)> = Vec::new();
+    for (dev_idx, device) in drm.devices.iter().enumerate() {
+        for (out_idx, output) in device.outputs.iter().enumerate() {
+            if dev_idx == 0 && out_idx == 0 {
+                continue;
+            }
+            let enabled = state.output_enabled(&output.output);
+            let mapped = state.space.output_geometry(&output.output).is_some();
+            if enabled != mapped {
+                dpms_actions.push((dev_idx, output.connector, enabled));
+            }
+        }
+    }
+    for (dev_idx, connector, on) in dpms_actions {
+        if let Err(err) = drm.devices[dev_idx].set_dpms(connector, on) {
+            diag!(
+                "display mode: DPMS {} failed for connector {connector:?}: {err}",
+                if on { "on" } else { "off" }
+            );
+            needs_broadcast = true;
+        }
+    }
+
     for (dev_idx, device) in drm.devices.iter_mut().enumerate() {
         for (out_idx, output) in device.outputs.iter_mut().enumerate() {
             if dev_idx == 0 && out_idx == 0 {
                 continue;
             }
             let wl = output.output.clone();
+            let name = wl.name();
+            // Phase C2: this output's runtime record — the mode /
+            // scale / transform / enabled the protocol or bridge
+            // asked for. The fallback is the global startup
+            // scale/transform when the output has no record yet.
+            let runtime = state.output_runtime.get(&name).copied();
+            let (scale, transform) = runtime
+                .map(|runtime| (runtime.scale, runtime.transform))
+                .unwrap_or((state.output_scale, state.output.current_transform()));
             let old_geo = state.space.output_geometry(&wl).unwrap_or_else(|| {
                 let (w, h) = output.mode.size();
-                let scale = state.output_scale.max(1);
                 Rectangle::new(
                     Point::from((0, 0)),
-                    Size::from(((w as i32) / scale, (h as i32) / scale)),
+                    Size::from(((w as i32) / scale.max(1), (h as i32) / scale.max(1))),
                 )
             });
+            // Phase C2: a disabled output is unmapped and skipped —
+            // no modeset, no remap. Its windows migrate to the
+            // primary (like an unplug), so none is stranded
+            // off-screen. The DPMS-off already ran in the pre-pass.
+            if !runtime.map(|runtime| runtime.enabled).unwrap_or(true) {
+                state.space.unmap_output(&wl);
+                state.migrate_windows_from_output(old_geo);
+                continue;
+            }
             let conn_name = connector_name(&device.device, output.connector);
-            // The target mode: mirror wants the primary's size,
-            // extend wants the remembered mode or native.
-            let target_mode = match new_mode {
-                DisplayMode::Mirror => output.mode_for_size(primary_mode_size),
-                DisplayMode::Extend { .. } => match state.remembered_display(&conn_name) {
-                    Some(remembered) => output
-                        .mode_for_size(remembered.mode)
-                        .or(Some(output.native_mode)),
-                    None => Some(output.native_mode),
-                },
-            };
+            // The target mode (C2): the runtime record's mode when
+            // the output reports one at that size (a protocol or
+            // bridge mode request), else the arrangement-derived
+            // target — mirror wants the primary's size, extend wants
+            // the remembered mode or native.
+            let target_mode = runtime
+                .and_then(|runtime| output.mode_for_size((runtime.mode.0, runtime.mode.1)))
+                .or_else(|| match new_mode {
+                    DisplayMode::Mirror => output.mode_for_size(primary_mode_size),
+                    DisplayMode::Extend { .. } => match state.remembered_display(&conn_name) {
+                        Some(remembered) => output
+                            .mode_for_size(remembered.mode)
+                            .or(Some(output.native_mode)),
+                        None => Some(output.native_mode),
+                    },
+                });
             let mut effective_mode = output.mode;
             if let Some(mode) = target_mode.filter(|mode| *mode != output.mode) {
                 match output.compositor.use_mode(mode) {
@@ -2622,12 +2763,17 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
                             wl.name(),
                             output.mode.size()
                         );
+                        // Phase C2: the effective mode differs from
+                        // the advertised one — the corrected state
+                        // is re-broadcast below.
+                        needs_broadcast = true;
                     }
                 }
             }
             // The new location, from the mode actually in effect
             // (a failed modeset keeps the old size — the location
-            // must follow the real mode, not the wanted one).
+            // must follow the real mode, not the wanted one) and
+            // this output's runtime scale/transform (C2).
             let target_loc = match new_mode.side() {
                 Some(side) => {
                     let logical = crate::display::logical_size(
@@ -2635,8 +2781,8 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
                             effective_mode.size().0 as i32,
                             effective_mode.size().1 as i32,
                         )),
-                        state.output_scale,
-                        state.output.current_transform(),
+                        scale,
+                        transform,
                     );
                     let union = state.union_rect();
                     match side {
@@ -2653,8 +2799,8 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
                         effective_mode.size().0 as i32,
                         effective_mode.size().1 as i32,
                     )),
-                    state.output_scale,
-                    state.output.current_transform(),
+                    scale,
+                    transform,
                 ),
             );
             state.space.map_output(&wl, target_loc);
@@ -2664,10 +2810,24 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
                     size: Size::from((w as i32, h as i32)),
                     refresh: (effective_mode.vrefresh() * 1000) as i32,
                 }),
-                None,
-                None,
+                // Phase C2: the runtime scale/transform are applied
+                // to the wl output here, with the mode + location.
+                Some(transform),
+                Some(smithay::output::Scale::Integer(scale)),
                 Some(target_loc),
             );
+            // Phase C2: sync the runtime record to the effective
+            // state — a failed modeset keeps the old mode, so the
+            // record must say so (and the corrected state is
+            // broadcast below).
+            if let Some(record) = state.output_runtime.get_mut(&name) {
+                // `DrmMode::size` is already `(u16, u16)` and
+                // `vrefresh` is whole hertz — millihertz for the
+                // record, matching `mode_info` above.
+                record.mode = effective_mode.size();
+                record.refresh = effective_mode.vrefresh() * 1000;
+                record.location = target_loc;
+            }
             moved.push((old_geo, new_geo, wl));
         }
     }
@@ -2696,6 +2856,13 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
         new_mode.side().map_or("-", |side| side.as_str()),
         state.outputs.len()
     );
+    // Phase C2: a failed modeset / DPMS set left the effective
+    // state different from the advertised one — re-broadcast the
+    // truth to every bound output manager.
+    if needs_broadcast {
+        let dh = state.dh.clone();
+        crate::output_management::OutputManagementState::broadcast(state, &dh);
+    }
 }
 
 pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -3379,11 +3546,18 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         if let Some(on) = data.state.poll_idle() {
             // DPMS applies to every claimed output, not just the
             // primary — an idle laptop with HDMI attached powers
-            // both displays off, and input wakes both.
+            // both displays off, and input wakes both. Phase C2: a
+            // protocol-disabled output stays off — the idle path
+            // must not wake a display the user turned off, and
+            // must not re-power one that was never on.
             let mut applied = false;
             for device_state in &mut data.drm.devices {
-                let connectors: Vec<connector::Handle> =
-                    device_state.outputs.iter().map(|o| o.connector).collect();
+                let connectors: Vec<connector::Handle> = device_state
+                    .outputs
+                    .iter()
+                    .filter(|output| data.state.output_enabled(&output.output))
+                    .map(|output| output.connector)
+                    .collect();
                 for connector in connectors {
                     match device_state.set_dpms(connector, on) {
                         Ok(()) => applied = true,

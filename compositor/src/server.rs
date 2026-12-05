@@ -88,6 +88,12 @@ use wayland_protocols_wlr::{
         zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
         zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
     },
+    output_management::v1::server::{
+        zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1,
+        zwlr_output_configuration_v1::ZwlrOutputConfigurationV1,
+        zwlr_output_head_v1::ZwlrOutputHeadV1, zwlr_output_manager_v1::ZwlrOutputManagerV1,
+        zwlr_output_mode_v1::ZwlrOutputModeV1,
+    },
     screencopy::v1::server::{
         zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
         zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
@@ -97,7 +103,7 @@ use wayland_protocols_wlr::{
 use crate::{
     adoption::Adoption,
     cursor::{build_default_cursor_buffer, effective_shape, CursorTheme},
-    display::{DisplayMode, DisplaySide, OutputDisplay, RememberedDisplay},
+    display::{DisplayMode, DisplaySide, OutputDisplay, OutputRuntime, RememberedDisplay},
     drm::DrmRenderer,
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
     frame::{CachedFrameBuffer, CachedShadowBuffer, FrameButton},
@@ -105,6 +111,7 @@ use crate::{
     marker,
     menu::{CachedMenuBuffer, MenuStore, OpenMenu},
     output as output_mod,
+    output_management::{ModeKey, OutputManagementState},
     runtime_bridge::{self, SessionId},
     screencopy::ScreencopyState,
     session_lock::SessionLock,
@@ -203,6 +210,11 @@ pub struct GenesisState {
     /// frames/sessions. Created at startup; retained so the globals
     /// stay advertised.
     pub screencopy_state: crate::screencopy::ScreencopyState,
+    /// Output management (`wlr-output-management`, Phase C2 — see
+    /// `output_management.rs`): the manager global + bound
+    /// managers, live configurations, and advertised heads/modes.
+    /// Created at startup; retained so the global stays advertised.
+    pub output_management_state: crate::output_management::OutputManagementState,
     /// Clipboard (`wl_data_device`, see `clipboard.rs`): the
     /// `wl_data_device_manager` global + per-seat selection state.
     /// Created at startup; retained so the global stays advertised.
@@ -271,6 +283,15 @@ pub struct GenesisState {
     /// pruned on release, updated on re-modeset (see `drm.rs`).
     /// Empty in nested mode (no DRM output is ever claimed there).
     pub output_display: HashMap<String, OutputDisplay>,
+    /// Per-output runtime configuration (C2): mode, scale,
+    /// transform, and enabled per wl output name — the state the
+    /// `wlr-output-management` protocol mutates and the backends
+    /// apply (see `display.rs`, `output_management.rs`). One
+    /// record per output, initialized at claim (standalone) or
+    /// construction (nested) from the global startup flags, pruned
+    /// on release. The bridge ops read it too (`display-status`
+    /// reports the per-output scale from here).
+    pub output_runtime: HashMap<String, OutputRuntime>,
     /// The output size in logical pixels (== physical at scale 1).
     pub output_size: Size<i32, Logical>,
     /// The integer output scale (1 in nested mode; `--scale` standalone).
@@ -528,6 +549,12 @@ impl GenesisState {
     /// created by the constructors, never here. P1 mirror maps every
     /// output at (0, 0) — one logical output; P3 (extend) will pass
     /// side-by-side locations.
+    ///
+    /// Phase C2: the output's runtime record is initialized from
+    /// its current mode and the global startup scale/transform, so
+    /// a fresh claim matches the pre-C2 state exactly; the caller
+    /// (the DRM claim path, which has the display handle)
+    /// advertises the head afterwards (see `drm.rs`).
     pub fn add_output(&mut self, output: smithay::output::Output, location: Point<i32, Logical>) {
         debug_assert!(
             !self.outputs.contains(&output),
@@ -535,7 +562,52 @@ impl GenesisState {
             output.name()
         );
         self.space.map_output(&output, location);
+        let mode = output
+            .current_mode()
+            .map(|mode| {
+                (
+                    u16::try_from(mode.size.w).unwrap_or(0),
+                    u16::try_from(mode.size.h).unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0));
+        let refresh = output
+            .current_mode()
+            .map(|mode| u32::try_from(mode.refresh).unwrap_or(0))
+            .unwrap_or(0);
+        self.output_runtime.insert(
+            output.name(),
+            OutputRuntime::new(
+                mode,
+                refresh,
+                self.output_scale,
+                self.output_transform,
+                location,
+            ),
+        );
         self.outputs.push(output);
+    }
+
+    /// The integer scale in effect for an output (C2): its runtime
+    /// record's scale, falling back to the global startup scale
+    /// when the output has no record yet. The render path reads
+    /// through here (see `drm.rs`, `collect_drm_elements_gles`).
+    pub fn output_scale_for(&self, output: &smithay::output::Output) -> i32 {
+        self.output_runtime
+            .get(&output.name())
+            .map(|runtime| runtime.scale)
+            .unwrap_or(self.output_scale)
+    }
+
+    /// Whether an output is enabled (C2): its runtime record's
+    /// flag, true when the output has no record yet. A disabled
+    /// output is powered off and unmapped from the space; the
+    /// render path skips it (see `drm.rs`).
+    pub fn output_enabled(&self, output: &smithay::output::Output) -> bool {
+        self.output_runtime
+            .get(&output.name())
+            .map(|runtime| runtime.enabled)
+            .unwrap_or(true)
     }
 
     /// Release an output (P1: a connector unplugged on hotplug):
@@ -568,6 +640,12 @@ impl GenesisState {
         // Phase C1: a removed output stops its screencopy sessions
         // and fails their frames, so no session hangs on a dead output.
         self.screencopy_state.output_removed(&removed);
+        // Phase C2: drop the runtime record and finish the head on
+        // every bound manager, so no client keeps configuring a
+        // dead output.
+        let removed_name = removed.name();
+        self.output_runtime.remove(&removed_name);
+        crate::output_management::OutputManagementState::head_removed(self, &removed_name);
         if let Some(removed_geo) = removed_geo {
             self.migrate_windows_from_output(removed_geo);
         }
@@ -857,6 +935,9 @@ impl GenesisState {
         // Phase C1: the screencopy globals (`wlr-screencopy` +
         // `ext-image-copy-capture` + the output source manager).
         let screencopy_state = crate::screencopy::ScreencopyState::new(&dh);
+        // Phase C2: the output-management global
+        // (`wlr-output-management`).
+        let output_management_state = crate::output_management::OutputManagementState::new(&dh);
         // Clipboard: the `wl_data_device_manager` global (see
         // `clipboard.rs`). Data-control (`zwlr_`/`ext-`) is
         // deliberately not advertised: no clipboard-manager client
@@ -933,6 +1014,35 @@ impl GenesisState {
         // `add_output` (see `drm.rs`).
         let outputs = vec![output.clone()];
 
+        // Phase C2: the primary's runtime record, from the
+        // constructor's mode / scale / transform — the same
+        // initialization `add_output` does for later outputs, so a
+        // fresh boot matches the pre-C2 state exactly.
+        let mut output_runtime = HashMap::new();
+        let primary_mode = output
+            .current_mode()
+            .map(|mode| {
+                (
+                    u16::try_from(mode.size.w).unwrap_or(0),
+                    u16::try_from(mode.size.h).unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0));
+        let primary_refresh = output
+            .current_mode()
+            .map(|mode| u32::try_from(mode.refresh).unwrap_or(0))
+            .unwrap_or(0);
+        output_runtime.insert(
+            output.name(),
+            OutputRuntime::new(
+                primary_mode,
+                primary_refresh,
+                output_scale,
+                output_transform,
+                Point::from((0, 0)),
+            ),
+        );
+
         Self {
             dh: dh.clone(),
             compositor_state,
@@ -951,6 +1061,7 @@ impl GenesisState {
             foreign_toplevel_list_state,
             foreign_toplevel_manager_state,
             screencopy_state,
+            output_management_state,
             data_device_state,
             session_lock_state,
             session_lock: SessionLock::default(),
@@ -965,6 +1076,7 @@ impl GenesisState {
             display_mode_dirty: false,
             display_memory: HashMap::new(),
             output_display: HashMap::new(),
+            output_runtime,
             output_size,
             output_scale,
             output_transform,
@@ -1904,6 +2016,16 @@ delegate_dispatch!(GenesisState: [ExtImageCopyCaptureCursorSessionV1: u64] => Sc
 delegate_global_dispatch!(GenesisState: [ExtOutputImageCaptureSourceManagerV1: ()] => ScreencopyState);
 delegate_dispatch!(GenesisState: [ExtOutputImageCaptureSourceManagerV1: ()] => ScreencopyState);
 delegate_dispatch!(GenesisState: [ExtImageCaptureSourceV1: Output] => ScreencopyState);
+// Phase C2: output management (`wlr-output-management`). The
+// head's data is the output name it describes; the mode's data is
+// the (output, mode) it advertises; the configuration's data is
+// its id; the configuration-head's data is (config id, output).
+delegate_global_dispatch!(GenesisState: [ZwlrOutputManagerV1: ()] => OutputManagementState);
+delegate_dispatch!(GenesisState: [ZwlrOutputManagerV1: ()] => OutputManagementState);
+delegate_dispatch!(GenesisState: [ZwlrOutputHeadV1: String] => OutputManagementState);
+delegate_dispatch!(GenesisState: [ZwlrOutputModeV1: ModeKey] => OutputManagementState);
+delegate_dispatch!(GenesisState: [ZwlrOutputConfigurationV1: u64] => OutputManagementState);
+delegate_dispatch!(GenesisState: [ZwlrOutputConfigurationHeadV1: (u64, String)] => OutputManagementState);
 
 delegate_compositor!(GenesisState);
 delegate_shm!(GenesisState);

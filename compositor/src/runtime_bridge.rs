@@ -264,6 +264,10 @@ struct DisplayStatusOutput {
     refresh: u32,
     /// The integer output scale in effect (read-only in P5).
     scale: i32,
+    /// Whether the output is enabled (Phase C2 — a disabled
+    /// output is powered off and unmapped; its geometry below is
+    /// its stored location + logical size, not a live mapping).
+    enabled: bool,
     /// Every mode the output reports (empty in nested mode — no
     /// DRM output is claimed there, so there is no mode list).
     modes: Vec<DisplayStatusMode>,
@@ -902,12 +906,12 @@ fn handle_bridge_request(
                     "primary output mode is fixed",
                 ));
             }
-            if mode_at_size(&entry.modes, w, h).is_none() {
+            let Some(mode) = mode_at_size(&entry.modes, w, h) else {
                 return Some(BridgeResponse::err(
                     "display-output",
                     "no mode at that size",
                 ));
-            }
+            };
             let connector = entry.connector.clone();
             let side = state
                 .remembered_display(&connector)
@@ -915,6 +919,14 @@ fn handle_bridge_request(
                 .or(state.display_mode.side())
                 .unwrap_or(crate::display::DisplaySide::Right);
             state.remember_display(&connector, side, (w, h));
+            // Phase C2: record the requested mode in the runtime
+            // record, so the backend apply
+            // (`apply_display_mode_change`) modesets to it — the
+            // same record the protocol writes.
+            if let Some(record) = state.output_runtime.get_mut(output_name) {
+                record.mode = (mode.w, mode.h);
+                record.refresh = mode.refresh;
+            }
             state.display_mode_dirty = true;
             state.needs_redraw = true;
             Some(BridgeResponse::display_ok(
@@ -931,11 +943,34 @@ fn handle_bridge_request(
                 .iter()
                 .enumerate()
                 .map(|(index, output)| {
+                    let name = output.name();
+                    // Phase C2: this output's runtime record — the
+                    // per-output scale / enabled flag, and (for a
+                    // disabled, unmapped output) the stored location
+                    // + logical size, so the reply stays truthful
+                    // instead of falling back to the primary's size.
+                    let runtime = state.output_runtime.get(&name).copied();
                     let geo = state.space.output_geometry(output).unwrap_or_else(|| {
-                        smithay::utils::Rectangle::new(
-                            smithay::utils::Point::from((0, 0)),
-                            state.output_size,
-                        )
+                        runtime
+                            .map(|runtime| {
+                                smithay::utils::Rectangle::new(
+                                    runtime.location,
+                                    crate::display::logical_size(
+                                        smithay::utils::Size::from((
+                                            i32::from(runtime.mode.0),
+                                            i32::from(runtime.mode.1),
+                                        )),
+                                        runtime.scale,
+                                        runtime.transform,
+                                    ),
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                smithay::utils::Rectangle::new(
+                                    smithay::utils::Point::from((0, 0)),
+                                    state.output_size,
+                                )
+                            })
                     });
                     // The mode in effect + the reported modes, from
                     // the state-side display info the standalone
@@ -945,25 +980,46 @@ fn handle_bridge_request(
                     // size at scale 1, there is no refresh to
                     // report, and there is no mode list to pick
                     // from — the UI shows the output read-only.
-                    let (mode_w, mode_h, refresh, modes) =
-                        match state.output_display.get(output.name().as_str()) {
-                            Some(entry) => (
-                                entry.mode.w,
-                                entry.mode.h,
-                                entry.mode.refresh,
-                                entry
-                                    .modes
-                                    .iter()
-                                    .map(|mode| DisplayStatusMode {
-                                        w: mode.w,
-                                        h: mode.h,
-                                        refresh: mode.refresh,
-                                        preferred: mode.preferred,
-                                    })
-                                    .collect(),
-                            ),
-                            None => (geo.size.w as u16, geo.size.h as u16, 0, Vec::new()),
-                        };
+                    let (mode_w, mode_h, refresh, modes) = match state
+                        .output_display
+                        .get(output.name().as_str())
+                    {
+                        Some(entry) => (
+                            entry.mode.w,
+                            entry.mode.h,
+                            // The bridge reports hertz;
+                            // `ModeInfo.refresh` is millihertz.
+                            entry.mode.refresh / 1000,
+                            entry
+                                .modes
+                                .iter()
+                                .map(|mode| DisplayStatusMode {
+                                    w: mode.w,
+                                    h: mode.h,
+                                    refresh: mode.refresh / 1000,
+                                    preferred: mode.preferred,
+                                })
+                                .collect(),
+                        ),
+                        None => {
+                            // No display info (nested mode): the
+                            // runtime record's mode — the physical
+                            // size, not the (possibly scaled)
+                            // geometry — when there is one.
+                            runtime
+                                .map(|runtime| {
+                                    (
+                                        runtime.mode.0,
+                                        runtime.mode.1,
+                                        // The bridge reports hertz;
+                                        // the record is millihertz.
+                                        runtime.refresh / 1000,
+                                        Vec::new(),
+                                    )
+                                })
+                                .unwrap_or((geo.size.w as u16, geo.size.h as u16, 0, Vec::new()))
+                        }
+                    };
                     DisplayStatusOutput {
                         name: output.name(),
                         x: geo.loc.x,
@@ -974,7 +1030,12 @@ fn handle_bridge_request(
                         mode_w,
                         mode_h,
                         refresh,
-                        scale: state.output_scale,
+                        // Phase C2: the per-output scale, not the
+                        // global startup scale.
+                        scale: runtime
+                            .map(|runtime| runtime.scale)
+                            .unwrap_or(state.output_scale),
+                        enabled: runtime.map(|runtime| runtime.enabled).unwrap_or(true),
                         modes,
                     }
                 })
@@ -1339,19 +1400,19 @@ mod tests {
             "SEVYN-1".to_string(),
             OutputDisplay {
                 connector: "eDP-1".to_string(),
-                mode: mode(1280, 800, 60, true),
-                modes: vec![mode(1280, 800, 60, true)],
+                mode: mode(1280, 800, 60_000, true),
+                modes: vec![mode(1280, 800, 60_000, true)],
             },
         );
         state.output_display.insert(
             "SEVYN-2".to_string(),
             OutputDisplay {
                 connector: "HDMI-A-1".to_string(),
-                mode: mode(1920, 1080, 60, true),
+                mode: mode(1920, 1080, 60_000, true),
                 modes: vec![
-                    mode(3840, 2160, 30, false),
-                    mode(1920, 1080, 60, true),
-                    mode(1280, 720, 60, false),
+                    mode(3840, 2160, 30_000, false),
+                    mode(1920, 1080, 60_000, true),
+                    mode(1280, 720, 60_000, false),
                 ],
             },
         );
@@ -1629,8 +1690,10 @@ mod tests {
     fn display_status_without_display_info_falls_back_to_geometry() {
         // No DRM output claimed (nested mode, or an output from
         // before P5's map): the geometry is the mode size at scale
-        // 1, there is no refresh to report, and there is no mode
-        // list to pick from — the UI shows the output read-only.
+        // 1, and there is no mode list to pick from — the UI shows
+        // the output read-only. Phase C2: the mode + refresh come
+        // from the runtime record now (the nested output's mode is
+        // 1280x800@60Hz), not from the missing display info.
         use smithay::utils::Size;
         let display = smithay::reexports::wayland_server::Display::<GenesisState>::new()
             .expect("wayland display");
@@ -1643,9 +1706,10 @@ mod tests {
         assert!(outputs[0].primary);
         assert_eq!(outputs[0].mode_w, 1280);
         assert_eq!(outputs[0].mode_h, 800);
-        assert_eq!(outputs[0].refresh, 0);
+        assert_eq!(outputs[0].refresh, 60);
         assert!(outputs[0].modes.is_empty());
         assert_eq!(outputs[0].scale, 1);
+        assert!(outputs[0].enabled);
     }
 
     #[test]
