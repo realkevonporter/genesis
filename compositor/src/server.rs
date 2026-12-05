@@ -25,10 +25,11 @@ use smithay::{
     backend::renderer::{element::memory::MemoryRenderBuffer, gles::GlesTexProgram},
     delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
     delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
-    delegate_idle_notify, delegate_keyboard_shortcuts_inhibit, delegate_layer_shell,
-    delegate_output, delegate_pointer_constraints, delegate_presentation,
+    delegate_idle_notify, delegate_input_method_manager, delegate_keyboard_shortcuts_inhibit,
+    delegate_layer_shell, delegate_output, delegate_pointer_constraints, delegate_presentation,
     delegate_relative_pointer, delegate_seat, delegate_session_lock, delegate_shm,
-    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation, delegate_xdg_shell,
+    delegate_single_pixel_buffer, delegate_text_input_manager, delegate_viewporter,
+    delegate_virtual_keyboard_manager, delegate_xdg_activation, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface, PopupManager, Space, Window, WindowSurfaceType},
     input::{
         pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
@@ -52,6 +53,7 @@ use smithay::{
         foreign_toplevel_list::ForeignToplevelListState,
         idle_inhibit::{IdleInhibitHandler, IdleInhibitManagerState},
         idle_notify::{IdleNotifierHandler, IdleNotifierState},
+        input_method::InputMethodManagerState,
         output::{OutputHandler, OutputManagerState},
         presentation::PresentationState,
         seat::WaylandFocus,
@@ -67,7 +69,9 @@ use smithay::{
         shm::{ShmHandler, ShmState},
         single_pixel_buffer::SinglePixelBufferState,
         tablet_manager::TabletSeatHandler,
+        text_input::TextInputManagerState,
         viewporter::ViewporterState,
+        virtual_keyboard::VirtualKeyboardManagerState,
         xdg_activation::{XdgActivationHandler, XdgActivationState, XdgActivationToken},
     },
 };
@@ -109,6 +113,7 @@ use crate::{
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
     frame::{CachedFrameBuffer, CachedShadowBuffer, FrameButton},
     icon::IconCache,
+    input_method::ImeState,
     marker,
     menu::{CachedMenuBuffer, MenuStore, OpenMenu},
     output as output_mod,
@@ -241,6 +246,19 @@ pub struct GenesisState {
     /// startup; retained so the global stays advertised.
     pub session_lock_state: SessionLockManagerState,
     pub session_lock: SessionLock,
+    /// Input method + virtual keyboard + OSK (Phase C12 — see
+    /// `input_method.rs`): the three globals (`zwp_text_input_v3` +
+    /// `zwp_input_method_v2` + `zwp_virtual_keyboard_manager_v1`)
+    /// + the IME/OSK state (summon flag + live popup surface).
+    ///
+    /// Created at startup; retained so the globals stay advertised.
+    #[allow(dead_code)]
+    pub text_input_state: TextInputManagerState,
+    #[allow(dead_code)]
+    pub input_method_state: InputMethodManagerState,
+    #[allow(dead_code)]
+    pub virtual_keyboard_state: VirtualKeyboardManagerState,
+    pub ime: ImeState,
 
     pub seat: Seat<Self>,
     /// The seat's keyboard handle (created once; Stage 2 has one seat).
@@ -1021,6 +1039,16 @@ impl GenesisState {
         // client is a same-uid platform process, like every other
         // client here; the filter is the open one, not a restriction.
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
+        // Phase C12: the input-method globals (`zwp_text_input_v3`
+        // + `zwp_input_method_v2` +
+        // `zwp_virtual_keyboard_manager_v1`, see
+        // `input_method.rs`). Every client may bind them — the IME
+        // / OSK clients are same-uid platform processes, like every
+        // other client here; the filters are the open ones, not
+        // restrictions.
+        let text_input_state = TextInputManagerState::new::<Self>(&dh);
+        let input_method_state = InputMethodManagerState::new::<Self, _>(&dh, |_| true);
+        let virtual_keyboard_state = VirtualKeyboardManagerState::new::<Self, _>(&dh, |_| true);
         // The idle-notifier's timers need a `LoopHandle<'static, Self>`,
         // which neither backend's loop can supply (standalone's loop is
         // `EventLoop<StandaloneLoop>`, nested has no calloop loop), so
@@ -1139,6 +1167,10 @@ impl GenesisState {
             data_device_state,
             session_lock_state,
             session_lock: SessionLock::default(),
+            text_input_state,
+            input_method_state,
+            virtual_keyboard_state,
+            ime: ImeState::default(),
             seat,
             keyboard,
             pointer,
@@ -1883,6 +1915,11 @@ impl SeatHandler for GenesisState {
         // focus too — active on its surface, inactive anywhere else
         // (see `pointer_constraints.rs`).
         PointerConstraints::note_keyboard_focus(self, focused);
+        // Phase C12: no text-input routing here — Smithay's
+        // `KeyboardTarget for WlSurface` already routes text-input
+        // focus (deactivate + set_focus + enter/leave) before this
+        // callback runs; re-routing here would duplicate it (see
+        // `input_method.rs`).
         let label = focused.and_then(|surface| {
             self.registry
                 .by_object_id(&surface.id())
@@ -2200,6 +2237,9 @@ delegate_fractional_scale!(GenesisState);
 delegate_pointer_constraints!(GenesisState);
 delegate_relative_pointer!(GenesisState);
 delegate_keyboard_shortcuts_inhibit!(GenesisState);
+delegate_text_input_manager!(GenesisState);
+delegate_input_method_manager!(GenesisState);
+delegate_virtual_keyboard_manager!(GenesisState);
 
 delegate_compositor!(GenesisState);
 delegate_shm!(GenesisState);

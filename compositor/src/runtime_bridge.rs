@@ -171,6 +171,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{diag, server::GenesisState};
+use smithay::{reexports::wayland_server::Resource, wayland::text_input::TextInputSeat};
 
 /// The full `SO_PEERCRED` credentials of the peer on a Unix socket.
 fn peer_cred(stream: &UnixStream) -> Option<libc::ucred> {
@@ -373,6 +374,10 @@ struct BridgeResponse {
     /// config in effect after the op.
     #[serde(skip_serializing_if = "Option::is_none")]
     animation: Option<AnimationConfigJson>,
+    /// Whether the OSK is summoned, for the `osk-show` /
+    /// `osk-hide` / `osk-state` ops only (Phase C12).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summoned: Option<bool>,
 }
 
 /// The animation config, for `animation-config` replies (C9): the
@@ -407,6 +412,7 @@ impl BridgeResponse {
             current: None,
             pid: None,
             animation: None,
+            summoned: None,
         }
     }
 
@@ -430,6 +436,7 @@ impl BridgeResponse {
             current: None,
             pid: None,
             animation: None,
+            summoned: None,
         }
     }
 
@@ -453,6 +460,7 @@ impl BridgeResponse {
             current: None,
             pid: None,
             animation: None,
+            summoned: None,
         }
     }
 
@@ -476,6 +484,7 @@ impl BridgeResponse {
             current: None,
             pid: None,
             animation: None,
+            summoned: None,
         }
     }
 
@@ -510,6 +519,7 @@ impl BridgeResponse {
             current: None,
             pid: None,
             animation: None,
+            summoned: None,
         }
     }
 
@@ -539,6 +549,7 @@ impl BridgeResponse {
             current: None,
             pid: None,
             animation: None,
+            summoned: None,
         }
     }
 
@@ -564,6 +575,7 @@ impl BridgeResponse {
             current: None,
             pid: None,
             animation: None,
+            summoned: None,
         }
     }
 
@@ -589,6 +601,7 @@ impl BridgeResponse {
             current: Some(list.current),
             pid: None,
             animation: None,
+            summoned: None,
         }
     }
 
@@ -614,6 +627,7 @@ impl BridgeResponse {
             current: None,
             pid,
             animation: None,
+            summoned: None,
         }
     }
 
@@ -646,6 +660,31 @@ impl BridgeResponse {
                     .map(|curve| curve.name().to_string())
                     .unwrap_or_else(|| "default".to_string()),
             }),
+            summoned: None,
+        }
+    }
+
+    fn osk_ok(op: &str, summoned: bool) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: None,
+            workspaces: None,
+            current: None,
+            pid: None,
+            animation: None,
+            summoned: Some(summoned),
         }
     }
 }
@@ -1066,6 +1105,28 @@ fn handle_bridge_request(
     match request.op.as_str() {
         "ping" => Some(BridgeResponse::ok("ping", None)),
         "lock-status" => Some(BridgeResponse::lock_status_ok(state.is_locked())),
+        // OSK summon (Phase C12, see `input_method.rs`):
+        // `{"v": 1, "op": "osk-show"}` records the summon, `osk-hide`
+        // clears it, `osk-state` reports it. The compositor never
+        // summons on its own — focusing a text field leaves the
+        // state false; the Shell sends `osk-show` when the user taps
+        // the keyboard button, and shows its keyboard layer surface
+        // on its own side of that tap. All three are idempotent.
+        "osk-show" => {
+            let field = state.seat.text_input().focus().and_then(|surface| {
+                state
+                    .registry
+                    .by_object_id(&surface.id())
+                    .map(|record| record.id.to_string())
+            });
+            state.ime.show_osk(field);
+            Some(BridgeResponse::osk_ok("osk-show", true))
+        }
+        "osk-hide" => {
+            state.ime.hide_osk();
+            Some(BridgeResponse::osk_ok("osk-hide", false))
+        }
+        "osk-state" => Some(BridgeResponse::osk_ok("osk-state", state.ime.osk_summoned)),
         // Display arrangement (HDMI P3, see `display.rs` + `drm.rs`):
         // `{"v": 1, "op": "display-mode", "mode": "extend",
         // "side": "left"}` arms extend (side defaults to "right");
