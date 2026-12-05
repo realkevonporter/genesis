@@ -276,6 +276,9 @@ struct BridgeRequest {
     /// The animation curve name, for `animation-config` only
     /// (`"ease-out"` / `"ease-in"` / `"ease-in-out"` / `"linear"`).
     curve: Option<String>,
+    /// The accessibility settings object, for `accessibility-set`
+    /// only (see `accessibility.rs` `apply_accessibility_set`).
+    accessibility: Option<serde_json::Value>,
 }
 
 /// One output in a `display-status` reply.
@@ -383,6 +386,11 @@ struct BridgeResponse {
     /// seen on it. Empty when no tablet is connected.
     #[serde(skip_serializing_if = "Option::is_none")]
     tablets: Option<Vec<crate::tablet::TabletStatusJson>>,
+    /// The accessibility state, for the `accessibility-state` /
+    /// `accessibility-set` ops only (Phase C14): the full state
+    /// plus the current focus.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accessibility: Option<crate::accessibility::AccessibilityStateJson>,
 }
 
 /// The animation config, for `animation-config` replies (C9): the
@@ -419,6 +427,7 @@ impl BridgeResponse {
             animation: None,
             summoned: None,
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -444,6 +453,7 @@ impl BridgeResponse {
             animation: None,
             summoned: None,
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -469,6 +479,7 @@ impl BridgeResponse {
             animation: None,
             summoned: None,
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -494,6 +505,7 @@ impl BridgeResponse {
             animation: None,
             summoned: None,
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -530,6 +542,7 @@ impl BridgeResponse {
             animation: None,
             summoned: None,
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -561,6 +574,7 @@ impl BridgeResponse {
             animation: None,
             summoned: None,
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -588,6 +602,7 @@ impl BridgeResponse {
             animation: None,
             summoned: None,
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -615,6 +630,7 @@ impl BridgeResponse {
             animation: None,
             summoned: None,
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -642,6 +658,7 @@ impl BridgeResponse {
             animation: None,
             summoned: None,
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -676,6 +693,7 @@ impl BridgeResponse {
             }),
             summoned: None,
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -701,6 +719,7 @@ impl BridgeResponse {
             animation: None,
             summoned: Some(summoned),
             tablets: None,
+            accessibility: None,
         }
     }
 
@@ -726,6 +745,33 @@ impl BridgeResponse {
             animation: None,
             summoned: None,
             tablets: Some(tablets),
+            accessibility: None,
+        }
+    }
+
+    fn accessibility_ok(op: &str, state: crate::accessibility::AccessibilityStateJson) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: None,
+            workspaces: None,
+            current: None,
+            pid: None,
+            animation: None,
+            summoned: None,
+            tablets: None,
+            accessibility: Some(state),
         }
     }
 }
@@ -1177,6 +1223,33 @@ fn handle_bridge_request(
             "tablet-state",
             state.tablet.status_json(),
         )),
+        // Accessibility (Phase C14, see `accessibility.rs`):
+        // `{"v": 1, "op": "accessibility-state"}` reports the full
+        // state plus the current focus (a reader that connects
+        // mid-session syncs from it). `{"v": 1, "op":
+        // "accessibility-set", "accessibility": {...}}` applies
+        // settings — unknown keys are ignored, a wrong type or an
+        // out-of-range value is an error and applies nothing. Both
+        // reply with the state in effect after the op.
+        "accessibility-state" => Some(BridgeResponse::accessibility_ok(
+            "accessibility-state",
+            state.accessibility_state_json(),
+        )),
+        "accessibility-set" => {
+            let Some(settings) = request.accessibility else {
+                return Some(BridgeResponse::err(
+                    "accessibility-set",
+                    "malformed request",
+                ));
+            };
+            match state.apply_accessibility_set(&settings) {
+                Ok(()) => Some(BridgeResponse::accessibility_ok(
+                    "accessibility-set",
+                    state.accessibility_state_json(),
+                )),
+                Err(error) => Some(BridgeResponse::err("accessibility-set", &error)),
+            }
+        }
         // Display arrangement (HDMI P3, see `display.rs` + `drm.rs`):
         // `{"v": 1, "op": "display-mode", "mode": "extend",
         // "side": "left"}` arms extend (side defaults to "right");
@@ -2507,6 +2580,84 @@ mod tests {
         assert!(outputs[0].modes.is_empty());
         assert_eq!(outputs[0].scale, 1.0);
         assert!(outputs[0].enabled);
+    }
+
+    #[test]
+    fn accessibility_state_reports_defaults() {
+        use smithay::utils::Size;
+        let display = smithay::reexports::wayland_server::Display::<GenesisState>::new()
+            .expect("wayland display");
+        let mut state = GenesisState::new(display.handle(), Size::from((1280, 800)));
+        let response = bridge(&mut state, r#"{"v":1,"op":"accessibility-state"}"#);
+        assert!(response.ok);
+        let a11y = response.accessibility.as_ref().unwrap();
+        assert!(!a11y.sticky_keys);
+        assert!(!a11y.slow_keys);
+        assert!(!a11y.bounce_keys);
+        assert_eq!(a11y.slow_delay_ms, 500);
+        assert_eq!(a11y.bounce_delay_ms, 300);
+        assert!(!a11y.high_contrast);
+        assert!(!a11y.magnifier);
+        assert_eq!(a11y.magnifier_zoom, 2.0);
+        assert!(a11y.focus.session.is_empty());
+    }
+
+    #[test]
+    fn accessibility_set_applies_and_replies_with_new_state() {
+        use smithay::utils::Size;
+        let display = smithay::reexports::wayland_server::Display::<GenesisState>::new()
+            .expect("wayland display");
+        let mut state = GenesisState::new(display.handle(), Size::from((1280, 800)));
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"accessibility-set","accessibility":{"sticky_keys":true,"magnifier":true,"magnifier_mode":"lens","magnifier_zoom":3.0,"high_contrast":true}}"#,
+        );
+        assert!(response.ok);
+        let a11y = response.accessibility.as_ref().unwrap();
+        assert!(a11y.sticky_keys);
+        assert!(a11y.magnifier);
+        assert_eq!(
+            a11y.magnifier_mode,
+            crate::accessibility::MagnifierMode::Lens
+        );
+        assert_eq!(a11y.magnifier_zoom, 3.0);
+        assert!(a11y.high_contrast);
+        // Unknown keys are ignored, not an error.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"accessibility-set","accessibility":{"not_a_setting":true}}"#,
+        );
+        assert!(response.ok);
+    }
+
+    #[test]
+    fn accessibility_set_malformed_applies_nothing() {
+        use smithay::utils::Size;
+        let display = smithay::reexports::wayland_server::Display::<GenesisState>::new()
+            .expect("wayland display");
+        let mut state = GenesisState::new(display.handle(), Size::from((1280, 800)));
+        // A wrong type is an error and applies nothing — sticky
+        // keys stay off even though the same object also enables
+        // the magnifier.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"accessibility-set","accessibility":{"sticky_keys":true,"magnifier_zoom":"far"}}"#,
+        );
+        assert!(!response.ok);
+        assert!(response.error.is_some());
+        let response = bridge(&mut state, r#"{"v":1,"op":"accessibility-state"}"#);
+        let a11y = response.accessibility.as_ref().unwrap();
+        assert!(!a11y.sticky_keys);
+        assert!(!a11y.magnifier);
+        // No accessibility object at all is malformed.
+        let response = bridge(&mut state, r#"{"v":1,"op":"accessibility-set"}"#);
+        assert!(!response.ok);
+        // An out-of-range zoom is an error, not a clamp.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"accessibility-set","accessibility":{"magnifier_zoom":99.0}}"#,
+        );
+        assert!(!response.ok);
     }
 
     #[test]

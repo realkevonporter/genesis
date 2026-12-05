@@ -76,6 +76,10 @@ impl XdgShellHandler for GenesisState {
             String::new(),
             session.clone(),
         );
+        // Phase C14: the screen reader hears the window open (the
+        // app id / title arrive later, via `refresh_metadata`, and
+        // the reader learns them from the focus event + state).
+        self.queue_accessibility_window_event(&session.to_string(), id, "", "", true);
         // Phase C6: a new toplevel joins the current workspace.
         self.workspaces.add_window(id);
         marker!(

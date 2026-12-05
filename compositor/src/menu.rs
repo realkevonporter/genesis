@@ -504,6 +504,9 @@ impl GenesisState {
         self.last_focus_event = Some(current);
         self.pending_bridge_events
             .push(focus_changed_event(&session, &app_id, &title));
+        // Phase C14: the screen reader hears the same focus change
+        // under its own event name (same dedupe as `focus-changed`).
+        self.queue_accessibility_focus_event(focused);
     }
 
     /// Queue a `workspace-changed` bridge event (Phase C6). Called
@@ -1512,6 +1515,10 @@ pub struct MenuKey {
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
     pub scroll_offset: i32,
+    /// Phase C14: high contrast changes the surface, the muted
+    /// text, the separator, and the accent — a toggle must
+    /// re-raster even when everything else matches.
+    pub high_contrast: bool,
 }
 
 /// One cached rasterized menu, keyed by [`MenuKey`], stored in
@@ -1692,6 +1699,16 @@ fn fill_rounded_rect(
 /// `scroll_offset` (M3: a menu taller than its placed height
 /// scrolls — rows above the offset are clipped by the pixel
 /// bounds checks, rows below the placed height are cut).
+/// The per-render menu state: which row is hovered/pressed, the
+/// scroll offset, and whether high contrast is on (C14). Bundled
+/// so `rasterize_menu` stays under clippy's argument limit.
+struct MenuRenderOptions {
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    scroll_offset: i32,
+    high_contrast: bool,
+}
+
 /// `hover` is the highlighted row (M3); `pressed` renders the same
 /// violet fill as hover in M2.
 fn rasterize_menu(
@@ -1699,10 +1716,14 @@ fn rasterize_menu(
     size: Size<i32, Logical>,
     scale: i32,
     text: &MenuText,
-    hover: Option<usize>,
-    pressed: Option<usize>,
-    scroll_offset: i32,
+    opts: &MenuRenderOptions,
 ) -> Vec<u8> {
+    let MenuRenderOptions {
+        hover,
+        pressed,
+        scroll_offset,
+        high_contrast,
+    } = *opts;
     let s = scale as f32;
     let buf_w = size.w * scale;
     let buf_h = size.h * scale;
@@ -1710,6 +1731,45 @@ fn rasterize_menu(
     if buf_w <= 0 || buf_h <= 0 {
         return pixels;
     }
+
+    // Phase C14: high contrast resolves the palette once, here —
+    // surface black, muted text white, separator white, accent
+    // yellow on black (the default #8B8BFF on black fails contrast).
+    // The primary label is already near-white and stays.
+    use crate::accessibility::AccessibilityState;
+    let surface = if high_contrast {
+        AccessibilityState::hc_menu_bg()
+    } else {
+        MENU_SURFACE
+    };
+    let muted = if high_contrast {
+        AccessibilityState::hc_menu_muted_text()
+    } else {
+        MENU_TEXT_MUTED
+    };
+    let separator = if high_contrast {
+        AccessibilityState::hc_menu_separator()
+    } else {
+        MENU_SEPARATOR
+    };
+    let accent_fill = if high_contrast {
+        AccessibilityState::hc_accent()
+    } else {
+        MENU_ACCENT_FILL
+    };
+    let accent_on_fill = if high_contrast {
+        AccessibilityState::hc_accent_text()
+    } else {
+        MENU_ACCENT_ON_FILL
+    };
+    let checkmark = if high_contrast {
+        AccessibilityState::hc_accent()
+    } else {
+        MENU_CHECKMARK
+    };
+    // The edge ring is white at 20/255 over the surface by default;
+    // high contrast wants a full white hairline on the black fill.
+    let ring_alpha = if high_contrast { 1.0 } else { MENU_RING_ALPHA };
 
     // --- The surface + edge ring ---
     // Fast path (as the frame's rasterizer): the fill is flat
@@ -1742,8 +1802,8 @@ fn rasterize_menu(
                     }
                     let ring = (cov - crate::frame::rounded_rect_cov(px, py, inner, r_inner))
                         .clamp(0.0, 1.0)
-                        * MENU_RING_ALPHA;
-                    let mut rgb = MENU_SURFACE;
+                        * ring_alpha;
+                    let mut rgb = surface;
                     if ring > 0.0 {
                         rgb = [
                             crate::text::blend_channel(MENU_RING[0], ring, rgb[0]),
@@ -1753,7 +1813,7 @@ fn rasterize_menu(
                     }
                     (rgb, (cov * 255.0).round() as u8)
                 } else {
-                    (MENU_SURFACE, 255)
+                    (surface, 255)
                 };
             let off = ((y * buf_w + x) * 4) as usize;
             pixels[off] = rgb[2];
@@ -1789,7 +1849,7 @@ fn rasterize_menu(
                     Point::from((MENU_PADDING * scale, (row_y + 4) * scale)),
                     Size::from(((size.w - 2 * MENU_PADDING) * scale, scale)),
                 ),
-                MENU_SEPARATOR,
+                separator,
             );
             row_y += MENU_SEPARATOR_HEIGHT;
             continue;
@@ -1805,13 +1865,13 @@ fn rasterize_menu(
                     Size::from(((size.w - 2 * MENU_PADDING) * scale, MENU_ROW_HEIGHT * scale)),
                 ),
                 MENU_ROW_RADIUS as f32 * s,
-                MENU_ACCENT_FILL,
+                accent_fill,
             );
         }
         let label_color = if hovered {
-            MENU_ACCENT_ON_FILL
+            accent_on_fill
         } else if item.disabled {
-            MENU_TEXT_MUTED
+            muted
         } else {
             MENU_TEXT_PRIMARY
         };
@@ -1828,11 +1888,11 @@ fn rasterize_menu(
             let glyph_x =
                 (MENU_PADDING + MENU_LABEL_PAD_X) as f32 + (MENU_ICON_SLOT as f32 - glyph_w) / 2.0;
             let color = if hovered {
-                MENU_ACCENT_ON_FILL
+                accent_on_fill
             } else if item.disabled {
-                MENU_TEXT_MUTED
+                muted
             } else {
-                MENU_CHECKMARK
+                checkmark
             };
             text.draw_line(
                 &mut pixels,
@@ -1882,11 +1942,7 @@ fn rasterize_menu(
         if let Some(shortcut) = &item.shortcut {
             let shortcut_w = text.measure(shortcut, MENU_SHORTCUT_PX);
             let shortcut_x = right_edge - shortcut_w;
-            let color = if hovered {
-                MENU_ACCENT_ON_FILL
-            } else {
-                MENU_TEXT_MUTED
-            };
+            let color = if hovered { accent_on_fill } else { muted };
             text.draw_line(
                 &mut pixels,
                 buf_w,
@@ -1967,6 +2023,7 @@ fn menu_element(
         hover,
         pressed,
         scroll_offset,
+        high_contrast: state.accessibility.high_contrast,
     };
     let buffer = match state.menu_buffers.get(cache_key) {
         Some(cached) if cached.key == key => cached.buffer.clone(),
@@ -1976,9 +2033,12 @@ fn menu_element(
                 rect.size,
                 raster,
                 &state.menu_text,
-                hover,
-                pressed,
-                scroll_offset,
+                &MenuRenderOptions {
+                    hover,
+                    pressed,
+                    scroll_offset,
+                    high_contrast: state.accessibility.high_contrast,
+                },
             );
             let buffer = MemoryRenderBuffer::from_slice(
                 &pixels,
@@ -2261,9 +2321,12 @@ mod tests {
             Size::from((width, height)),
             1,
             &text,
-            hover,
-            None,
-            scroll_offset,
+            &MenuRenderOptions {
+                hover,
+                pressed: None,
+                scroll_offset,
+                high_contrast: false,
+            },
         );
         (pixels, width, height)
     }
@@ -2422,6 +2485,28 @@ mod tests {
     }
 
     #[test]
+    fn high_contrast_menu_is_black_white_and_yellow() {
+        // Phase C14: the surface is black, the separator rule is
+        // white, and the hover fill is yellow (not #8B8BFF).
+        let text = MenuText::load();
+        let pixels = rasterize_menu(
+            &test_menu_items(),
+            Size::from((220, 101)),
+            1,
+            &text,
+            &MenuRenderOptions {
+                hover: Some(0),
+                pressed: None,
+                scroll_offset: 0,
+                high_contrast: true,
+            },
+        );
+        assert_eq!(pixel(&pixels, 220, 100, 46), [0, 0, 0, 255]);
+        assert_eq!(pixel(&pixels, 220, 100, 64), [255, 255, 255, 255]);
+        assert_eq!(pixel(&pixels, 220, 100, 18), [0, 255, 255, 255]);
+    }
+
+    #[test]
     fn menu_raster_label_text_and_checkmark_present() {
         let (pixels, w, _) = menu_pixels(&test_menu_items(), 220, 101, None);
         let surface = [0x37, 0x29, 0x1F, 255];
@@ -2460,6 +2545,7 @@ mod tests {
             hover: None,
             pressed: None,
             scroll_offset: 0,
+            high_contrast: false,
         };
         assert_eq!(key, key.clone());
         let mut hovered = key.clone();
@@ -2471,6 +2557,9 @@ mod tests {
         let mut scrolled = key.clone();
         scrolled.scroll_offset = 28;
         assert_ne!(key, scrolled);
+        let mut hc = key.clone();
+        hc.high_contrast = true;
+        assert_ne!(key, hc);
     }
 
     #[test]

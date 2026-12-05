@@ -296,6 +296,27 @@ jobs:
       - name: Run the tablet check
         run: compositor/tests/tablet-check.sh
 
+      # The accessibility check (C14): boots the same nested stack
+      # and proves the accessibility wiring with a real Wayland
+      # client that resolves keysyms through libxkbcommon — the
+      # accessibility-state / accessibility-set bridge ops (defaults,
+      # apply, malformed-is-an-error, unknown keys ignored), sticky
+      # keys (tap latches, double-tap locks, tap unlocks, latch
+      # consumed by the next key), slow keys (quick tap logs nothing,
+      # held press forwards once), bounce keys (two quick taps log
+      # one press), high-contrast frame pixels (title bar black, not
+      # #1F2937), all four magnifier modes (each sets and the
+      # compositor keeps presenting), and the screen-reader bridge
+      # events (accessibility-focus + accessibility-window-opened).
+      # No new dependencies: the check builds its client from the
+      # installed wayland-protocols package and drives the pointer
+      # and keys with xdotool. The magnifier geometry is proven by
+      # the unit tests in accessibility.rs — the nested backend has
+      # no pointer to follow — and a real Shell reader is a
+      # SevynOS-side piece.
+      - name: Run the accessibility check
+        run: compositor/tests/accessibility-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

@@ -601,6 +601,11 @@ struct StandaloneLoop {
     /// hover's deadline (see `arm_menu_hover_timer`). `None` while
     /// no hover is pending, so an idle compositor wakes for nothing.
     menu_timer_token: Option<RegistrationToken>,
+    /// The one-shot slow-keys timer's token (C14), if armed: the
+    /// calloop `Timer` that wakes the loop at the earliest pending
+    /// slow-keys press's deadline (see `arm_slow_keys_timer`).
+    /// `None` while slow keys are off or nothing is pending.
+    slow_keys_timer_token: Option<RegistrationToken>,
     /// The number for the next wl output name (`SEVYN-2`,
     /// `SEVYN-3`, …). The primary is `SEVYN-1`; the counter only
     /// ever increases, so a name is never reused within a run.
@@ -1046,7 +1051,13 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     if !state.output_enabled(&wl) {
                         continue;
                     }
-                    match collect_drm_elements_gles(state, &mut renderer, program.as_ref(), &wl) {
+                    match collect_drm_elements_gles(
+                        state,
+                        &mut renderer,
+                        program.as_ref(),
+                        &wl,
+                        true,
+                    ) {
                         Ok(elements) => {
                             match render_with(&mut output.compositor, &mut *renderer, &elements) {
                                 Ok(true) => {
@@ -1081,8 +1092,13 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     }
                 }
             } else {
-                match collect_drm_elements_gles(state, &mut renderer, program.as_ref(), &primary_wl)
-                {
+                match collect_drm_elements_gles(
+                    state,
+                    &mut renderer,
+                    program.as_ref(),
+                    &primary_wl,
+                    true,
+                ) {
                     Ok(elements) => {
                         match render_with(&mut primary_output.compositor, &mut *renderer, &elements)
                         {
@@ -1113,8 +1129,13 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                 }
             }
             if let Some(request) = state.capture_request.take() {
-                match collect_drm_elements_gles(state, &mut renderer, program.as_ref(), &primary_wl)
-                {
+                match collect_drm_elements_gles(
+                    state,
+                    &mut renderer,
+                    program.as_ref(),
+                    &primary_wl,
+                    true,
+                ) {
                     Ok(elements) => run_capture_drm::<
                         GlesRenderer,
                         GlesTexture,
@@ -1134,7 +1155,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                 state,
                 &mut renderer,
                 |state, renderer, output| {
-                    collect_drm_elements_gles(state, renderer, program.as_ref(), output)
+                    collect_drm_elements_gles(state, renderer, program.as_ref(), output, false)
                 },
             );
             state.drm_renderer = Some(DrmRenderer::Gles(renderer));
@@ -1154,7 +1175,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     if !state.output_enabled(&wl) {
                         continue;
                     }
-                    match collect_drm_elements(state, &mut renderer, &wl) {
+                    match collect_drm_elements(state, &mut renderer, &wl, true) {
                         Ok(elements) => {
                             match render_with(&mut output.compositor, &mut renderer, &elements) {
                                 Ok(true) => {
@@ -1189,7 +1210,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     }
                 }
             } else {
-                match collect_drm_elements(state, &mut renderer, &primary_wl) {
+                match collect_drm_elements(state, &mut renderer, &primary_wl, true) {
                     Ok(elements) => {
                         match render_with(&mut primary_output.compositor, &mut renderer, &elements)
                         {
@@ -1220,7 +1241,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                 }
             }
             if let Some(request) = state.capture_request.take() {
-                match collect_drm_elements(state, &mut renderer, &primary_wl) {
+                match collect_drm_elements(state, &mut renderer, &primary_wl, true) {
                     Ok(elements) => run_capture_drm::<
                         PixmanRenderer,
                         pixman::Image<'static, 'static>,
@@ -1241,7 +1262,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                 DrmRenderElements<PixmanRenderer>,
                 _,
             >(state, &mut renderer, |state, renderer, output| {
-                collect_drm_elements(state, renderer, output)
+                collect_drm_elements(state, renderer, output, false)
             });
             state.drm_renderer = Some(DrmRenderer::Pixman(renderer));
         }
@@ -1335,7 +1356,7 @@ fn render_device_gles(
             if !state.output_enabled(&wl) {
                 continue;
             }
-            match collect_drm_elements_gles(state, renderer, program.as_ref(), &wl) {
+            match collect_drm_elements_gles(state, renderer, program.as_ref(), &wl, true) {
                 Ok(elements) => match render_with(&mut output.compositor, renderer, &elements) {
                     Ok(true) => presented = true,
                     Ok(false) => {}
@@ -1354,16 +1375,17 @@ fn render_device_gles(
         return presented;
     }
     let primary_wl = state.output.clone();
-    let elements = match collect_drm_elements_gles(state, renderer, program.as_ref(), &primary_wl) {
-        Ok(elements) => elements,
-        Err(err) => {
-            diag!(
-                "cannot collect scene for DRM device {}: {err}",
-                device.dev_id
-            );
-            return false;
-        }
-    };
+    let elements =
+        match collect_drm_elements_gles(state, renderer, program.as_ref(), &primary_wl, true) {
+            Ok(elements) => elements,
+            Err(err) => {
+                diag!(
+                    "cannot collect scene for DRM device {}: {err}",
+                    device.dev_id
+                );
+                return false;
+            }
+        };
     let mut presented = false;
     for output in device.outputs.iter_mut() {
         // Phase C2: a disabled output is powered off — nothing is
@@ -1400,7 +1422,7 @@ fn render_device_pixman(
             if !state.output_enabled(&wl) {
                 continue;
             }
-            match collect_drm_elements(state, renderer, &wl) {
+            match collect_drm_elements(state, renderer, &wl, true) {
                 Ok(elements) => match render_with(&mut output.compositor, renderer, &elements) {
                     Ok(true) => presented = true,
                     Ok(false) => {}
@@ -1419,7 +1441,7 @@ fn render_device_pixman(
         return presented;
     }
     let primary_wl = state.output.clone();
-    let elements = match collect_drm_elements(state, renderer, &primary_wl) {
+    let elements = match collect_drm_elements(state, renderer, &primary_wl, true) {
         Ok(elements) => elements,
         Err(err) => {
             diag!(
@@ -1650,9 +1672,10 @@ where
 /// The Pixman path's scene: the generic enum, no rounding (the Pixman
 /// fallback renders square — see `rounded.rs`).
 fn collect_drm_elements<R>(
-    state: &GenesisState,
+    state: &mut GenesisState,
     renderer: &mut R,
     output: &smithay::output::Output,
+    magnify: bool,
 ) -> Result<Vec<DrmRenderElements<R>>, Box<dyn std::error::Error>>
 where
     R: Renderer + ImportAll + ImportMem + ImportMemWl + ImportDmaWl,
@@ -1664,12 +1687,20 @@ where
     // its frame insertion — see `collect_drm_elements_gles`).
     let elements = collect_drm_scene(state, renderer, output)?;
     let output_scale = state.output_scale_for(output);
-    Ok(wrap_animated_elements(
-        state,
-        elements,
-        output,
-        output_scale,
-    ))
+    let mut elements = wrap_animated_elements(state, elements, output, output_scale);
+    // C14: the magnifier present pass — last, after the animation
+    // wrap. Only the presented frame magnifies (`magnify` is false
+    // for capture and screencopy, which keep the unmagnified scene).
+    if magnify {
+        elements = crate::render::apply_magnifier_with_recollect(
+            state,
+            elements,
+            output,
+            output_scale,
+            |state| collect_drm_elements(state, renderer, output, false),
+        );
+    }
+    Ok(elements)
 }
 
 /// The GLES path's scene: the concrete enum, with normal-state
@@ -1686,6 +1717,7 @@ fn collect_drm_elements_gles(
     renderer: &mut GlesRenderer,
     rounded_program: Option<&GlesTexProgram>,
     output: &smithay::output::Output,
+    magnify: bool,
 ) -> Result<Vec<DrmGlesRenderElements>, Box<dyn std::error::Error>> {
     let mut elements = collect_drm_scene(state, renderer, output)?;
     if let Some(program) = rounded_program {
@@ -1753,6 +1785,18 @@ fn collect_drm_elements_gles(
     // after every insertion, so the menu / switcher / overview /
     // snap preview stay untransformed.
     elements = wrap_animated_elements(state, elements, output, scale);
+    // C14: the magnifier present pass — last, after the animation
+    // wrap. Only the presented frame magnifies (`magnify` is false
+    // for capture and screencopy, which keep the unmagnified scene).
+    if magnify {
+        elements = crate::render::apply_magnifier_with_recollect(
+            state,
+            elements,
+            output,
+            scale,
+            |state| collect_drm_elements_gles(state, renderer, rounded_program, output, false),
+        );
+    }
     Ok(elements)
 }
 
@@ -1989,6 +2033,36 @@ fn arm_menu_hover_timer(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut Stan
     ) {
         Ok(token) => data.menu_timer_token = Some(token),
         Err(err) => diag!("menu hover timer insert failed: {err}"),
+    }
+}
+
+/// Arm the one-shot slow-keys timer (C14): when a slow-keys press
+/// is pending and no timer is armed, insert a calloop `Timer` for
+/// its deadline. The timer's callback forwards the press through
+/// `poll_slow_keys` and drops itself; a stale firing (slow keys
+/// disabled, or the press released early) is a no-op, and the next
+/// round re-arms for the current deadline — the loop is
+/// self-healing, and no timer exists while nothing is pending, so
+/// an idle compositor wakes for nothing. The round closure calls
+/// this after every dispatch (it holds the loop handle — the
+/// libinput callback that starts the hold does not).
+fn arm_slow_keys_timer(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut StandaloneLoop) {
+    if data.slow_keys_timer_token.is_some() {
+        return;
+    }
+    let Some(deadline) = data.state.slow_keys_deadline() else {
+        return;
+    };
+    match handle.insert_source(
+        Timer::from_deadline(deadline),
+        |_, _, data: &mut StandaloneLoop| {
+            data.state.poll_slow_keys();
+            data.slow_keys_timer_token = None;
+            TimeoutAction::Drop
+        },
+    ) {
+        Ok(token) => data.slow_keys_timer_token = Some(token),
+        Err(err) => diag!("slow keys timer insert failed: {err}"),
     }
 }
 
@@ -3546,6 +3620,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         pending_notifiers: Vec::new(),
         pending_notifier_removals: Vec::new(),
         menu_timer_token: None,
+        slow_keys_timer_token: None,
         next_output_number,
     };
 
@@ -3606,6 +3681,12 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         // `arm_menu_hover_timer`).
         data.state.poll_menu_hover();
         arm_menu_hover_timer(&loop_handle, data);
+        // C14: forward any slow-keys press whose hold delay
+        // elapsed, and arm the one-shot timer for a pending press
+        // — the loop blocks on events, so without the timer a held
+        // key would never forward (see `arm_slow_keys_timer`).
+        data.state.poll_slow_keys();
+        arm_slow_keys_timer(&loop_handle, data);
         // Idle/DPMS (see `idle.rs`): a transition is reported exactly
         // once by `poll_idle`; the hardware call and its errors are
         // this backend's job. A failed DPMS set is logged, never fatal

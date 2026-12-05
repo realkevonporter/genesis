@@ -349,6 +349,10 @@ struct FrameKey {
     active: bool,
     hover: Option<FrameButton>,
     pressed: Option<FrameButton>,
+    /// Phase C14: high contrast changes the fill (black), the ring
+    /// (white), and the title glyphs (white) — a toggle must
+    /// re-raster even when the color alone would match.
+    high_contrast: bool,
     /// The display title (see `FrameText::display_title`) — a title
     /// change re-rasters the frame.
     title: String,
@@ -658,6 +662,9 @@ struct FrameSpec {
     rect: Rectangle<i32, Logical>,
     color: [u8; 3],
     active: bool,
+    /// Phase C14: high contrast — the fill is black, the ring
+    /// white, the title glyphs white (see `rasterize_frame`).
+    high_contrast: bool,
     /// Whether the window is maximized: maximized windows keep
     /// their frame and their rounded corners but get no shadow
     /// (they touch the screen edges, as on macOS).
@@ -781,12 +788,22 @@ fn frame_specs(state: &GenesisState) -> Vec<FrameSpec> {
             _ => (None, None),
         };
         let active = window_is_active(state.keyboard_focus_id, record.id, &state.adoptions);
+        // Phase C14: high contrast collapses every per-app title
+        // colour to black (the fill, the ring, and the title glyphs
+        // all change — see `rasterize_frame`).
+        let high_contrast = state.accessibility.high_contrast;
+        let color = if high_contrast {
+            crate::accessibility::AccessibilityState::hc_title_bg()
+        } else {
+            app_frame_color(&record.app_id)
+        };
         specs.push(FrameSpec {
             id: Id::from_wayland_resource(record.wl_surface()),
             record_id: record.id,
             rect,
-            color: app_frame_color(&record.app_id),
+            color,
             active,
+            high_contrast,
             maximized,
             hover: button_hover,
             pressed: button_pressed,
@@ -940,7 +957,11 @@ fn rasterize_frame(spec: &FrameSpec, scale: i32, text: &FrameText, icon: &Icon) 
         FrameButton::Maximize,
         FrameButton::Close,
     ];
-    let glyph = if spec.active {
+    let glyph = if spec.high_contrast {
+        // Phase C14: high contrast titles are white, active or not
+        // (the inactive secondary grey is unreadable on black).
+        crate::accessibility::AccessibilityState::hc_title_text()
+    } else if spec.active {
         GLYPH_ACTIVE
     } else {
         GLYPH_INACTIVE
@@ -977,8 +998,19 @@ fn rasterize_frame(spec: &FrameSpec, scale: i32, text: &FrameText, icon: &Icon) 
                         continue;
                     }
                     let mut rgb = spec.color;
+                    // Phase C14: high contrast — the ring is a full
+                    // white hairline, not the default 20% black
+                    // blend (invisible on the black fill).
+                    let (ring_rgb, ring_alpha) = if spec.high_contrast {
+                        (
+                            crate::accessibility::AccessibilityState::hc_title_ring(),
+                            1.0,
+                        )
+                    } else {
+                        (RING_RGB, RING_ALPHA)
+                    };
                     if d >= -ring_w {
-                        rgb = blend(RING_RGB, RING_ALPHA, rgb);
+                        rgb = blend(ring_rgb, ring_alpha, rgb);
                     }
                     (rgb, (cov * 255.0).round() as u8)
                 } else {
@@ -1209,6 +1241,7 @@ fn frame_element(
         active: spec.active,
         hover: spec.hover,
         pressed: spec.pressed,
+        high_contrast: spec.high_contrast,
         title: spec.title.clone(),
         icon_hash: icon.hash(),
     };
@@ -1367,6 +1400,7 @@ mod tests {
             rect: Rectangle::new(Point::from((0, 0)), Size::from((802, 342))),
             color: app_frame_color("terminal"),
             active: true,
+            high_contrast: false,
             maximized: false,
             hover: None,
             pressed: None,
@@ -1542,6 +1576,21 @@ mod tests {
         assert_eq!(pixel(&pixels, 802, 0, 200), [31, 19, 14, 255]);
         // Top edge, mid-width: the same ring.
         assert_eq!(pixel(&pixels, 802, 400, 0), [31, 19, 14, 255]);
+    }
+
+    #[test]
+    fn high_contrast_frame_is_black_with_a_white_ring() {
+        let mut spec = terminal_spec();
+        spec.high_contrast = true;
+        spec.color = crate::accessibility::AccessibilityState::hc_title_bg();
+        let pixels = frame_pixels(&spec, 1);
+        // Title bar fill: black, not Terminal's #111827.
+        assert_eq!(pixel(&pixels, 802, 200, 20), [0, 0, 0, 255]);
+        // The ring is a full white hairline over the black fill.
+        assert_eq!(pixel(&pixels, 802, 0, 200), [255, 255, 255, 255]);
+        assert_eq!(pixel(&pixels, 802, 400, 0), [255, 255, 255, 255]);
+        // The traffic lights keep their semantic colors.
+        assert_eq!(pixel(&pixels, 802, 775, 21), [0x57, 0x5F, 0xFF, 255]);
     }
 
     #[test]
