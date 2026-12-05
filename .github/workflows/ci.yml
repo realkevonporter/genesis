@@ -122,6 +122,25 @@ jobs:
       - name: Run the fractional scale check
         run: compositor/tests/fractional-scale-check.sh
 
+      # The pointer-constraints check (Phase C4): boots the same
+      # nested stack and proves the zwp-pointer-constraints-v1,
+      # zwp-relative-pointer-v1 and
+      # zwp-keyboard-shortcuts-inhibit-v1 wiring — the three
+      # managers advertise, a locked pointer reports relative
+      # deltas totalling (700,400) with no absolute motion and
+      # unlocks (Esc) to the cursor-position hint, a relative
+      # pointer reports (300,100) alongside absolute motion, a
+      # confined pointer clamps to its region's corner while
+      # relative deltas report the full attempted (800,500), a
+      # shortcuts inhibitor goes active/inactive with keyboard
+      # focus, and a second lock on the same surface + pointer
+      # raises AlreadyConstrained. No new dependencies: the check
+      # builds its client from the installed wayland-protocols
+      # package and the vendored crate copies, and drives the
+      # pointer + keys with xdotool.
+      - name: Run the pointer constraints check
+        run: compositor/tests/pointer-constraints-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface
