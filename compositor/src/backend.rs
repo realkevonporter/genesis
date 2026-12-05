@@ -70,6 +70,9 @@ use smithay::{
 };
 
 use crate::{
+    color::pipeline::{
+        color_element_for, ensure_color_programs, reevaluate_hdr_signalling, transform_for_surface,
+    },
     diag, input, marker,
     power::{execute_suspend, suspend_target, PowerAction},
     render::{
@@ -77,7 +80,10 @@ use crate::{
         send_frames, send_presentation_feedback, splice_adopted, wrap_animated_elements,
         NestedRenderElements,
     },
-    rounded::{ensure_rounded_program, roundable_windows, rounded_element_for},
+    rounded::{
+        ensure_rounded_program, roundable_windows, rounded_color_element_for, rounded_element_for,
+        toplevel_surface_map,
+    },
     runtime_bridge::BridgeServer,
     server::{ClientEvent, ClientState, GenesisState},
 };
@@ -209,6 +215,81 @@ fn collect_nested_elements(
                 .collect();
         }
     }
+    // C17: swap color-converting surfaces in, after the rounding
+    // swap (a roundable+HDR window's Rounded element is rebuilt
+    // through the combined rounded+color program). Same shape as the
+    // DRM path (`drm.rs::collect_drm_elements_gles`): only toplevel
+    // roots convert; adopted (Cropped) elements are a follow-up.
+    if let Some(color_program) = &state.color_program {
+        if let Some(output_state) = state.color_states.get(&state.output.name()).cloned() {
+            let surfaces = toplevel_surface_map(state);
+            let scale = Scale::from(scale);
+            let rounded_color_program = state.rounded_color_program.clone();
+            elements = elements
+                .into_iter()
+                .map(|element| match &element {
+                    NestedRenderElements::Wrapped(wrapped) => {
+                        let Some(surface) = surfaces.get(wrapped.id()) else {
+                            return element;
+                        };
+                        let Some(color) = color_element_for(
+                            renderer,
+                            color_program,
+                            surface,
+                            &output_state,
+                            wrapped.location(scale),
+                            wrapped.alpha(),
+                            wrapped.kind(),
+                        ) else {
+                            return element;
+                        };
+                        NestedRenderElements::ColorSurface(color)
+                    }
+                    NestedRenderElements::Surface(surface_element) => {
+                        let Some(surface) = surfaces.get(surface_element.id()) else {
+                            return element;
+                        };
+                        let Some(color) = color_element_for(
+                            renderer,
+                            color_program,
+                            surface,
+                            &output_state,
+                            surface_element.location(scale),
+                            surface_element.alpha(),
+                            surface_element.kind(),
+                        ) else {
+                            return element;
+                        };
+                        NestedRenderElements::ColorSurface(color)
+                    }
+                    NestedRenderElements::Rounded(rounded) => {
+                        let Some(surface) = surfaces.get(rounded.id()) else {
+                            return element;
+                        };
+                        let Some(combined) = rounded_color_program.as_ref() else {
+                            return element;
+                        };
+                        let Some(transform) = transform_for_surface(surface, &output_state) else {
+                            return element;
+                        };
+                        let Some(color) = rounded_color_element_for(
+                            renderer,
+                            combined,
+                            surface,
+                            rounded.location(scale),
+                            rounded.alpha(),
+                            rounded.kind(),
+                            transform,
+                        ) else {
+                            return element;
+                        };
+                        NestedRenderElements::Rounded(color)
+                    }
+                    _ => element,
+                })
+                .collect();
+        }
+    }
     // G2: insert each framed window's frame element immediately
     // after its root element (below the client surface, above lower
     // windows). Runs after the rounding swap so a Rounded root is
@@ -310,6 +391,8 @@ fn run_capture(
         // Polish surface (b): the rounded-corner program is compiled
         // lazily on the first frame (see `render_frame`).
         ensure_rounded_program(state, renderer);
+        // C17: the color programs, same lazy rule.
+        ensure_color_programs(state, renderer);
         let (mut elements, popups) = collect_nested_elements(state, renderer, false)
             .map_err(|err| format!("capture failed: cannot collect scene: {err}"))?;
         // Popups first: `draw_render_elements` draws the list in
@@ -342,6 +425,8 @@ fn run_screencopy(state: &mut GenesisState, backend: &mut WinitGraphicsBackend<G
             .bind()
             .map_err(|err| format!("screencopy failed: cannot bind window: {err:?}"))?;
         ensure_rounded_program(state, renderer);
+        // C17: the color programs, same lazy rule.
+        ensure_color_programs(state, renderer);
         let (mut elements, popups) = collect_nested_elements(state, renderer, false)
             .map_err(|err| format!("screencopy failed: cannot collect scene: {err}"))?;
         let mut combined: Vec<NestedRenderElements> = popups;
@@ -411,6 +496,11 @@ fn render_frame(
         // Polish surface (b): compile the rounded-corner program on
         // the first frame (lazy — the renderer is created by the bind).
         ensure_rounded_program(state, renderer);
+        // C17: the color programs, same lazy rule.
+        ensure_color_programs(state, renderer);
+        // C17: re-evaluate HDR signalling for the round (same rule as
+        // the DRM path — see `drm.rs::render_drm`).
+        reevaluate_hdr_signalling(state);
         let (elements, popups) = collect_nested_elements(state, renderer, true)?;
 
         let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;

@@ -35,6 +35,7 @@ use smithay::{
 use crate::{
     accessibility::{MagnifierMode, MAGNIFIER_BORDER_RGB, MAGNIFIER_BORDER_THICKNESS},
     animation::AnimatedTransform,
+    color::pipeline::ColorElement,
     cursor::{resolve_themed_cursor, CURSOR_SIZE},
     frame::{FrameElement, ShadowElement},
     menu::MenuElement,
@@ -116,6 +117,14 @@ smithay::backend::renderer::element::render_elements! {
     /// shader (polish surface (b)). Only normal-state windows; see
     /// `drm.rs::collect_drm_elements_gles`.
     Rounded=RoundedCornersElement,
+    /// A toplevel window's root surface, drawn with the color-conversion
+    /// shader (C17): a surface whose image description differs from the
+    /// output's target (PQ/BT.2020 on HDR, sRGB on HDR, ...) passes
+    /// through `decide_transform` — see `color::pipeline::ColorElement`
+    /// and `drm.rs::collect_drm_elements_gles`.
+    ColorSurface=ColorElement,
+    /// A color-converted surface element clipped to its adoption rect.
+    ColorCropped=CropRenderElement<ColorElement>,
     /// A toplevel window's frame (G2): title bar, 1px ring, rounded
     /// outer corners, button glyphs. Only framed windows; see
     /// `frame::insert_frame_elements`.
@@ -152,6 +161,10 @@ smithay::backend::renderer::element::render_elements! {
     AnimCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>,
     /// A rounded root element, animation-wrapped (C9).
     AnimRounded=RelocateRenderElement<RescaleRenderElement<RoundedCornersElement>>,
+    /// A color-converted surface element, animation-wrapped (C9+C17).
+    AnimColorSurface=RelocateRenderElement<RescaleRenderElement<ColorElement>>,
+    /// A clipped color-converted element, animation-wrapped (C9+C17).
+    AnimColorCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<ColorElement>>>,
     /// A frame element, animation-wrapped (C9).
     AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement>>,
     /// A shadow element, animation-wrapped (C9).
@@ -175,6 +188,10 @@ smithay::backend::renderer::element::render_elements! {
     MagCropCropped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
     /// A rounded root element, magnifier-wrapped and cropped (C14).
     MagCropRounded=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RoundedCornersElement>>>,
+    /// A color-converted root element, magnifier-wrapped and cropped (C14+C17).
+    MagCropColorSurface=CropRenderElement<RelocateRenderElement<RescaleRenderElement<ColorElement>>>,
+    /// A clipped color-converted element, magnifier-wrapped and cropped (C14+C17).
+    MagCropColorCropped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<CropRenderElement<ColorElement>>>>,
     /// A frame element, magnifier-wrapped and cropped (C14).
     MagCropFrame=CropRenderElement<RelocateRenderElement<RescaleRenderElement<FrameElement>>>,
     /// A shadow element, magnifier-wrapped and cropped (C14).
@@ -287,6 +304,8 @@ impl WrapAnimated for DrmGlesRenderElements {
             Self::Wrapped(el) => Self::AnimWrapped(wrap_leaf(el, origin, scale, offset)),
             Self::Cropped(el) => Self::AnimCropped(wrap_leaf(el, origin, scale, offset)),
             Self::Rounded(el) => Self::AnimRounded(wrap_leaf(el, origin, scale, offset)),
+            Self::ColorSurface(el) => Self::AnimColorSurface(wrap_leaf(el, origin, scale, offset)),
+            Self::ColorCropped(el) => Self::AnimColorCropped(wrap_leaf(el, origin, scale, offset)),
             Self::Frame(el) => Self::AnimFrame(wrap_leaf(el, origin, scale, offset)),
             Self::Shadow(el) => Self::AnimShadow(wrap_leaf(el, origin, scale, offset)),
             other => other,
@@ -310,6 +329,8 @@ impl WrapAnimated for NestedRenderElements {
             Self::Wrapped(el) => Self::AnimWrapped(wrap_leaf(el, origin, scale, offset)),
             Self::Cropped(el) => Self::AnimCropped(wrap_leaf(el, origin, scale, offset)),
             Self::Rounded(el) => Self::AnimRounded(wrap_leaf(el, origin, scale, offset)),
+            Self::ColorSurface(el) => Self::AnimColorSurface(wrap_leaf(el, origin, scale, offset)),
+            Self::ColorCropped(el) => Self::AnimColorCropped(wrap_leaf(el, origin, scale, offset)),
             Self::Frame(el) => Self::AnimFrame(wrap_leaf(el, origin, scale, offset)),
             Self::Shadow(el) => Self::AnimShadow(wrap_leaf(el, origin, scale, offset)),
             other => other,
@@ -466,6 +487,16 @@ impl WrapMagnified for DrmGlesRenderElements {
                 output_scale,
                 region,
             )?),
+            Self::ColorSurface(el) => Self::MagCropColorSurface(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::ColorCropped(el) => Self::MagCropColorCropped(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
             Self::Frame(el) => Self::MagCropFrame(CropRenderElement::from_element(
                 wrap_leaf(el, origin, zoom, offset),
                 output_scale,
@@ -497,6 +528,8 @@ impl WrapMagnified for DrmGlesRenderElements {
                 | Self::AnimWrapped(_)
                 | Self::AnimCropped(_)
                 | Self::AnimRounded(_)
+                | Self::AnimColorSurface(_)
+                | Self::AnimColorCropped(_)
                 | Self::AnimFrame(_)
                 | Self::AnimShadow(_)
                 | Self::Memory(_)
@@ -504,6 +537,8 @@ impl WrapMagnified for DrmGlesRenderElements {
                 | Self::MagCropWrapped(_)
                 | Self::MagCropCropped(_)
                 | Self::MagCropRounded(_)
+                | Self::MagCropColorSurface(_)
+                | Self::MagCropColorCropped(_)
                 | Self::MagCropFrame(_)
                 | Self::MagCropShadow(_)
                 | Self::MagCropLayer(_)
@@ -546,6 +581,16 @@ impl WrapMagnified for NestedRenderElements {
                 output_scale,
                 region,
             )?),
+            Self::ColorSurface(el) => Self::MagCropColorSurface(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::ColorCropped(el) => Self::MagCropColorCropped(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
             Self::Frame(el) => Self::MagCropFrame(CropRenderElement::from_element(
                 wrap_leaf(el, origin, zoom, offset),
                 output_scale,
@@ -577,6 +622,8 @@ impl WrapMagnified for NestedRenderElements {
                 | Self::AnimWrapped(_)
                 | Self::AnimCropped(_)
                 | Self::AnimRounded(_)
+                | Self::AnimColorSurface(_)
+                | Self::AnimColorCropped(_)
                 | Self::AnimFrame(_)
                 | Self::AnimShadow(_)
                 | Self::Memory(_)
@@ -584,6 +631,8 @@ impl WrapMagnified for NestedRenderElements {
                 | Self::MagCropWrapped(_)
                 | Self::MagCropCropped(_)
                 | Self::MagCropRounded(_)
+                | Self::MagCropColorSurface(_)
+                | Self::MagCropColorCropped(_)
                 | Self::MagCropFrame(_)
                 | Self::MagCropShadow(_)
                 | Self::MagCropLayer(_)
@@ -995,6 +1044,14 @@ smithay::backend::renderer::element::render_elements! {
     /// shader (polish surface (b)). Only normal-state windows; see
     /// `backend.rs::collect_nested_elements`.
     Rounded=RoundedCornersElement,
+    /// A toplevel window's root surface, drawn with the color-conversion
+    /// shader (C17): a surface whose image description differs from the
+    /// output's target (PQ/BT.2020 on HDR, sRGB on HDR, ...) passes
+    /// through `decide_transform` — see `color::pipeline::ColorElement`
+    /// and `drm.rs::collect_drm_elements_gles`.
+    ColorSurface=ColorElement,
+    /// A color-converted surface element clipped to its adoption rect.
+    ColorCropped=CropRenderElement<ColorElement>,
     /// A toplevel window's frame (G2): title bar, 1px ring, rounded
     /// outer corners, button glyphs. Only framed windows; see
     /// `frame::insert_frame_elements`.
@@ -1031,6 +1088,10 @@ smithay::backend::renderer::element::render_elements! {
     AnimCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>,
     /// A rounded root element, animation-wrapped (C9).
     AnimRounded=RelocateRenderElement<RescaleRenderElement<RoundedCornersElement>>,
+    /// A color-converted surface element, animation-wrapped (C9+C17).
+    AnimColorSurface=RelocateRenderElement<RescaleRenderElement<ColorElement>>,
+    /// A clipped color-converted element, animation-wrapped (C9+C17).
+    AnimColorCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<ColorElement>>>,
     /// A frame element, animation-wrapped (C9).
     AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement>>,
     /// A shadow element, animation-wrapped (C9).
@@ -1054,6 +1115,10 @@ smithay::backend::renderer::element::render_elements! {
     MagCropCropped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
     /// A rounded root element, magnifier-wrapped and cropped (C14).
     MagCropRounded=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RoundedCornersElement>>>,
+    /// A color-converted root element, magnifier-wrapped and cropped (C14+C17).
+    MagCropColorSurface=CropRenderElement<RelocateRenderElement<RescaleRenderElement<ColorElement>>>,
+    /// A clipped color-converted element, magnifier-wrapped and cropped (C14+C17).
+    MagCropColorCropped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<CropRenderElement<ColorElement>>>>,
     /// A frame element, magnifier-wrapped and cropped (C14).
     MagCropFrame=CropRenderElement<RelocateRenderElement<RescaleRenderElement<FrameElement>>>,
     /// A shadow element, magnifier-wrapped and cropped (C14).

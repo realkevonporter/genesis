@@ -87,6 +87,19 @@ wayland-protocols-wlr = { version = "0.3", features = ["server"] }
 # modules are gated on the `staging` feature. Genesis is the server
 # side here.
 wayland-protocols = { version = "0.32", features = ["server", "staging"] }
+# `wayland-server` + `wayland-scanner` + `wayland-backend` (Phase C17):
+# the color-representation protocol in wayland-protocols 0.32.13 is an
+# older draft than the losnoco/smithay fork's (manager `get_surface` /
+# `supported_*` events / `surface_exists` vs the fork's `create` /
+# `coefficients` / `already_constructed`), so Genesis generates the
+# current bindings from the vendored XML (see
+# `protocols/color-representation-v1.xml` + `color/representation.rs`).
+# All three are already in the lockfile as transitive deps
+# (wayland-server 0.31.14, wayland-scanner 0.31.11, wayland-backend
+# 0.3.17); listing them directly changes nothing in the lockfile.
+wayland-server = "0.31"
+wayland-scanner = "0.31"
+wayland-backend = "0.3"
 # PNG encoding for the bridge `capture` op (see `capture.rs`): the
 # `png` crate encodes the read-back RGBA buffer as `latest.png`.
 # Pure Rust, no system library; already fetched from crates.io.

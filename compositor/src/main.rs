@@ -58,6 +58,7 @@ mod animation;
 mod backend;
 mod capture;
 mod clipboard;
+mod color;
 mod cursor;
 mod display;
 mod drag;
