@@ -241,6 +241,8 @@ struct BridgeRequest {
     surface_id: Option<u64>,
     /// Fullscreen on / off, for `window-fullscreen` only.
     fullscreen: Option<bool>,
+    /// Always-on-top on / off, for `window-always-on-top` only.
+    always_on_top: Option<bool>,
     /// The snap direction, for `window-snap` only (`"left"` /
     /// `"right"` / `"top"` / `"bottom"` / `"top-left"` /
     /// `"top-right"` / `"bottom-left"` / `"bottom-right"`).
@@ -965,7 +967,8 @@ impl BridgeServer {
 /// ops `window-move` / `window-resize` / `window-minimize` /
 /// `window-maximize` / `window-restore` / `window-fullscreen` /
 /// `window-status` / `window-snap` / `window-unsnap` /
-/// `window-tile` (see `window_ops.rs` / `tiling.rs`) and the supervisor-only
+/// `window-tile` / `window-always-on-top` (see `window_ops.rs` /
+/// `tiling.rs` / `always_on_top.rs`) and the supervisor-only
 /// `force-kill`, gated exactly like `supervisor-unlock`. Stage 4 adds `adopt` / `move` / `resize` /
 /// `release` (see `adoption.rs` for the semantics and the exact error
 /// strings). Screen capture adds `capture` (see `capture.rs`): it
@@ -1283,7 +1286,7 @@ fn handle_bridge_request(
         // `window-move` / `window-resize` / `window-minimize` /
         // `window-maximize` / `window-restore` / `window-fullscreen`
         // / `window-status` / `window-snap` / `window-unsnap` /
-        // `window-tile`. A window is named by `surface_id` when
+        // `window-tile` / `window-always-on-top`. A window is named by `surface_id` when
         // given, else by `session` (the bridge convention). The reply
         // carries the window's resulting (or, for `window-status`,
         // observed) state, so the caller needs no second roundtrip.
@@ -1406,6 +1409,31 @@ fn handle_bridge_request(
                     status,
                 )),
                 Err(error) => Some(BridgeResponse::err("window-status", error)),
+            }
+        }
+        // Always-on-top (Phase C8, see `always_on_top.rs`):
+        // `window-always-on-top` sets / clears the flag; the reply
+        // carries the window's resulting state. A missing
+        // `always_on_top` field is "malformed request".
+        "window-always-on-top" => {
+            let Some(always_on_top) = request.always_on_top else {
+                return Some(BridgeResponse::err(
+                    "window-always-on-top",
+                    "malformed request",
+                ));
+            };
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-always-on-top", error)),
+                };
+            match state.window_always_on_top(surface_id, always_on_top) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-always-on-top",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-always-on-top", error)),
             }
         }
         // Tiling / snap (Phase C7, see `tiling.rs`):

@@ -193,6 +193,23 @@ jobs:
       - name: Run the tiling check
         run: compositor/tests/tiling-check.sh
 
+      # The always-on-top check (Phase C8): boots the same nested
+      # stack and proves the bridge `window-always-on-top` op with
+      # three overlapping holders (red / green / blue) at the
+      # triple-overlap probe (300,300) — the baseline is green (the
+      # newer window covers), setting the flag on the oldest window
+      # turns the probe red without stealing focus, clicking the
+      # flagged window focuses it, clicking the focused normal
+      # window and opening a newer window both leave the probe red,
+      # and clearing the flag drops the window back into the normal
+      # band (a raised window covers it again) — plus the
+      # unknown-window / malformed-request errors. No new
+      # dependencies: the check builds its client from the
+      # installed wayland-protocols package and the vendored crate
+      # copies, and drives the pointer with xdotool.
+      - name: Run the always-on-top check
+        run: compositor/tests/always-on-top-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface
