@@ -1693,7 +1693,7 @@ else
         elif ! wait_client_gone m1.pid; then
             record A11 FAIL "throwaway window did not exit after manager close"
             A11_OK=0
-        elif ! log_grep "compositor.log" "SEVYN SESSION STOPPED session=$M1_SESSION.*reason=closed"; then
+        elif ! wait_log "compositor.log" "SEVYN SESSION STOPPED session=$M1_SESSION.*reason=closed" "A11 throwaway session stopped"; then
             record A11 FAIL "throwaway window exited after manager close but no SESSION STOPPED (closed) was recorded"
             A11_OK=0
         fi
@@ -1772,8 +1772,12 @@ else
             record A14 FAIL "Browser client did not exit after bridge close"
         elif [ "$CHROMIUM_GONE" != 1 ]; then
             record A14 FAIL "adopted Chromium client did not exit after the Browser was closed (close must kill the adopted client; no orphan)"
-        elif log_grep "compositor.log" "SEVYN SESSION STOPPED session=$BROWSER_SESSION.*reason=closed" \
-            && log_grep "compositor.log" "SEVYN SESSION STOPPED session=$CHROMIUM2_SESSION" ; then
+        # The SESSION STOPPED records are emitted by the compositor's
+        # reconcile pass after it notices the toplevels are gone — they
+        # land ~15s after the clients exit, so poll for them instead of
+        # asserting immediately (A14 failed twice on the immediate grep).
+        elif wait_log "compositor.log" "SEVYN SESSION STOPPED session=$BROWSER_SESSION.*reason=closed" "A14 Browser session stopped" \
+            && wait_log "compositor.log" "SEVYN SESSION STOPPED session=$CHROMIUM2_SESSION" "A14 Chromium session stopped"; then
             record A14 PASS "bridge close exited the Browser AND the adopted Chromium client; both sessions recorded stopped"
         else
             record A14 FAIL "both clients exited but the SESSION STOPPED records are missing"
