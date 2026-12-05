@@ -59,6 +59,7 @@ mod capture;
 mod clipboard;
 mod cursor;
 mod display;
+mod drag;
 mod drm;
 mod foreign_toplevel;
 mod fractional_scale;

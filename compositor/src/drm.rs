@@ -1730,6 +1730,10 @@ fn collect_drm_elements_gles(
     // where the dragged window will land.
     elements =
         crate::tiling::insert_snap_preview_elements(state, renderer, elements, scale, output_geo);
+    // C11: the drag icon + drop highlight, at the very front
+    // (topmost) — the icon above the highlight, both above the
+    // target window. A no-op when no drag is active.
+    elements = crate::drag::insert_drag_elements(state, renderer, elements, scale, output_geo);
     // C9 Pass B: wrap transform-animating windows in
     // Relocate<Rescale<...>> around their animated centers — last,
     // after every insertion, so the menu / switcher / overview /

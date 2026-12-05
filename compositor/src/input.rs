@@ -188,8 +188,9 @@ fn clamp_to_output(state: &GenesisState, location: Point<f64, Logical>) -> Point
 /// surface (see `session_lock.rs`). A lock hit never raises (the lock
 /// surface is not in the `Space`) and never carries a registry id or a
 /// layer namespace — the pointer/keyboard focus markers report `lock`
-/// for it.
-enum HitTarget {
+/// for it. `pub(crate)` — the drag policy (`drag.rs`) matches on
+/// this to decide drop eligibility and the target rect.
+pub(crate) enum HitTarget {
     Window(Window),
     Layer(LayerSurface),
     Lock(WlSurface),
@@ -199,8 +200,9 @@ enum HitTarget {
 /// window frame zone, or the open menu (M3). A frame hit has no leaf
 /// surface — a press on the frame never reaches a client (see
 /// [`hit_test`]); a menu hit likewise never reaches a client — the
-/// menu grab owns the pointer while the menu is open.
-enum Hit {
+/// menu grab owns the pointer while the menu is open. `pub(crate)`
+/// — the drag policy (`drag.rs`) needs the target.
+pub(crate) enum Hit {
     Surface(HitTarget, WlSurface, Point<i32, Logical>),
     Frame(Window, FrameZone),
     Menu,
@@ -209,7 +211,7 @@ enum Hit {
 impl Hit {
     /// The leaf surface and its origin for pointer/touch focus, if
     /// this hit has one. A frame hit focuses no surface.
-    fn surface_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
+    pub(crate) fn surface_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
         match self {
             Hit::Surface(_, surface, origin) => Some((surface.clone(), origin.to_f64())),
             Hit::Frame(..) | Hit::Menu => None,
@@ -615,6 +617,25 @@ fn route_pointer_motion(
     }
     let hit = hit_test(state, location);
     let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
+    // Phase C11: while a drag is active, the drop target follows
+    // the pointer (the highlight moves with it) and the drag
+    // position tracks the location, so the icon tracks the input.
+    // The focus handed to the pointer below is filtered: an
+    // ineligible hit (frame, menu, lock, empty space) gets `None`,
+    // so the `DnDGrab` never sends `enter` to a refused surface
+    // (it sends `leave` to the previous target instead). The
+    // POINTER FOCUS marker below still reports the real hit.
+    if let Some(drag) = &mut state.drag.active {
+        drag.position = location;
+    }
+    if state.drag.active.is_some() {
+        state.drag_update_target(&hit);
+    }
+    let drag_focus = if state.drag.active.is_some() && !state.drag_focus_eligible(&hit) {
+        None
+    } else {
+        focus.clone()
+    };
     // The focused surface's global origin, for the pointer-constraints
     // module (surface-local regions and cursor-position hints are
     // translated through it). Updated on every focus computation, not
@@ -677,7 +698,7 @@ fn route_pointer_motion(
             utime,
         };
         let pointer = state.pointer.clone();
-        pointer.relative_motion(state, focus.clone(), &relative);
+        pointer.relative_motion(state, drag_focus.clone(), &relative);
     }
     // No absolute motion while locked: the pointer did not move, and
     // Smithay sends a `wl_pointer.motion` event for every
@@ -693,7 +714,7 @@ fn route_pointer_motion(
             time,
         };
         let pointer = state.pointer.clone();
-        pointer.motion(state, focus, &event);
+        pointer.motion(state, drag_focus, &event);
     }
 }
 
@@ -1568,14 +1589,31 @@ pub fn touch_motion(
         state.overview_open();
         return;
     }
-    let focus = hit_test(state, location).and_then(|hit| hit.surface_focus());
+    let hit = hit_test(state, location);
+    let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
+    // Phase C11: touch drags use the same state machine as pointer
+    // drags (the DnDGrab is seat-wide, not pointer-specific): the
+    // icon follows the touch point and the target follows the hit,
+    // and an ineligible hit gets `None` focus so the grab never
+    // `enter`s a refused surface.
+    if let Some(drag) = &mut state.drag.active {
+        drag.position = location;
+    }
+    if state.drag.active.is_some() {
+        state.drag_update_target(&hit);
+    }
+    let drag_focus = if state.drag.active.is_some() && !state.drag_focus_eligible(&hit) {
+        None
+    } else {
+        focus
+    };
     let event = TouchMotion {
         slot,
         location,
         time,
     };
     let touch = state.touch.clone();
-    touch.motion(state, focus, &event);
+    touch.motion(state, drag_focus, &event);
     touch.frame(state);
 }
 

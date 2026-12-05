@@ -243,6 +243,26 @@ jobs:
       - name: Run the global shortcuts check
         run: compositor/tests/global-shortcuts-check.sh
 
+      # The drag-and-drop check (Phase C11): boots the same nested
+      # stack and proves the drag-and-drop policy with real Wayland
+      # clients (drag-drop-client.c — a red source, a green target,
+      # a dock layer surface) — drag between apps (the DRAG STARTED
+      # / DRAG TARGET / DRAG DROPPED markers, the violet highlight
+      # at the target frame's top edge, the magenta icon at the
+      # pointer, the payload received + finished), drag to the dock
+      # (the layer target, the highlight at the dock's top edge),
+      # a refused drag (--no-accept: ENTER but no DROP, the source
+      # cancelled, validated=false), a no-icon drag (the highlight
+      # without the icon, the drop still validates), a drag to empty
+      # space (the target clears to (none), the icon alone, no DROP
+      # anywhere), and a same-window drag (ENTER + DROP + RECEIVED +
+      # FINISHED on the source itself). No new dependencies: the
+      # check builds its client from the installed wayland-protocols
+      # package and the vendored crate copies, and drives the
+      # pointer with xdotool.
+      - name: Run the drag-and-drop check
+        run: compositor/tests/drag-drop-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

@@ -869,6 +869,14 @@ where
     if state.cursor_hidden {
         return None;
     }
+    // Phase C11: while a drag WITH an icon is active, the icon
+    // replaces the cursor (as in Weston) — the icon is drawn at
+    // the drag position by `drag::insert_drag_elements`, and the
+    // cursor would double it. A drag with no icon keeps the
+    // cursor: the only pointer feedback left.
+    if state.drag_hides_cursor() {
+        return None;
+    }
     let (surface, hotspot) = state.cursor_surface.clone()?;
     let location =
         Point::<f64, Logical>::from((pointer.x - hotspot.x as f64, pointer.y - hotspot.y as f64));
@@ -930,6 +938,11 @@ where
     R::TextureId: Clone + Send + 'static,
 {
     if !default_cursor_needed(state.cursor_hidden, client_cursor_rendered) {
+        return None;
+    }
+    // Phase C11: while a drag WITH an icon is active, the icon
+    // replaces the cursor (see `cursor_element` above).
+    if state.drag_hides_cursor() {
         return None;
     }
     // The themed buffer for the effective shape (or the themed
