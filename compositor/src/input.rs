@@ -112,7 +112,8 @@ use smithay::{
         input::{
             AbsolutePositionEvent, Axis, AxisRelativeDirection, ButtonState, Event, InputBackend,
             InputEvent, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
-            PointerMotionEvent, TouchEvent, TouchSlot,
+            PointerMotionEvent, ProximityState, TabletToolDescriptor, TabletToolEvent,
+            TabletToolProximityEvent, TouchEvent, TouchSlot,
         },
         libinput::LibinputInputBackend,
         winit::WinitInput,
@@ -124,11 +125,20 @@ use smithay::{
         touch::{DownEvent, MotionEvent as TouchMotion, UpEvent},
     },
     reexports::{
+        input::{
+            event::{
+                pointer::ButtonState as InputButtonState, tablet_tool::TipState as InputTipState,
+            },
+            DeviceCapability as InputDeviceCapability,
+        },
         wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
         wayland_server::protocol::wl_surface::WlSurface,
     },
     utils::{Logical, Physical, Point, Raw, Serial, Size, Transform},
-    wayland::shell::wlr_layer::Layer as WlrLayer,
+    wayland::{
+        shell::wlr_layer::Layer as WlrLayer,
+        tablet_manager::{TabletDescriptor, TabletSeatTrait, TabletToolHandle},
+    },
 };
 
 use crate::{
@@ -137,6 +147,8 @@ use crate::{
     grabs::{start_move_grab, start_resize_grab},
     marker,
     server::{FrameZone, GenesisState},
+    tablet::tool_type_label,
+    tablet::TabletAxes,
 };
 
 /// Double-click window for the title bar (ms): a second title-bar
@@ -1648,6 +1660,323 @@ pub fn touch_cancel(state: &mut GenesisState) {
     touch.cancel(state);
 }
 
+// --- Tablet routing (Phase C13) -----------------------------------------
+//
+// The tablet arms live here with the touch routing because they share
+// its rules: the same `hit_test`, the same raise + click-to-focus on
+// the press (tip-down), the same menu / switcher / overview guards —
+// and the same deliberate difference from the pointer: tablet motion
+// never moves *pointer* focus, and no pointer event is ever
+// synthesized from a tip (see `tablet.rs`).
+//
+// Position mapping is the touch path exactly: the tool position is
+// absolute, `x_transformed` / `y_transformed` map the tablet area
+// onto the output, then `physical_to_logical` (output transform,
+// then integer scale) and `clamp_to_output`.
+
+/// The hit label for a tablet marker: the registry id of the hit
+/// window, the namespace of a hit layer, `lock`, the frame zone, or
+/// `(none)` — the same labels the touch markers use.
+fn tablet_hit_label(state: &GenesisState, hit: &Option<Hit>) -> String {
+    match hit {
+        Some(Hit::Surface(HitTarget::Window(window), _, _)) => state
+            .registry
+            .records()
+            .iter()
+            .find(|record| record.window == *window)
+            .map(|record| record.id.to_string())
+            .unwrap_or_else(|| "(unknown-window)".to_string()),
+        Some(Hit::Surface(HitTarget::Layer(layer), _, _)) => {
+            format!("layer={}", layer.namespace())
+        }
+        Some(Hit::Surface(HitTarget::Lock(_), _, _)) => "lock".to_string(),
+        Some(Hit::Frame(_, zone)) => format!("frame:{zone:?}"),
+        Some(Hit::Menu) => "menu".to_string(),
+        None => "(none)".to_string(),
+    }
+}
+
+/// Ensure a tablet + tool are registered with the seat's tablet seat,
+/// returning the tool handle. Idempotent: a registered tool keeps its
+/// handle (and its protocol-side focus / tip state). The tablet is
+/// registered first — a tool without its tablet would announce a
+/// `tool_added` for a tablet the client never saw.
+fn ensure_tablet_tool(
+    state: &mut GenesisState,
+    desc: &TabletToolDescriptor,
+    tablet_desc: &TabletDescriptor,
+) -> TabletToolHandle {
+    if let Some(handle) = state.tablet.tools.get(desc) {
+        return handle.clone();
+    }
+    let dh = state.dh.clone();
+    let tablet_seat = state.seat.tablet_seat();
+    let tablet = tablet_seat.add_tablet::<GenesisState>(&dh, tablet_desc);
+    state.tablet.register_tablet(tablet_desc.clone(), tablet);
+    let handle = tablet_seat.add_tool::<GenesisState>(state, &dh, desc);
+    state
+        .tablet
+        .register_tool(desc.clone(), tablet_desc.clone(), handle.clone());
+    marker!(
+        "TABLET TOOL ADDED tool={} tablet={}",
+        tool_type_label(desc.tool_type),
+        tablet_desc.name
+    );
+    handle
+}
+
+/// Route a tool motion to the surface under the tool position: the
+/// Smithay tool handle takes the focus (and performs the
+/// proximity_in / proximity_out transitions when the surface
+/// changes). While a menu is open the motion tracks the menu hover
+/// like a touch drag and never reaches a client; while the switcher
+/// or overview is open it is swallowed (modal, like touch motion).
+fn tablet_motion_to(
+    state: &mut GenesisState,
+    tablet_desc: &TabletDescriptor,
+    handle: &TabletToolHandle,
+    location: Point<f64, Logical>,
+    serial: Serial,
+    time: u32,
+) {
+    if state.open_menu.is_some() {
+        state.menu_pointer_motion(location);
+        return;
+    }
+    if state.switcher.is_some() || state.overview.is_some() {
+        return;
+    }
+    let focus = hit_test(state, location).and_then(|hit| hit.surface_focus());
+    let Some(tablet) = state.tablet.tablets.get(tablet_desc) else {
+        return;
+    };
+    handle.motion(location, focus, tablet, serial, time);
+}
+
+/// Route a tablet-tool proximity event: in-proximity registers the
+/// tool (lazily, on first sight) and motions it to the surface under
+/// the tool (Smithay performs the `proximity_in` on a new focus);
+/// out-of-proximity drops the tool's focus and clears the routing
+/// state (the tip cannot stay down across it — Smithay sends `up`
+/// first).
+pub fn tablet_proximity(
+    state: &mut GenesisState,
+    desc: TabletToolDescriptor,
+    tablet_desc: TabletDescriptor,
+    location: Point<f64, Logical>,
+    in_proximity: bool,
+    serial: Serial,
+    time: u32,
+) {
+    state.note_input_activity();
+    let label = tool_type_label(desc.tool_type);
+    if !in_proximity {
+        if let Some(handle) = state.tablet.tools.get(&desc).cloned() {
+            handle.proximity_out(time);
+        }
+        state.tablet.note_proximity_out(&desc);
+        marker!("TABLET PROXIMITY OUT tool={label}");
+        return;
+    }
+    let handle = ensure_tablet_tool(state, &desc, &tablet_desc);
+    tablet_motion_to(state, &tablet_desc, &handle, location, serial, time);
+    state
+        .tablet
+        .note_proximity_in(&desc, &tablet_desc, location);
+    marker!(
+        "TABLET PROXIMITY IN tool={label} tablet={} x={} y={}",
+        tablet_desc.name,
+        location.x as i32,
+        location.y as i32
+    );
+}
+
+/// Route a tablet-tool axis event: queue the changed axes on the
+/// tool handle (pressure / tilt / distance / rotation / slider /
+/// wheel — Smithay sends them with the next motion + frame) and
+/// motion to the current hit focus, which flushes them. An axis
+/// event for a never-seen tool registers it first: libinput can
+/// deliver axes with the tip event on devices without distance
+/// proximity, so the tool must not depend on a prior proximity
+/// event. Axis markers are deliberately absent (axis events stream
+/// at pen rate; the values are visible in the client's log and in
+/// `tablet-state`).
+pub fn tablet_axis(
+    state: &mut GenesisState,
+    desc: TabletToolDescriptor,
+    tablet_desc: TabletDescriptor,
+    location: Point<f64, Logical>,
+    axes: TabletAxes,
+    serial: Serial,
+    time: u32,
+) {
+    state.note_input_activity();
+    let handle = ensure_tablet_tool(state, &desc, &tablet_desc);
+    if let Some(pressure) = axes.pressure {
+        handle.pressure(pressure);
+    }
+    if let Some(tilt) = axes.tilt {
+        handle.tilt(tilt);
+    }
+    if let Some(distance) = axes.distance {
+        handle.distance(distance);
+    }
+    if let Some(rotation) = axes.rotation {
+        handle.rotation(rotation);
+    }
+    if let Some(slider) = axes.slider {
+        handle.slider_position(slider);
+    }
+    if let Some((degrees, clicks)) = axes.wheel {
+        handle.wheel(degrees, clicks);
+    }
+    tablet_motion_to(state, &tablet_desc, &handle, location, serial, time);
+    state.tablet.note_axis(&desc, axes.pressure, axes.tilt);
+}
+
+/// Route a tablet-tool tip event. Tip-down is the press: the guards
+/// mirror `touch_down` (menu owns the press, the switcher/overview
+/// own it while open), then the window under the tool raises +
+/// click-to-focuses (no grab starts, like touch), then `tip_down`.
+/// Tip-down without proximity is dropped, not invented (Smithay's
+/// `tip_down` is likewise a no-op without a focus). Tip-up mirrors
+/// `touch_up` (menu release, overlay swallow, else `tip_up`).
+pub fn tablet_tip(
+    state: &mut GenesisState,
+    desc: TabletToolDescriptor,
+    location: Point<f64, Logical>,
+    down: bool,
+    serial: Serial,
+    time: u32,
+) {
+    state.note_input_activity();
+    let label = tool_type_label(desc.tool_type);
+    if down {
+        if state.open_menu.is_some() {
+            state.menu_pointer_press(location);
+            return;
+        }
+        if state.switcher.is_some() {
+            match state.switcher_item_at(location) {
+                Some(id) => state.switcher_commit_id(id),
+                None => state.switcher_cancel(),
+            }
+            return;
+        }
+        if state.overview.is_some() {
+            let geo = state.primary_output_geo();
+            match state.overview_item_at(location, geo) {
+                Some(id) => state.overview_pick(id),
+                None => state.overview_close(),
+            }
+            return;
+        }
+        let hit = hit_test(state, location);
+        match &hit {
+            Some(Hit::Surface(HitTarget::Window(window), _, _)) => {
+                let (raise, adopted) = focus_target(state, window);
+                state.space.raise_element(&raise, true);
+                match adopted {
+                    Some(chromium) => state.focus_adopted(&raise, &chromium),
+                    None => state.set_keyboard_focus(Some(&raise)),
+                }
+            }
+            Some(Hit::Surface(HitTarget::Layer(layer), surface, _))
+                if layer.can_receive_keyboard_focus() =>
+            {
+                state.set_keyboard_focus_layer(Some(surface));
+            }
+            Some(Hit::Surface(HitTarget::Layer(..), _, _)) => {}
+            Some(Hit::Surface(HitTarget::Lock(surface), _, _)) => {
+                state.set_keyboard_focus_lock(surface);
+            }
+            Some(Hit::Frame(window, _)) => {
+                let (raise, adopted) = focus_target(state, window);
+                state.space.raise_element(&raise, true);
+                match adopted {
+                    Some(chromium) => state.focus_adopted(&raise, &chromium),
+                    None => state.set_keyboard_focus(Some(&raise)),
+                }
+            }
+            Some(Hit::Menu) => {}
+            None => {}
+        }
+        if !state.tablet.note_tip_down(&desc) {
+            marker!("TABLET TIP DOWN tool={label} ignored-not-in-proximity");
+            return;
+        }
+        if let Some(handle) = state.tablet.tools.get(&desc).cloned() {
+            handle.tip_down(serial, time);
+        }
+        marker!(
+            "TABLET TIP DOWN tool={label} surface={}",
+            tablet_hit_label(state, &hit)
+        );
+    } else {
+        if state.open_menu.is_some() {
+            state.menu_pointer_release();
+            return;
+        }
+        if state.switcher.is_some() || state.overview.is_some() {
+            return;
+        }
+        state.tablet.note_tip_up(&desc);
+        if let Some(handle) = state.tablet.tools.get(&desc).cloned() {
+            handle.tip_up(time);
+        }
+        marker!("TABLET TIP UP tool={label}");
+    }
+}
+
+/// Route a tablet-tool button event to the tool's focused surface.
+/// While a modal (menu / switcher / overview) owns input the button
+/// goes nowhere: the tool's focus is a surface behind the modal,
+/// and Smithay would send the button to it.
+pub fn tablet_button(
+    state: &mut GenesisState,
+    desc: TabletToolDescriptor,
+    button: u32,
+    button_state: ButtonState,
+    serial: Serial,
+    time: u32,
+) {
+    state.note_input_activity();
+    if state.open_menu.is_some() || state.switcher.is_some() || state.overview.is_some() {
+        return;
+    }
+    let Some(handle) = state.tablet.tools.get(&desc).cloned() else {
+        return;
+    };
+    handle.button(button, button_state, serial, time);
+    marker!(
+        "TABLET BUTTON tool={} button={} state={button_state:?}",
+        tool_type_label(desc.tool_type),
+        button
+    );
+}
+
+/// Register a tablet that just appeared (device add with the
+/// `TabletTool` capability): the seat announces it to every bound
+/// tablet seat, and the `tablet-state` reply lists it from now on.
+/// Tools are NOT registered here — they appear lazily on first
+/// proximity, so clients never learn about tools nobody uses.
+pub fn tablet_device_added(state: &mut GenesisState, desc: TabletDescriptor) {
+    let dh = state.dh.clone();
+    let tablet_seat = state.seat.tablet_seat();
+    let handle = tablet_seat.add_tablet::<GenesisState>(&dh, &desc);
+    state.tablet.register_tablet(desc.clone(), handle);
+    marker!("TABLET ADDED name={}", desc.name);
+}
+
+/// Unregister a tablet that just disappeared: its tools drop with
+/// it (dropping a Smithay tool handle sends `removed` to its
+/// clients). The tablet object itself has no protocol removal
+/// event — it simply stops being announced to new seats.
+pub fn tablet_device_removed(state: &mut GenesisState, desc: TabletDescriptor) {
+    state.tablet.unregister_tablet(&desc);
+    marker!("TABLET REMOVED name={}", desc.name);
+}
+
 /// Dispatch one libinput input event into the routing functions above.
 /// This is the standalone backend's input path; it shares the hit-test
 /// and focus policy with the nested winit path — only the event source
@@ -1764,9 +2093,121 @@ pub fn dispatch_libinput_event(state: &mut GenesisState, event: InputEvent<Libin
         }
         InputEvent::DeviceAdded { device } => {
             diag!("input device added: {device:?}");
+            if device.has_capability(InputDeviceCapability::TabletTool) {
+                tablet_device_added(state, TabletDescriptor::from(&device));
+            }
         }
         InputEvent::DeviceRemoved { device } => {
             diag!("input device removed: {device:?}");
+            if device.has_capability(InputDeviceCapability::TabletTool) {
+                tablet_device_removed(state, TabletDescriptor::from(&device));
+            }
+        }
+        InputEvent::TabletToolProximity { event } => {
+            let tablet_desc = TabletDescriptor::from(&event.device());
+            let physical = Point::<f64, Physical>::from((
+                event.x_transformed(state.output_physical_size.w),
+                event.y_transformed(state.output_physical_size.h),
+            ));
+            let location = clamp_to_output(
+                state,
+                physical_to_logical(
+                    physical,
+                    state.output_physical_size,
+                    state.output_transform,
+                    state.output_scale,
+                ),
+            );
+            let serial = state.next_serial();
+            tablet_proximity(
+                state,
+                event.tool(),
+                tablet_desc,
+                location,
+                event.state() == ProximityState::In,
+                serial,
+                event.time_msec(),
+            );
+        }
+        InputEvent::TabletToolAxis { event } => {
+            let tablet_desc = TabletDescriptor::from(&event.device());
+            let physical = Point::<f64, Physical>::from((
+                event.x_transformed(state.output_physical_size.w),
+                event.y_transformed(state.output_physical_size.h),
+            ));
+            let location = clamp_to_output(
+                state,
+                physical_to_logical(
+                    physical,
+                    state.output_physical_size,
+                    state.output_transform,
+                    state.output_scale,
+                ),
+            );
+            let wheel = if event.wheel_has_changed() {
+                Some((event.wheel_delta(), event.wheel_delta_discrete()))
+            } else {
+                None
+            };
+            let serial = state.next_serial();
+            tablet_axis(
+                state,
+                event.tool(),
+                tablet_desc,
+                location,
+                TabletAxes {
+                    pressure: event.pressure_has_changed().then(|| event.pressure()),
+                    tilt: event.tilt_has_changed().then(|| event.tilt()),
+                    distance: event.distance_has_changed().then(|| event.distance()),
+                    rotation: event.rotation_has_changed().then(|| event.rotation()),
+                    slider: event.slider_has_changed().then(|| event.slider_position()),
+                    wheel,
+                },
+                serial,
+                event.time_msec(),
+            );
+        }
+        InputEvent::TabletToolTip { event } => {
+            let physical = Point::<f64, Physical>::from((
+                event.x_transformed(state.output_physical_size.w),
+                event.y_transformed(state.output_physical_size.h),
+            ));
+            let location = clamp_to_output(
+                state,
+                physical_to_logical(
+                    physical,
+                    state.output_physical_size,
+                    state.output_transform,
+                    state.output_scale,
+                ),
+            );
+            let serial = state.next_serial();
+            tablet_tip(
+                state,
+                event.tool(),
+                location,
+                event.tip_state() == InputTipState::Down,
+                serial,
+                event.time_msec(),
+            );
+        }
+        InputEvent::TabletToolButton { event } => {
+            // The libinput event carries the input crate's button
+            // state (its inherent method shadows Smithay's trait
+            // method); map it to Smithay's at the boundary.
+            let button_state = match event.button_state() {
+                InputButtonState::Pressed => ButtonState::Pressed,
+                InputButtonState::Released => ButtonState::Released,
+            };
+            let serial = state.next_serial();
+            tablet_button(
+                state,
+                event.tool(),
+                event.button(),
+                button_state,
+                serial,
+                event.time_msec(),
+            );
         }
         _ => {}
     }
