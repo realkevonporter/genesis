@@ -72,9 +72,9 @@ use smithay::{
 use crate::{
     diag, input, marker,
     render::{
-        adopted_elements, lock_surface_elements, popup_elements,
-        re_render_animated_windows, send_frames, send_presentation_feedback, splice_adopted,
-        wrap_animated_elements, NestedRenderElements,
+        adopted_elements, lock_surface_elements, popup_elements, re_render_animated_windows,
+        send_frames, send_presentation_feedback, splice_adopted, wrap_animated_elements,
+        NestedRenderElements,
     },
     rounded::{ensure_rounded_program, roundable_windows, rounded_element_for},
     runtime_bridge::BridgeServer,
@@ -148,8 +148,7 @@ fn collect_nested_elements(
     // Cloned: the collect takes `&mut state` and the output — the
     // clone keeps the two borrows disjoint.
     let output = state.output.clone();
-    elements =
-        re_render_animated_windows(state, renderer, elements, &output, scale);
+    elements = re_render_animated_windows(state, renderer, elements, &output, scale);
     // The nested backend has one output at (0, 0): the scene's
     // global coordinates ARE the output's local coordinates, so the
     // per-output translation in the shared collectors is the

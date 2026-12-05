@@ -1650,7 +1650,12 @@ where
     // its frame insertion — see `collect_drm_elements_gles`).
     let elements = collect_drm_scene(state, renderer, output)?;
     let output_scale = state.output_scale_for(output);
-    Ok(wrap_animated_elements(state, elements, output, output_scale))
+    Ok(wrap_animated_elements(
+        state,
+        elements,
+        output,
+        output_scale,
+    ))
 }
 
 /// The GLES path's scene: the concrete enum, with normal-state

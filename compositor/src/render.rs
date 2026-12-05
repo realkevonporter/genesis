@@ -14,9 +14,7 @@ use smithay::{
         element::{
             memory::MemoryRenderBufferRenderElement,
             surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
-            utils::{
-                CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
-            },
+            utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
             AsRenderElements, Element, Id, Kind, Wrap,
         },
         gles::GlesRenderer,
@@ -33,6 +31,7 @@ use smithay::{
 };
 
 use crate::{
+    animation::AnimatedTransform,
     cursor::{resolve_themed_cursor, CURSOR_SIZE},
     frame::{FrameElement, ShadowElement},
     menu::MenuElement,
@@ -271,7 +270,7 @@ pub fn wrap_animated_elements<E: WrapAnimated>(
         return elements;
     }
     let mut out = Vec::with_capacity(elements.len());
-    let mut current: Option<(Point<i32, Physical>, Scale<f64>, Point<i32, Physical>)> = None;
+    let mut current: Option<AnimatedTransform> = None;
     for element in elements {
         if let Some(transform) = by_id.get(element.id()) {
             let transform = *transform;
@@ -342,12 +341,8 @@ where
         };
         let render_loc = location - window.geometry().loc - output_geo.loc;
         let physical_loc = render_loc.to_physical_precise_round(Scale::from(scale));
-        let fresh: Vec<Wrap<WaylandSurfaceRenderElement<R>>> = window.render_elements(
-            renderer,
-            physical_loc,
-            Scale::from(scale),
-            frame.alpha,
-        );
+        let fresh: Vec<Wrap<WaylandSurfaceRenderElement<R>>> =
+            window.render_elements(renderer, physical_loc, Scale::from(scale), frame.alpha);
         if fresh.is_empty() {
             continue;
         }

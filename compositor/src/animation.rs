@@ -61,11 +61,7 @@ use smithay::{
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as ToplevelState,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Physical, Point, Rectangle, Scale, Size},
-    wayland::{
-        compositor::get_children,
-        seat::WaylandFocus,
-        shell::wlr_layer::Layer as WlrLayer,
-    },
+    wayland::{compositor::get_children, seat::WaylandFocus, shell::wlr_layer::Layer as WlrLayer},
 };
 
 use crate::{
@@ -97,6 +93,17 @@ pub const OPEN_START_SCALE: f32 = 0.96;
 
 /// A close's end scale (the window shrinks to 96% as it fades).
 pub const CLOSE_END_SCALE: f32 = 0.96;
+
+/// The render-time transform Pass B applies to one animated element:
+/// the rescale origin, the rescale factor, and the relocate offset.
+/// A named type so the signatures that carry it stay under clippy's
+/// `type_complexity` threshold.
+pub type AnimatedTransform = (Point<i32, Physical>, Scale<f64>, Point<i32, Physical>);
+
+/// What `expanded_geometry` peeks: the pending size the client will
+/// be configured to, and the target rect the geometry animation will
+/// run to. Either may be absent (no size change / no animation).
+pub type ExpandedGeometry = (Option<Size<i32, Logical>>, Option<Rectangle<i32, Logical>>);
 
 /// The animation kinds. The name is the marker + log spelling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -237,7 +244,11 @@ fn lerp_point(from: Point<i32, Logical>, to: Point<i32, Logical>, t: f64) -> Poi
     ))
 }
 
-fn lerp_rect(from: Rectangle<i32, Logical>, to: Rectangle<i32, Logical>, t: f64) -> Rectangle<i32, Logical> {
+fn lerp_rect(
+    from: Rectangle<i32, Logical>,
+    to: Rectangle<i32, Logical>,
+    t: f64,
+) -> Rectangle<i32, Logical> {
     Rectangle::new(
         lerp_point(from.loc, to.loc, t),
         Size::from((
@@ -248,10 +259,7 @@ fn lerp_rect(from: Rectangle<i32, Logical>, to: Rectangle<i32, Logical>, t: f64)
 }
 
 fn rect_center(rect: Rectangle<i32, Logical>) -> Point<i32, Logical> {
-    Point::from((
-        rect.loc.x + rect.size.w / 2,
-        rect.loc.y + rect.size.h / 2,
-    ))
+    Point::from((rect.loc.x + rect.size.w / 2, rect.loc.y + rect.size.h / 2))
 }
 
 /// The animation configuration the Shell drives through the
@@ -392,10 +400,7 @@ impl AnimationState {
     pub fn start(&mut self, anim: Animation) {
         let surface_id = anim.surface_id;
         if let Some(old) = self.animations.remove(&surface_id) {
-            marker!(
-                "ANIMATION CANCEL kind={} id={surface_id}",
-                old.kind.name()
-            );
+            marker!("ANIMATION CANCEL kind={} id={surface_id}", old.kind.name());
         }
         self.animations.insert(surface_id, anim);
     }
@@ -404,10 +409,7 @@ impl AnimationState {
     /// completion. No-op when none is in flight.
     pub fn cancel(&mut self, surface_id: u64) {
         if let Some(old) = self.animations.remove(&surface_id) {
-            marker!(
-                "ANIMATION CANCEL kind={} id={surface_id}",
-                old.kind.name()
-            );
+            marker!("ANIMATION CANCEL kind={} id={surface_id}", old.kind.name());
         }
     }
 }
@@ -577,10 +579,7 @@ impl GenesisState {
             "ANIMATION CONFIG enabled={} duration_ms={} curve={}",
             config.enabled,
             config.duration_ms,
-            config
-                .curve
-                .map(|curve| curve.name())
-                .unwrap_or("default")
+            config.curve.map(|curve| curve.name()).unwrap_or("default")
         );
         Ok(config)
     }
@@ -655,8 +654,10 @@ impl GenesisState {
                         {
                             return true;
                         }
-                        let location =
-                            self.space.element_location(&window).unwrap_or(Point::from((0, 0)));
+                        let location = self
+                            .space
+                            .element_location(&window)
+                            .unwrap_or(Point::from((0, 0)));
                         let rect = Rectangle::new(location, window.geometry().size);
                         let center = rect_center(rect);
                         let kind = AnimationKind::Close;
@@ -853,13 +854,10 @@ impl GenesisState {
         entering: bool,
         fullscreen_op: bool,
         target: &smithay::output::Output,
-    ) -> (Option<Size<i32, Logical>>, Option<Rectangle<i32, Logical>>) {
+    ) -> ExpandedGeometry {
         let work_area = self.work_area_for(target);
         let max_size = maximized_content_size(work_area.size);
-        let max_rect = Rectangle::new(
-            surface_location_for_frame_origin(work_area.loc),
-            max_size,
-        );
+        let max_rect = Rectangle::new(surface_location_for_frame_origin(work_area.loc), max_size);
         let output_size = self.output_logical_size(target);
         let output_origin = self
             .space
@@ -940,10 +938,7 @@ impl GenesisState {
             }
         }
         if let Some(geo) = dock {
-            Point::from((
-                geo.loc.x + geo.size.w / 2,
-                geo.loc.y + geo.size.h / 2,
-            ))
+            Point::from((geo.loc.x + geo.size.w / 2, geo.loc.y + geo.size.h / 2))
         } else {
             let location = self
                 .space
@@ -1038,7 +1033,7 @@ impl GenesisState {
         &self,
         output_geo: Rectangle<i32, Logical>,
         scale: f64,
-    ) -> HashMap<Id, (Point<i32, Physical>, Scale<f64>, Point<i32, Physical>)> {
+    ) -> HashMap<Id, AnimatedTransform> {
         let now = Instant::now();
         let mut out = HashMap::new();
         if self.is_locked() || self.overview.is_some() {
@@ -1058,10 +1053,8 @@ impl GenesisState {
                 continue;
             };
             let size = record.window.geometry().size;
-            let center = Point::<i32, Logical>::from((
-                location.x + size.w / 2,
-                location.y + size.h / 2,
-            ));
+            let center =
+                Point::<i32, Logical>::from((location.x + size.w / 2, location.y + size.h / 2));
             let to_physical = |p: Point<i32, Logical>| {
                 Point::<i32, Physical>::from((
                     ((p.x - output_geo.loc.x) as f64 * scale) as i32,
@@ -1203,10 +1196,7 @@ mod tests {
             long.duration_for(AnimationKind::Minimize),
             Duration::from_millis(2500)
         );
-        assert_eq!(
-            long.curve_for(AnimationKind::Open),
-            AnimationCurve::EaseOut
-        );
+        assert_eq!(long.curve_for(AnimationKind::Open), AnimationCurve::EaseOut);
         let forced = AnimationConfig {
             curve: Some(AnimationCurve::Linear),
             ..AnimationConfig::default()
