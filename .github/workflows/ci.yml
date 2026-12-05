@@ -169,13 +169,13 @@ jobs:
       # release, a second Tab advancing before the release, Esc
       # cancelling with no commit, one Cmd+Tab opening it in apps
       # mode, and F3 opening the overview (dimmed background, live
-      red thumbnail) with a click on a thumbnail picking its window
-      and F3 toggling it closed. No new dependencies: the check
-      builds its client from the installed wayland-protocols
-      package and the vendored crate copies, and drives the keys +
-      pointer with xdotool (Weston's binding modifier is moved to
-      Ctrl in the check so its own Super+Tab switcher does not
-      swallow the C6 Cmd+Tab trigger).
+      # red thumbnail) with a click on a thumbnail picking its window
+      # and F3 toggling it closed. No new dependencies: the check
+      # builds its client from the installed wayland-protocols
+      # package and the vendored crate copies, and drives the keys +
+      # pointer with xdotool (Weston's binding modifier is moved to
+      # Ctrl in the check so its own Super+Tab switcher does not
+      # swallow the C6 Cmd+Tab trigger).
       - name: Run the window policy check
         run: compositor/tests/window-policy-check.sh
 
