@@ -394,6 +394,16 @@ jobs:
             fonts-liberation
           compositor/tests/real-chromium-adoption-check.sh
 
+      # The dmabuf-feedback check (HDMI defect 1): runs the
+      # dmabuf-feedback unit tests — the intersection of all claimed
+      # devices' dmabuf formats (the feedback clients allocate
+      # against), the Linear-only fallback for an empty intersection,
+      # and the single-device identity. CI never runs `cargo test`
+      # otherwise, so this is the CI gate for the intersection logic;
+      # the nested checks above are the regression gate.
+      - name: Run the dmabuf feedback check
+        run: compositor/tests/dmabuf-feedback-check.sh
+
   format:
     runs-on: ubuntu-24.04
     steps:
