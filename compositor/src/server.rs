@@ -542,6 +542,13 @@ pub struct GenesisState {
     /// buffer cache.
     pub tiling: crate::tiling::TilingState,
 
+    // --- Phase C9: animations / transitions (see `animation.rs`).
+    /// The live animations + the Shell-driven animation config
+    /// (the `animation-config` bridge op). The clock advances in
+    /// `advance_animations`, called once per loop round by both
+    /// backends.
+    pub animations: crate::animation::AnimationState,
+
     /// A pending screen capture, recorded by the bridge `capture` op
     /// and resolved by the backend after the next render (see
     /// `capture.rs`). At most one is ever pending; a second request
@@ -1195,6 +1202,7 @@ impl GenesisState {
             overview_buffers: HashMap::new(),
             swipe_tracker: crate::overview::TouchSwipeTracker::default(),
             tiling: crate::tiling::TilingState::default(),
+            animations: crate::animation::AnimationState::default(),
             capture_request: None,
             capture_reply: None,
         }
@@ -1465,9 +1473,23 @@ impl GenesisState {
             .collect();
         for id in live_ids {
             self.refresh_metadata(id);
+            // C9: the record's size before this commit — a (0,0) →
+            // real transition is the window's first commit, and the
+            // Open animation starts there (not at `new_toplevel`:
+            // the window has no buffer yet there, so an animation
+            // started there would complete before the client commits
+            // and the window would pop in unanimated).
+            let was_empty = self
+                .registry
+                .get(id)
+                .map(|record| record.size == (0, 0))
+                .unwrap_or(false);
             if let Some(size) = self.registry.refresh_geometry(id) {
                 marker!("SURFACE COMMITTED id={id} size={}x{}", size.0, size.1);
                 self.needs_redraw = true;
+                if was_empty {
+                    self.start_open_animation(id);
+                }
             }
         }
 
@@ -1489,6 +1511,11 @@ impl GenesisState {
             if self.keyboard_focus_id == Some(id) {
                 focus_lost = true;
             }
+            // C9: a dead window's animation ends with it — a
+            // completion must never run into a removed record (the
+            // completion guards on the record, but cancelling here
+            // also stops the clock keeping `needs_redraw` set).
+            self.cancel_animation(id);
             if let Some(record) = self.registry.remove(id) {
                 self.space.unmap_elem(&record.window);
                 let reason = if close_requested {

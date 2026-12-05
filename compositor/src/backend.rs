@@ -52,7 +52,7 @@ use std::{
 use smithay::{
     backend::{
         renderer::{
-            element::{surface::WaylandSurfaceRenderElement, Element},
+            element::Element,
             gles::{GlesRenderer, GlesTexture},
             utils::draw_render_elements,
             Color32F, Frame, Renderer,
@@ -72,8 +72,9 @@ use smithay::{
 use crate::{
     diag, input, marker,
     render::{
-        adopted_elements, lock_surface_elements, popup_elements, send_frames,
-        send_presentation_feedback, splice_adopted, NestedRenderElements,
+        adopted_elements, lock_surface_elements, popup_elements,
+        re_render_animated_windows, send_frames, send_presentation_feedback, splice_adopted,
+        wrap_animated_elements, NestedRenderElements,
     },
     rounded::{ensure_rounded_program, roundable_windows, rounded_element_for},
     runtime_bridge::BridgeServer,
@@ -89,11 +90,11 @@ extern "C" fn on_signal(_signal: libc::c_int) {
 }
 
 /// The nested scene's element lists: the space / adopted elements
-/// and the popups above them (see `collect_nested_elements`).
-type NestedSceneElements = (
-    Vec<NestedRenderElements>,
-    Vec<WaylandSurfaceRenderElement<GlesRenderer>>,
-);
+/// and the popups above them (see `collect_nested_elements`). The
+/// popups are already converted to the scene enum (C9: an animating
+/// window's popups are wrapped with its transform in the collect —
+/// see `wrap_animated_elements` — so the callers draw them as-is).
+type NestedSceneElements = (Vec<NestedRenderElements>, Vec<NestedRenderElements>);
 
 /// Collect the nested scene's element list (the space's elements
 /// with each adoption's clipped Chromium elements spliced in, plus
@@ -141,6 +142,14 @@ fn collect_nested_elements(
             }
         })
         .collect();
+    // C9 Pass A: re-render transform-animating windows at their
+    // animated alpha, before the rounding swap (so the rounded root
+    // inherits the alpha — see `render::re_render_animated_windows`).
+    // Cloned: the collect takes `&mut state` and the output — the
+    // clone keeps the two borrows disjoint.
+    let output = state.output.clone();
+    elements =
+        re_render_animated_windows(state, renderer, elements, &output, scale);
     // The nested backend has one output at (0, 0): the scene's
     // global coordinates ARE the output's local coordinates, so the
     // per-output translation in the shared collectors is the
@@ -219,10 +228,21 @@ fn collect_nested_elements(
     // where the dragged window will land.
     elements =
         crate::tiling::insert_snap_preview_elements(state, renderer, elements, scale, output_geo);
-    // Cloned: `popup_elements` takes `&mut state` and the output —
-    // the clone keeps the two borrows disjoint.
-    let output = state.output.clone();
-    let popups = popup_elements(state, renderer, scale, &output);
+    // C9 Pass B: wrap transform-animating windows in
+    // Relocate<Rescale<...>> around their animated centers — last,
+    // after every insertion, so the menu / switcher / overview /
+    // snap preview stay untransformed.
+    elements = wrap_animated_elements(state, elements, &output, scale);
+    // The popups are converted to the scene enum here (C9: an
+    // animating window's popups are wrapped with its transform by
+    // the same pass, so the callers draw them as-is). The output
+    // clone above keeps the `&mut state` / `&output` borrows
+    // disjoint.
+    let popups: Vec<NestedRenderElements> = popup_elements(state, renderer, scale, &output)
+        .into_iter()
+        .map(NestedRenderElements::Surface)
+        .collect();
+    let popups = wrap_animated_elements(state, popups, &output, scale);
     Ok((elements, popups))
 }
 
@@ -265,10 +285,7 @@ fn run_capture(
         // Popups first: `draw_render_elements` draws the list in
         // reverse, so the first element is topmost — the same order
         // the presented frame draws (elements, then popups).
-        let mut combined: Vec<NestedRenderElements> = popups
-            .into_iter()
-            .map(NestedRenderElements::Surface)
-            .collect();
+        let mut combined: Vec<NestedRenderElements> = popups;
         combined.append(&mut elements);
         crate::capture::capture_offscreen::<GlesRenderer, GlesTexture, NestedRenderElements>(
             renderer, &combined, size,
@@ -297,10 +314,7 @@ fn run_screencopy(state: &mut GenesisState, backend: &mut WinitGraphicsBackend<G
         ensure_rounded_program(state, renderer);
         let (mut elements, popups) = collect_nested_elements(state, renderer)
             .map_err(|err| format!("screencopy failed: cannot collect scene: {err}"))?;
-        let mut combined: Vec<NestedRenderElements> = popups
-            .into_iter()
-            .map(NestedRenderElements::Surface)
-            .collect();
+        let mut combined: Vec<NestedRenderElements> = popups;
         combined.append(&mut elements);
         crate::screencopy::resolve_screencopy_for_output::<
             GlesRenderer,
@@ -608,6 +622,11 @@ pub fn run(
         state.reconcile_surfaces();
         state.prune_lock_surfaces();
         bridge.poll(&mut state);
+        // C9: advance the animation clock before the redraw check —
+        // progress is a pure function of wall-clock time, and while
+        // any animation is active `needs_redraw` stays set (see
+        // `advance_animations`).
+        state.advance_animations();
 
         // Idle: pump the notifier's timers and log DPMS transitions.
         // Nested mode owns no panel, so a transition is a no-op that

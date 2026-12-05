@@ -322,12 +322,15 @@ impl GenesisState {
         let Some(record) = self.registry.get(surface_id) else {
             return;
         };
-        record
-            .toplevel
-            .with_pending_state(|pending| pending.size = Some(content));
-        record.toplevel.send_configure();
-        self.space
-            .map_element(record.window.clone(), location, false);
+        let toplevel = record.toplevel.clone();
+        let window = record.window.clone();
+        // C9: a snap/tile/unsnap wins over any in-flight animation.
+        // The clones above drop the registry borrow first — the
+        // cancel needs `&mut self`.
+        self.cancel_animation(surface_id);
+        toplevel.with_pending_state(|pending| pending.size = Some(content));
+        toplevel.send_configure();
+        self.space.map_element(window, location, false);
         self.needs_redraw = true;
     }
 

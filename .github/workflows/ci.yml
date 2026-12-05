@@ -210,6 +210,22 @@ jobs:
       - name: Run the always-on-top check
         run: compositor/tests/always-on-top-check.sh
 
+      # The animation check (Phase C9): boots the same nested stack
+      # and proves the window transitions with a real Wayland client
+      # (window-ops-client.c, `holder-close` mode) — the
+      # `animation-config` echo + malformed cases, the Open blend
+      # mid-animation, minimize/unminimize to the dock probe,
+      # maximize/unmaximize with intermediate configure sizes,
+      # fullscreen/unfullscreen (the title bar is gone at the top
+      # after), the instant landing when disabled, and the deferred
+      # close (no CLOSE-RECEIVED mid-animation, the holder exits
+      # after the completion). No new dependencies: the check builds
+      # its client from the installed wayland-protocols package and
+      # the vendored crate copies, and reads pixels with a
+      # stdlib-only Python PNG parser.
+      - name: Run the animation check
+        run: compositor/tests/animation-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

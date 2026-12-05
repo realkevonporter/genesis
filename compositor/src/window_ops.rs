@@ -191,6 +191,8 @@ pub struct WindowStatus {
     /// Whether the window is always-on-top (Phase C8) — above
     /// normal toplevels, below Top layer surfaces.
     pub always_on_top: bool,
+    /// Whether the window has an animation in flight (Phase C9).
+    pub animating: bool,
     /// The snap zone the window is snapped to, if any (Phase C7) —
     /// absent when the window is floating (or maximized, which is
     /// reported as `maximized` instead).
@@ -266,6 +268,8 @@ impl GenesisState {
         // (the window keeps its new geometry; it is no longer
         // snapped).
         self.clear_snap(surface_id);
+        // C9: the direct move wins over any in-flight animation.
+        self.cancel_animation(surface_id);
         let size = window.geometry().size;
         let location = clamp_window_move(Point::from((x, y)), size, self.union_rect());
         self.space.map_element(window, location, false);
@@ -302,6 +306,8 @@ impl GenesisState {
         // C7: a resize leaves the snap rect — the snap record goes
         // (see `window_move`).
         self.clear_snap(surface_id);
+        // C9: the direct resize wins over any in-flight animation.
+        self.cancel_animation(surface_id);
         let Some(toplevel) = self
             .registry
             .get(surface_id)
@@ -405,6 +411,7 @@ impl GenesisState {
             activated,
             urgent: self.manager_is_urgent(surface_id),
             always_on_top: self.manager_is_always_on_top(surface_id),
+            animating: self.animations.is_animating(surface_id),
             snap: self
                 .tiling
                 .snaps
@@ -443,6 +450,9 @@ impl GenesisState {
             if self.keyboard_focus_id == Some(*id) {
                 focus_lost = true;
             }
+            // C9: a killed window's animation ends with it — a
+            // completion must never run into a removed record.
+            self.cancel_animation(*id);
             if let Some(record) = self.registry.remove(*id) {
                 self.space.unmap_elem(&record.window);
                 self.manager_drop_entry(*id);

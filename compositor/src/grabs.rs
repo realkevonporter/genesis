@@ -135,6 +135,11 @@ impl PointerGrab<GenesisState> for MoveGrab {
         let y = new_loc
             .y
             .clamp(union.loc.y, union.loc.y + union.size.h - MIN_VISIBLE_PX);
+        // C9: the drag wins over any in-flight animation (a no-op
+        // once the first motion has cancelled it).
+        if let Some(id) = self.id {
+            data.cancel_animation(id);
+        }
         data.space.map_element(self.window.clone(), (x, y), false);
         data.needs_redraw = true;
         // C7: the snap preview follows the pointer zone while

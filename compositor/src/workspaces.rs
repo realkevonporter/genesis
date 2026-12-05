@@ -243,6 +243,10 @@ impl GenesisState {
                         .manager_take_workspace_location(id)
                         .or_else(|| self.manager_saved_location(id))
                         .unwrap_or(Point::from((0, 0)));
+                    // C9: the remap wins over any in-flight
+                    // animation (a workspace switch is a scene
+                    // change, not a transition).
+                    self.cancel_animation(id);
                     self.space.map_element(window, location, false);
                 }
             } else if let Some(location) = self.space.element_location(&window) {

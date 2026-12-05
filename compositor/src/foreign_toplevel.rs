@@ -692,6 +692,52 @@ impl GenesisState {
             .and_then(|entry| entry.minimized_location.or(entry.saved_location))
     }
 
+    /// The saved restore rect (location + content size) for a
+    /// window that entered an expanded state, peeked — the takes
+    /// happen at the animation's completion or in the instant path
+    /// (see `animation.rs` `expanded_geometry`). `None` when
+    /// nothing was saved (the window never entered an expanded
+    /// state).
+    pub(crate) fn manager_saved_rect(&self, surface_id: u64) -> Option<Rectangle<i32, Logical>> {
+        let entry = self.foreign_toplevel_manager_state.entry(surface_id)?;
+        let location = entry.saved_location?;
+        let size = entry.saved_size?;
+        Some(Rectangle::new(location, size))
+    }
+
+    /// Consume the saved restore values (location + size) for a
+    /// window leaving its last expanded state. Called by a geometry
+    /// animation's completion — the instant path takes them at the
+    /// op instead (see `manager_set_maximized` /
+    /// `manager_set_fullscreen_on`).
+    pub(crate) fn manager_take_saved(&mut self, surface_id: u64) {
+        if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
+            entry.saved_location.take();
+            entry.saved_size.take();
+        }
+    }
+
+    /// Save a window's location + content size as its expanded-state
+    /// restore point (see `animation.rs` `save_expanded_state`).
+    /// A second save is a no-op — the first restore point wins, so
+    /// a re-maximize mid-unmaximize keeps the original windowed
+    /// geometry.
+    pub(crate) fn manager_save_expanded(
+        &mut self,
+        surface_id: u64,
+        location: Option<Point<i32, Logical>>,
+        size: Size<i32, Logical>,
+    ) {
+        if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
+            if entry.saved_location.is_none() {
+                entry.saved_location = location;
+            }
+            if entry.saved_size.is_none() {
+                entry.saved_size = Some(size);
+            }
+        }
+    }
+
     /// Save the location a toplevel is leaving the scene from for a
     /// workspace switch (Phase C6): `apply_workspace_visibility`
     /// records it before the unmap, and takes it back on the remap,
@@ -1287,7 +1333,11 @@ impl GenesisState {
     /// path (the client is asked to close; when it goes away the
     /// sync sends `closed`).
     pub fn manager_close(&mut self, surface_id: u64) {
-        let ok = self.close_surface(surface_id);
+        // C9: a mapped window with a buffer fades out first — the
+        // close event is deferred to the Close animation's
+        // completion. Otherwise the client is asked to close at
+        // once (see `close_window`).
+        let ok = self.close_window(surface_id);
         marker!("MANAGER CLOSE id={surface_id} ok={ok}");
     }
 
@@ -1329,10 +1379,26 @@ impl GenesisState {
             if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
                 entry.minimized_location = location;
             }
-            self.space.unmap_elem(&window);
+            // C9: the unmap is deferred to the Minimize animation's
+            // completion — the Shell sees minimized immediately
+            // (flag + configure + state echo above) and the window
+            // shrinks to the dock instead of vanishing. Focus moves
+            // now (the window is leaving, even though it is still
+            // visible): the topmost window EXCLUDING the minimizing
+            // one, because it is still mapped until the animation
+            // completes.
+            let animated = self.start_minimize_animation(surface_id);
+            if !animated {
+                self.space.unmap_elem(&window);
+            }
             if self.keyboard_focus_id == Some(surface_id) {
                 self.keyboard_focus_id = None;
-                let topmost = self.space.elements().next_back().cloned();
+                let topmost = self
+                    .space
+                    .elements()
+                    .rev()
+                    .find(|other| **other != window)
+                    .cloned();
                 self.set_keyboard_focus(topmost.as_ref());
             }
         } else {
@@ -1342,6 +1408,10 @@ impl GenesisState {
                 .and_then(|entry| entry.minimized_location.take());
             if let Some(location) = location {
                 self.space.map_element(window, location, false);
+                // C9: animate up from the dock (a no-op when
+                // animations are off — the map above is the whole
+                // restore then).
+                self.start_unminimize_animation(surface_id);
             }
         }
         self.send_manager_state(surface_id);
@@ -1391,40 +1461,51 @@ impl GenesisState {
             marker!("MANAGER MAXIMIZE id={surface_id} maximized={maximized} (unchanged)");
             return;
         }
+        // C9: the configure size + animation target (peeked, never
+        // taken — the saved values are consumed at the animation's
+        // completion, or by the instant path below). The state bit
+        // is set the same in both paths; only the configure + move
+        // differ (animated ticks vs instant).
+        let (pending_size, target) = self.expanded_geometry(surface_id, maximized, false, &output);
         toplevel.with_pending_state(|pending| {
             if maximized {
                 pending.states.set(ToplevelState::Maximized);
-                // Arming maximized underneath a fullscreen window
-                // must not shrink it: while Fullscreen is set the
-                // configure keeps the output size (no visible
-                // change); the work-area size applies once
-                // fullscreen exits (see manager_set_fullscreen).
-                // Otherwise the configure carries the CONTENT size:
-                // the work-area size minus the frame insets (G4).
-                pending.size = if pending.states.contains(ToplevelState::Fullscreen) {
-                    Some(self.output_logical_size(&output))
-                } else {
-                    Some(maximized_content_size(self.work_area_for(&output).size))
-                };
             } else {
                 pending.states.unset(ToplevelState::Maximized);
-                // G4: unmaximizing restores the content size saved
-                // on entry (see `move_for_expanded_state`) — the
-                // compositor owns restore sizes now, so a sizeless
-                // configure (which left the client at expanded
-                // geometry for the host to fix) is no longer
-                // correct. While fullscreen is still set the
-                // configure stays sizeless and the saved size is
-                // kept for the later fullscreen exit.
-                pending.size = if pending.states.contains(ToplevelState::Fullscreen) {
-                    None
-                } else {
-                    self.foreign_toplevel_manager_state
-                        .entry_mut(surface_id)
-                        .and_then(|entry| entry.saved_size.take())
-                };
             }
+            pending.size = pending_size;
         });
+        // Entering saves the restore point first (see
+        // `save_expanded_state`): the animated path needs it before
+        // the animation starts, and the instant path's
+        // `move_for_expanded_state` re-saves it as a no-op.
+        if maximized {
+            self.save_expanded_state(surface_id, &window);
+        }
+        // Animated: no configure is sent now — the client must not
+        // jump to the target size. The animation's ticks send the
+        // intermediate configures and its completion sends the
+        // final one + the move.
+        if let Some(target) = target {
+            let kind = if maximized {
+                crate::animation::AnimationKind::Maximize
+            } else {
+                crate::animation::AnimationKind::Unmaximize
+            };
+            if self.try_start_geometry_animation(kind, surface_id, target) {
+                self.send_manager_state(surface_id);
+                marker!("MANAGER MAXIMIZE id={surface_id} maximized={maximized}");
+                return;
+            }
+        }
+        // Instant path (today's behaviour): the restore size is
+        // consumed now — the animated path defers the take to the
+        // animation's completion.
+        if !maximized && !self.manager_is_fullscreen(surface_id) {
+            if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
+                entry.saved_size.take();
+            }
+        }
         toplevel.send_configure();
         self.move_for_expanded_state(surface_id, &window, maximized, false, &output);
         self.send_manager_state(surface_id);
@@ -1485,27 +1566,49 @@ impl GenesisState {
             marker!("MANAGER FULLSCREEN id={surface_id} fullscreen={fullscreen} (unchanged)");
             return;
         }
+        // C9: the configure size + animation target (peeked, never
+        // taken — see `manager_set_maximized`). The state bit is set
+        // the same in both paths; only the configure + move differ.
+        let (pending_size, target_rect) =
+            self.expanded_geometry(surface_id, fullscreen, true, &target);
         toplevel.with_pending_state(|pending| {
             if fullscreen {
                 pending.states.set(ToplevelState::Fullscreen);
-                pending.size = Some(self.output_logical_size(&target));
             } else {
                 pending.states.unset(ToplevelState::Fullscreen);
-                // Exiting fullscreen onto a still-maximized window
-                // must land maximized: the configure carries the
-                // maximized CONTENT size (a sizeless configure
-                // would leave the client at fullscreen geometry).
-                // A windowed exit restores the content size saved
-                // on entry (G4 — see `move_for_expanded_state`).
-                pending.size = if pending.states.contains(ToplevelState::Maximized) {
-                    Some(maximized_content_size(self.work_area_for(&target).size))
-                } else {
-                    self.foreign_toplevel_manager_state
-                        .entry_mut(surface_id)
-                        .and_then(|entry| entry.saved_size.take())
-                };
             }
+            pending.size = pending_size;
         });
+        // Entering saves the restore point first (see
+        // `manager_set_maximized`).
+        if fullscreen {
+            self.save_expanded_state(surface_id, &window);
+        }
+        // Animated: no configure is sent now (see
+        // `manager_set_maximized`).
+        if let Some(rect) = target_rect {
+            let kind = if fullscreen {
+                crate::animation::AnimationKind::Fullscreen
+            } else {
+                crate::animation::AnimationKind::Unfullscreen
+            };
+            if self.try_start_geometry_animation(kind, surface_id, rect) {
+                self.send_manager_state(surface_id);
+                marker!(
+                    "MANAGER FULLSCREEN id={surface_id} fullscreen={fullscreen} output={}",
+                    target.name()
+                );
+                return;
+            }
+        }
+        // Instant path (today's behaviour): the restore size is
+        // consumed now — the animated path defers the take to the
+        // animation's completion.
+        if !fullscreen && !self.manager_is_maximized(surface_id) {
+            if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
+                entry.saved_size.take();
+            }
+        }
         toplevel.send_configure();
         self.move_for_expanded_state(surface_id, &window, fullscreen, true, &target);
         self.send_manager_state(surface_id);
@@ -1592,25 +1695,11 @@ impl GenesisState {
         target: &smithay::output::Output,
     ) {
         if entering {
-            // C7: entering maximized / fullscreen leaves the snap
-            // rect — the snap record goes (the window keeps its
-            // expanded geometry; it is no longer snapped).
-            self.clear_snap(surface_id);
-            let location = self.space.element_location(window);
-            // G4: the content size is saved alongside the location,
-            // so the later unmaximize / unfullscreen can restore it
-            // as `pending.size` (see `manager_set_maximized`). The
-            // committed geometry is the size on screen — a configure
-            // the client has not acked yet must not overwrite it.
-            let size = window.geometry().size;
-            if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
-                if entry.saved_location.is_none() {
-                    entry.saved_location = location;
-                }
-                if entry.saved_size.is_none() {
-                    entry.saved_size = Some(size);
-                }
-            }
+            // The restore point (see `save_expanded_state`): the
+            // animated path already saved it at the op's start, so
+            // this is a no-op there — the `is_none` guards make a
+            // second save harmless.
+            self.save_expanded_state(surface_id, window);
             // Maximized fills the work area (below the top bar);
             // fullscreen covers the whole output (the top bar hides
             // with it). Arming maximized underneath a fullscreen

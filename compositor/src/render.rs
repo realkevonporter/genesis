@@ -7,19 +7,23 @@
 //! waiting for the next frame. Only the present step differs (winit
 //! window submit vs. DRM page-flip), so that stays in each backend.
 
+use std::{collections::HashSet, time::Instant};
+
 use smithay::{
     backend::renderer::{
         element::{
             memory::MemoryRenderBufferRenderElement,
             surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
-            utils::CropRenderElement,
-            Element, Id, Kind, Wrap,
+            utils::{
+                CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
+            },
+            AsRenderElements, Element, Id, Kind, Wrap,
         },
         gles::GlesRenderer,
         ImportAll, ImportDmaWl, ImportMem, ImportMemWl, Renderer,
     },
     desktop::{layer_map_for_output, PopupManager, Window},
-    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
     utils::{Logical, Physical, Point, Rectangle, Scale, Size},
     wayland::{
         compositor::{with_surface_tree_downward, SurfaceAttributes, TraversalAction},
@@ -62,6 +66,14 @@ smithay::backend::renderer::element::render_elements! {
     Memory=MemoryRenderBufferRenderElement<R>,
     /// A surface element clipped to its adoption rect (Stage 4).
     Cropped=CropRenderElement<WaylandSurfaceRenderElement<R>>,
+    /// A surface element wrapped for an in-flight animation (C9):
+    /// rescaled about the animated center, then relocated — see
+    /// `wrap_animated_elements`.
+    AnimSurface=RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
+    /// A wrapped surface element, animation-wrapped (C9).
+    AnimWrapped=RelocateRenderElement<RescaleRenderElement<Wrap<WaylandSurfaceRenderElement<R>>>>,
+    /// A clipped adopted element, animation-wrapped (C9).
+    AnimCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<R>>>>,
 }
 
 // The render-element type for the DRM backend's GLES path: the same
@@ -107,6 +119,263 @@ smithay::backend::renderer::element::render_elements! {
     /// constrained into its switcher cell or overview cell. See
     /// `overview::ThumbnailElement`.
     Thumbnail=crate::overview::ThumbnailElement,
+    /// A surface element wrapped for an in-flight animation (C9):
+    /// rescaled about the animated center, then relocated — see
+    /// `wrap_animated_elements`.
+    AnimSurface=RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
+    /// A wrapped surface element, animation-wrapped (C9).
+    AnimWrapped=RelocateRenderElement<RescaleRenderElement<Wrap<WaylandSurfaceRenderElement<GlesRenderer>>>>,
+    /// A clipped adopted element, animation-wrapped (C9).
+    AnimCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>,
+    /// A rounded root element, animation-wrapped (C9).
+    AnimRounded=RelocateRenderElement<RescaleRenderElement<RoundedCornersElement>>,
+    /// A frame element, animation-wrapped (C9).
+    AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement>>,
+    /// A shadow element, animation-wrapped (C9).
+    AnimShadow=RelocateRenderElement<RescaleRenderElement<ShadowElement>>,
+}
+
+/// Wrap one scene element for an in-flight animation (C9): rescale
+/// it about `origin` by `scale`, then relocate it by `offset` (see
+/// `wrap_animated_elements`). Implemented per scene enum because the
+/// wrappable leaf types differ — the Pixman scene never holds a
+/// rounded, frame, or shadow element. Non-wrappable elements (menu,
+/// switcher, overview, snap preview, cursor, memory cursor) are
+/// returned unchanged.
+pub trait WrapAnimated: Element {
+    fn wrap_animated(
+        self,
+        origin: Point<i32, Physical>,
+        scale: Scale<f64>,
+        offset: Point<i32, Physical>,
+    ) -> Self;
+    /// Whether this element is a frame or shadow: those ride with
+    /// their window's run even though they carry fresh buffer ids
+    /// (see `wrap_animated_elements`).
+    fn is_frame_or_shadow(&self) -> bool {
+        false
+    }
+}
+
+/// Rescale `element` about `origin` by `scale`, then relocate it by
+/// `offset` — the per-element half of Pass B (see
+/// `wrap_animated_elements`).
+fn wrap_leaf<E: Element>(
+    element: E,
+    origin: Point<i32, Physical>,
+    scale: Scale<f64>,
+    offset: Point<i32, Physical>,
+) -> RelocateRenderElement<RescaleRenderElement<E>> {
+    RelocateRenderElement::from_element(
+        RescaleRenderElement::from_element(element, origin, scale),
+        offset,
+        Relocate::Relative,
+    )
+}
+
+impl WrapAnimated for DrmGlesRenderElements {
+    fn wrap_animated(
+        self,
+        origin: Point<i32, Physical>,
+        scale: Scale<f64>,
+        offset: Point<i32, Physical>,
+    ) -> Self {
+        match self {
+            Self::Surface(el) => Self::AnimSurface(wrap_leaf(el, origin, scale, offset)),
+            Self::Wrapped(el) => Self::AnimWrapped(wrap_leaf(el, origin, scale, offset)),
+            Self::Cropped(el) => Self::AnimCropped(wrap_leaf(el, origin, scale, offset)),
+            Self::Rounded(el) => Self::AnimRounded(wrap_leaf(el, origin, scale, offset)),
+            Self::Frame(el) => Self::AnimFrame(wrap_leaf(el, origin, scale, offset)),
+            Self::Shadow(el) => Self::AnimShadow(wrap_leaf(el, origin, scale, offset)),
+            other => other,
+        }
+    }
+
+    fn is_frame_or_shadow(&self) -> bool {
+        matches!(self, Self::Frame(_) | Self::Shadow(_))
+    }
+}
+
+impl WrapAnimated for NestedRenderElements {
+    fn wrap_animated(
+        self,
+        origin: Point<i32, Physical>,
+        scale: Scale<f64>,
+        offset: Point<i32, Physical>,
+    ) -> Self {
+        match self {
+            Self::Surface(el) => Self::AnimSurface(wrap_leaf(el, origin, scale, offset)),
+            Self::Wrapped(el) => Self::AnimWrapped(wrap_leaf(el, origin, scale, offset)),
+            Self::Cropped(el) => Self::AnimCropped(wrap_leaf(el, origin, scale, offset)),
+            Self::Rounded(el) => Self::AnimRounded(wrap_leaf(el, origin, scale, offset)),
+            Self::Frame(el) => Self::AnimFrame(wrap_leaf(el, origin, scale, offset)),
+            Self::Shadow(el) => Self::AnimShadow(wrap_leaf(el, origin, scale, offset)),
+            other => other,
+        }
+    }
+
+    fn is_frame_or_shadow(&self) -> bool {
+        matches!(self, Self::Frame(_) | Self::Shadow(_))
+    }
+}
+
+impl<R: ImportAll + ImportMem + ImportMemWl + ImportDmaWl> WrapAnimated for DrmRenderElements<R>
+where
+    R::TextureId: Clone + 'static,
+{
+    fn wrap_animated(
+        self,
+        origin: Point<i32, Physical>,
+        scale: Scale<f64>,
+        offset: Point<i32, Physical>,
+    ) -> Self {
+        match self {
+            Self::Surface(el) => Self::AnimSurface(wrap_leaf(el, origin, scale, offset)),
+            Self::Wrapped(el) => Self::AnimWrapped(wrap_leaf(el, origin, scale, offset)),
+            Self::Cropped(el) => Self::AnimCropped(wrap_leaf(el, origin, scale, offset)),
+            other => other,
+        }
+    }
+}
+
+/// Pass B (C9): wrap every element belonging to a transform-animating
+/// window in `Relocate<Rescale<...>>` around its animated center, so
+/// the whole window — surface tree, adopted content, frame, shadow,
+/// and separately-collected popups — scales and slides as one. Runs
+/// last, after the menu / switcher / overview / snap insertions, so
+/// those stay untransformed.
+///
+/// A window's elements form one contiguous run in the scene list
+/// (the space's per-window run, the adopted splice directly before
+/// it, the frame and shadow directly after its root), so the pass
+/// walks the list once, tracking the current run's transform: an
+/// element whose id belongs to an animating window is wrapped and
+/// starts/continues its run; a frame or shadow directly after a
+/// wrapped element rides with that run (they carry fresh buffer
+/// ids, not the window's surface id); anything else passes through
+/// unwrapped and ends the run. Locked / overview: the transform
+/// map is empty (see `animated_transforms_for_output`) and the
+/// list passes through untouched.
+pub fn wrap_animated_elements<E: WrapAnimated>(
+    state: &GenesisState,
+    elements: Vec<E>,
+    output: &smithay::output::Output,
+    scale: f64,
+) -> Vec<E> {
+    let output_geo = state
+        .space
+        .output_geometry(output)
+        .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), state.output_size));
+    let by_id = state.animated_transforms_for_output(output_geo, scale);
+    if by_id.is_empty() {
+        return elements;
+    }
+    let mut out = Vec::with_capacity(elements.len());
+    let mut current: Option<(Point<i32, Physical>, Scale<f64>, Point<i32, Physical>)> = None;
+    for element in elements {
+        if let Some(transform) = by_id.get(element.id()) {
+            let transform = *transform;
+            current = Some(transform);
+            out.push(element.wrap_animated(transform.0, transform.1, transform.2));
+        } else if element.is_frame_or_shadow() {
+            match current {
+                Some(transform) => {
+                    out.push(element.wrap_animated(transform.0, transform.1, transform.2));
+                }
+                None => out.push(element),
+            }
+        } else {
+            current = None;
+            out.push(element);
+        }
+    }
+    out
+}
+
+/// Pass A (C9): for each window with a transform animation in
+/// flight, replace its space elements with a fresh render of its
+/// surface tree at the animated alpha. The fresh elements are
+/// `Wrap`ped, like the space's own, so the rounding swap that
+/// follows still matches the root (by id) and the rounded element
+/// inherits the animated alpha (`wrapped.alpha()`).
+///
+/// The replacement is by element id (`animated_element_ids`): the
+/// window's run is removed and the fresh list spliced at the run's
+/// start, so stacking order is preserved. The fresh render's
+/// location is the window's render location in the output's local
+/// space, in physical pixels — the same conversion the space uses
+/// (render location minus the output origin, scaled). A window
+/// that contributed no elements to this output's scene (off-output,
+/// or no buffer yet) is skipped: the fresh render would place
+/// elements the space filtered out. Locked / overview: the pass is
+/// a no-op (the lock scene and the overview replace the windows).
+/// Geometry animations do not re-render here — they render at full
+/// alpha and move by configure (`frame_for` is transform-only).
+pub fn re_render_animated_windows<E, R>(
+    state: &GenesisState,
+    renderer: &mut R,
+    elements: Vec<E>,
+    output: &smithay::output::Output,
+    scale: f64,
+) -> Vec<E>
+where
+    E: Element + From<Wrap<WaylandSurfaceRenderElement<R>>>,
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+{
+    if state.is_locked() || state.overview.is_some() {
+        return elements;
+    }
+    let now = Instant::now();
+    let output_geo = state
+        .space
+        .output_geometry(output)
+        .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), state.output_size));
+    let mut out = elements;
+    for record in state.registry.records() {
+        let Some(frame) = state.animations.frame_for(record.id, now) else {
+            continue;
+        };
+        let window = &record.window;
+        let Some(location) = state.space.element_location(window) else {
+            continue;
+        };
+        let render_loc = location - window.geometry().loc - output_geo.loc;
+        let physical_loc = render_loc.to_physical_precise_round(Scale::from(scale));
+        let fresh: Vec<Wrap<WaylandSurfaceRenderElement<R>>> = window.render_elements(
+            renderer,
+            physical_loc,
+            Scale::from(scale),
+            frame.alpha,
+        );
+        if fresh.is_empty() {
+            continue;
+        }
+        let ids: HashSet<Id> = state.animated_element_ids(record.id);
+        let taken = std::mem::take(&mut out);
+        let mut kept = Vec::with_capacity(taken.len());
+        let mut first: Option<usize> = None;
+        for element in taken {
+            if ids.contains(element.id()) {
+                if first.is_none() {
+                    first = Some(kept.len());
+                }
+            } else {
+                kept.push(element);
+            }
+        }
+        let Some(at) = first else {
+            // The window contributed no elements to this output's
+            // scene — nothing to replace (see above); restore the
+            // list untouched.
+            out = kept;
+            continue;
+        };
+        let fresh: Vec<E> = fresh.into_iter().map(E::from).collect();
+        kept.splice(at..at, fresh);
+        out = kept;
+    }
+    out
 }
 
 // The render-element type for the nested (winit) backend: the scene's
@@ -160,6 +429,20 @@ smithay::backend::renderer::element::render_elements! {
     /// constrained into its switcher cell or overview cell. See
     /// `overview::ThumbnailElement`.
     Thumbnail=crate::overview::ThumbnailElement,
+    /// A surface element wrapped for an in-flight animation (C9):
+    /// rescaled about the animated center, then relocated — see
+    /// `wrap_animated_elements`.
+    AnimSurface=RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>,
+    /// A wrapped surface element, animation-wrapped (C9).
+    AnimWrapped=RelocateRenderElement<RescaleRenderElement<Wrap<WaylandSurfaceRenderElement<GlesRenderer>>>>,
+    /// A clipped adopted element, animation-wrapped (C9).
+    AnimCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>,
+    /// A rounded root element, animation-wrapped (C9).
+    AnimRounded=RelocateRenderElement<RescaleRenderElement<RoundedCornersElement>>,
+    /// A frame element, animation-wrapped (C9).
+    AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement>>,
+    /// A shadow element, animation-wrapped (C9).
+    AnimShadow=RelocateRenderElement<RescaleRenderElement<ShadowElement>>,
 }
 
 /// The clipped render elements for every live adoption, one entry per
@@ -259,7 +542,10 @@ where
             &chromium,
             physical_location,
             scale,
-            1.0,
+            // C9: the adopted content fades with its Browser window
+            // (the Browser's own tree is re-rendered at the same
+            // alpha by Pass A — the two halves of one window).
+            state.animated_alpha_for(adoption.browser_surface_id),
             Kind::Unspecified,
         );
         let cropped: Vec<CropRenderElement<WaylandSurfaceRenderElement<R>>> = elements
@@ -455,11 +741,19 @@ where
         let Some(wl_surface) = window.wl_surface() else {
             continue;
         };
+        // C9: a popup follows its parent window's animation (same
+        // alpha — the popup is part of the window).
+        let alpha = state
+            .registry
+            .by_object_id(&wl_surface.id())
+            .map(|record| state.animated_alpha_for(record.id))
+            .unwrap_or(1.0);
         collect_popups(
             renderer,
             &wl_surface,
             window_location - origin,
             scale,
+            alpha,
             &mut elements,
         );
     }
@@ -488,7 +782,16 @@ where
         if !clip.overlaps(output_geo) {
             continue;
         }
-        collect_popups(renderer, &chromium, location - origin, scale, &mut elements);
+        // C9: the adopted popups fade with the Browser window, like
+        // the adopted content itself (see `adopted_elements`).
+        collect_popups(
+            renderer,
+            &chromium,
+            location - origin,
+            scale,
+            state.animated_alpha_for(adoption.browser_surface_id),
+            &mut elements,
+        );
     }
     // Popups whose parent is a layer surface (dock menus, panel
     // popups): the layer's arranged geometry is its location. The
@@ -505,6 +808,9 @@ where
                 layer.wl_surface(),
                 geometry.loc - origin,
                 scale,
+                // Layer popups never animate (the shell is not a
+                // toplevel window).
+                1.0,
                 &mut elements,
             );
         }
@@ -513,12 +819,14 @@ where
 }
 
 /// The popup elements for one parent surface at `location` (global
-/// compositor space).
+/// compositor space). `alpha` is the parent window's animated alpha
+/// (C9) — 1.0 for layer popups, which never animate.
 fn collect_popups<R: Renderer + ImportAll>(
     renderer: &mut R,
     parent: &WlSurface,
     location: Point<i32, Logical>,
     scale: f64,
+    alpha: f32,
     elements: &mut Vec<WaylandSurfaceRenderElement<R>>,
 ) where
     R::TextureId: Clone + 'static,
@@ -530,7 +838,7 @@ fn collect_popups<R: Renderer + ImportAll>(
             popup.wl_surface(),
             Point::<i32, Physical>::from((location.x, location.y)),
             scale,
-            1.0,
+            alpha,
             smithay::backend::renderer::element::Kind::Unspecified,
         ));
     }
