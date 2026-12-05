@@ -36,7 +36,12 @@
 //!   against the claimed set; a `Changed` event alone does not name
 //!   the connector, so the re-probe is the source of truth. A newly
 //!   appearing DRM device arrives as `UdevEvent::Added` and is
-//!   claimed the same way as at startup.
+//!   claimed the same way as at startup. A device skipped at startup
+//!   (or on `Added`) for having no connected connector is retained
+//!   by id and path (`SkippedDevices`); a later `Changed` claims it
+//!   when a cable is plugged in — the after-boot plug-in case, where
+//!   the device never entered the claimed set and the event would
+//!   otherwise be dropped as "not claimed".
 //! * Mode setting is the mirror mode at startup (P2): the common
 //!   mode (§3(d) of the HDMI scope) — the highest size every claimed
 //!   connector supports, preferring the external display's preferred
@@ -463,6 +468,47 @@ impl DrmOutput {
     }
 }
 
+/// DRM devices skipped because they had no connected connector
+/// with a mode — present at startup (or appearing on `Added`)
+/// with nothing plugged in. The kernel device id is the key: a
+/// udev `Changed` event carries only the id, not the node path, so
+/// the path must be retained here for the claim on plug-in. A
+/// device is either claimed (`DrmBackend::devices`) or skipped,
+/// never both: claiming takes the entry out, and a `Removed`
+/// event forgets it, so a stale path is never claimed for a reused
+/// id. The bookkeeping is pure (no DRM calls) and unit-tested
+/// below; the claim itself goes through `claim_new_device`, which
+/// is DRM-coupled and not unit-testable.
+#[derive(Default)]
+struct SkippedDevices {
+    entries: Vec<(libc::dev_t, PathBuf)>,
+}
+
+impl SkippedDevices {
+    /// Remember a skipped device. Replaces any earlier entry for
+    /// the same id — a re-skip means the newer path wins.
+    fn retain(&mut self, dev_id: libc::dev_t, path: PathBuf) {
+        if let Some(entry) = self.entries.iter_mut().find(|(id, _)| *id == dev_id) {
+            entry.1 = path;
+        } else {
+            self.entries.push((dev_id, path));
+        }
+    }
+
+    /// Take the retained entry for `dev_id`, if any — the caller
+    /// claims the device. `None` when it was never skipped.
+    fn take(&mut self, dev_id: libc::dev_t) -> Option<PathBuf> {
+        let position = self.entries.iter().position(|(id, _)| *id == dev_id)?;
+        Some(self.entries.remove(position).1)
+    }
+
+    /// Drop the retained entry for `dev_id` (device removed).
+    /// A no-op when it was never skipped.
+    fn forget(&mut self, dev_id: libc::dev_t) {
+        self.entries.retain(|(id, _)| *id != dev_id);
+    }
+}
+
 /// The standalone backend's mutable state, held in the loop data.
 struct DrmBackend {
     /// The libseat session: opens devices, owns the VT. Never read
@@ -475,6 +521,12 @@ struct DrmBackend {
     /// never runs without at least one device and one output, and
     /// losing the primary output stops the loop (see `run_standalone`).
     devices: Vec<DrmDeviceState>,
+    /// Devices skipped at startup (or on `Added`) for having no
+    /// connected connector with a mode, by kernel device id — see
+    /// `SkippedDevices`. A later udev `Changed` claims them when a
+    /// cable is plugged in (after-boot plug-in); a `Removed`
+    /// forgets them.
+    skipped_devices: SkippedDevices,
     /// True while the session is paused (VT switched away): rendering
     /// is skipped until activation.
     paused: bool,
@@ -2059,7 +2111,9 @@ fn release_output(
 /// Claim a newly appearing DRM device (udev `Added`): open it, and if
 /// it has connected connectors, build its device state (GBM +
 /// renderer) and claim its outputs. A device with no connected
-/// connector is logged and ignored. The notifier is recorded for the
+/// connector is logged and retained in `skipped_devices` (by id and
+/// path) so a later `Changed` can claim it when a cable is plugged
+/// in (after-boot plug-in). The notifier is recorded for the
 /// per-round drain (`pending_notifiers`). `mirror_size` is the
 /// primary output's mode size (P2): a connector on the new device
 /// joins the mirror at that size when it supports it, else its
@@ -2072,6 +2126,7 @@ fn claim_new_device(
     state: &mut GenesisState,
     dh: &DisplayHandle,
     pending_notifiers: &mut Vec<libc::dev_t>,
+    skipped_devices: &mut SkippedDevices,
     device_id: libc::dev_t,
     path: &Path,
     scale: i32,
@@ -2102,6 +2157,10 @@ fn claim_new_device(
             "new DRM device {} has no connected connector; ignoring",
             path.display()
         );
+        // Retained (not dropped): a cable plugged in later raises
+        // `Changed`, and the handler claims the device from this
+        // list (after-boot plug-in).
+        skipped_devices.retain(device_id, path.to_path_buf());
         return;
     }
     // Join rules (P2 mirror / P3 extend): mirror joins at the
@@ -2599,11 +2658,14 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
 
     // 3. Open every DRM device and enumerate its connected
     // connectors. A device that fails to open, or yields no
-    // connected connector with a mode, is logged and skipped — it
-    // may still gain one on hotplug (see the udev `Added` handler).
-    // Each entry keeps its notifier until its calloop source is
-    // inserted (step 9).
+    // connected connector with a mode, is logged and skipped — a
+    // device with no connector is retained by id and path
+    // (`skipped_devices`), so a later udev `Changed` can claim it
+    // when a cable is plugged in (after-boot plug-in). Each entry
+    // keeps its notifier until its calloop source is inserted
+    // (step 9).
     let mut opened: Vec<OpenedDevice> = Vec::new();
+    let mut skipped_devices = SkippedDevices::default();
     let mut last_error = String::new();
     for (dev_id, path) in &devices {
         let (device, device_fd, notifier) = match open_drm_device(&mut session, path) {
@@ -2635,6 +2697,10 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     "DRM device {} has no connected connector with a mode; skipping",
                     path.display()
                 );
+                // Retained (not dropped): a cable plugged in later
+                // raises `Changed`, and the handler claims the
+                // device from this list (after-boot plug-in).
+                skipped_devices.retain(*dev_id, path.clone());
                 last_error = "no connected connector with a mode".to_string();
             }
             Err(err) => {
@@ -2979,6 +3045,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     &mut data.state,
                     &dh,
                     &mut data.pending_notifiers,
+                    &mut data.drm.skipped_devices,
                     device_id,
                     &path,
                     scale,
@@ -2999,7 +3066,37 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                 // Computed before the mutable device borrow below.
                 let mirror_size = data.drm.mirror_mode_size();
                 let Some(device_state) = data.drm.device_mut(device_id) else {
-                    diag!("DRM device changed: id {device_id} (not claimed)");
+                    // Never claimed: the device was skipped at
+                    // startup (or on `Added`) for having no
+                    // connected connector — a cable may have been
+                    // plugged in since. Claim it like a newly
+                    // appearing device instead of dropping the
+                    // event (the after-boot HDMI plug-in case: the
+                    // card exists at boot with nothing connected,
+                    // so it never entered the claimed set).
+                    if let Some(path) = data.drm.skipped_devices.take(device_id) {
+                        diag!(
+                            "DRM device changed: id {device_id} (was skipped); claiming {}",
+                            path.display()
+                        );
+                        claim_new_device(
+                            &mut data.drm.session,
+                            &mut data.drm.devices,
+                            &mut data.state,
+                            &dh,
+                            &mut data.pending_notifiers,
+                            &mut data.drm.skipped_devices,
+                            device_id,
+                            &path,
+                            scale,
+                            rotate,
+                            no_gles,
+                            &mut data.next_output_number,
+                            mirror_size,
+                        );
+                    } else {
+                        diag!("DRM device changed: id {device_id} (not claimed)");
+                    }
                     return;
                 };
                 let primary_lost = reprobe_device(
@@ -3025,6 +3122,10 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     .iter()
                     .position(|device| device.dev_id == device_id)
                 else {
+                    // It may have been skipped (never claimed) —
+                    // forget it so a later `Changed` for a reused
+                    // id cannot claim the stale path.
+                    data.drm.skipped_devices.forget(device_id);
                     diag!("unclaimed DRM device removed: id {device_id}");
                     return;
                 };
@@ -3126,6 +3227,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         drm: DrmBackend {
             session,
             devices,
+            skipped_devices,
             paused: false,
         },
         clients: Vec::new(),
@@ -3483,5 +3585,65 @@ mod tests {
             Some(mode(1920, 1080, 75, false))
         );
         assert_eq!(mirror_mode_for_size(&modes, (1280, 720)), None);
+    }
+
+    /// The after-boot plug-in bookkeeping (pure part): a skipped
+    /// device is retained by id and path, and claiming takes it out
+    /// — the `Changed` handler's lookup. The claim itself
+    /// (`claim_new_device`: open + pick + modeset) is DRM-coupled
+    /// and not unit-testable; the real proof is GF65 + a real HDMI
+    /// display.
+    #[test]
+    fn skipped_devices_take_returns_the_path_and_forgets_it() {
+        let mut skipped = SkippedDevices::default();
+        skipped.retain(1, PathBuf::from("/dev/dri/card1"));
+        assert_eq!(skipped.take(1), Some(PathBuf::from("/dev/dri/card1")));
+        // Claiming takes the entry out: a second `Changed` for the
+        // same id finds nothing to claim (the device is in the
+        // claimed set by then).
+        assert_eq!(skipped.take(1), None);
+    }
+
+    #[test]
+    fn skipped_devices_take_returns_none_for_an_unknown_id() {
+        let mut skipped = SkippedDevices::default();
+        skipped.retain(1, PathBuf::from("/dev/dri/card1"));
+        assert_eq!(skipped.take(2), None);
+        // The unknown lookup leaves the retained entry alone.
+        assert_eq!(skipped.take(1), Some(PathBuf::from("/dev/dri/card1")));
+    }
+
+    #[test]
+    fn skipped_devices_retain_replaces_the_path_for_the_same_id() {
+        let mut skipped = SkippedDevices::default();
+        skipped.retain(1, PathBuf::from("/dev/dri/card1"));
+        skipped.retain(1, PathBuf::from("/dev/dri/card0"));
+        assert_eq!(skipped.take(1), Some(PathBuf::from("/dev/dri/card0")));
+    }
+
+    #[test]
+    fn skipped_devices_forget_drops_the_entry_and_is_a_no_op_when_absent() {
+        let mut skipped = SkippedDevices::default();
+        skipped.retain(1, PathBuf::from("/dev/dri/card1"));
+        skipped.retain(2, PathBuf::from("/dev/dri/card2"));
+        // A `Removed` for one id forgets only that entry.
+        skipped.forget(1);
+        assert_eq!(skipped.take(1), None);
+        assert_eq!(skipped.take(2), Some(PathBuf::from("/dev/dri/card2")));
+        // Forgetting an id that was never skipped is a no-op.
+        skipped.forget(9);
+        assert_eq!(skipped.take(9), None);
+    }
+
+    #[test]
+    fn skipped_devices_holds_several_ids_independently() {
+        let mut skipped = SkippedDevices::default();
+        skipped.retain(1, PathBuf::from("/dev/dri/card1"));
+        skipped.retain(2, PathBuf::from("/dev/dri/card2"));
+        skipped.retain(3, PathBuf::from("/dev/dri/card3"));
+        assert_eq!(skipped.take(2), Some(PathBuf::from("/dev/dri/card2")));
+        assert_eq!(skipped.take(1), Some(PathBuf::from("/dev/dri/card1")));
+        assert_eq!(skipped.take(3), Some(PathBuf::from("/dev/dri/card3")));
+        assert_eq!(skipped.take(1), None);
     }
 }
