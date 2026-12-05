@@ -34,6 +34,7 @@ use smithay::{
         touch::TouchHandle,
         Seat, SeatHandler, SeatState,
     },
+    output::Output,
     reexports::wayland_server::{
         backend::{ClientData, ClientId, DisconnectReason},
         delegate_dispatch, delegate_global_dispatch,
@@ -70,9 +71,27 @@ use smithay::{
     },
 };
 
-use wayland_protocols_wlr::foreign_toplevel::v1::server::{
-    zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
-    zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
+use wayland_protocols::ext::{
+    image_capture_source::v1::server::{
+        ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+        ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+    },
+    image_copy_capture::v1::server::{
+        ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1,
+        ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
+        ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
+        ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+    },
+};
+use wayland_protocols_wlr::{
+    foreign_toplevel::v1::server::{
+        zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
+        zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
+    },
+    screencopy::v1::server::{
+        zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+    },
 };
 
 use crate::{
@@ -87,6 +106,7 @@ use crate::{
     menu::{CachedMenuBuffer, MenuStore, OpenMenu},
     output as output_mod,
     runtime_bridge::{self, SessionId},
+    screencopy::ScreencopyState,
     session_lock::SessionLock,
     surface_registry::SurfaceRegistry,
     text::{FrameText, MenuText, FONT_NAME, MENU_FONT_NAME},
@@ -178,6 +198,11 @@ pub struct GenesisState {
     /// `output_manager_state` above.
     pub foreign_toplevel_list_state: ForeignToplevelListState,
     pub foreign_toplevel_manager_state: ForeignToplevelManagerState,
+    /// Screencopy (`wlr-screencopy` + `ext-image-copy-capture`, Phase
+    /// C1 — see `screencopy.rs`): the three globals + all live
+    /// frames/sessions. Created at startup; retained so the globals
+    /// stay advertised.
+    pub screencopy_state: crate::screencopy::ScreencopyState,
     /// Clipboard (`wl_data_device`, see `clipboard.rs`): the
     /// `wl_data_device_manager` global + per-seat selection state.
     /// Created at startup; retained so the global stays advertised.
@@ -540,6 +565,9 @@ impl GenesisState {
         let removed_geo = self.space.output_geometry(output);
         let removed = self.outputs.remove(position);
         self.space.unmap_output(&removed);
+        // Phase C1: a removed output stops its screencopy sessions
+        // and fails their frames, so no session hangs on a dead output.
+        self.screencopy_state.output_removed(&removed);
         if let Some(removed_geo) = removed_geo {
             self.migrate_windows_from_output(removed_geo);
         }
@@ -826,6 +854,9 @@ impl GenesisState {
         // `foreign_toplevel.rs`).
         let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&dh);
         let foreign_toplevel_manager_state = ForeignToplevelManagerState::new(&dh);
+        // Phase C1: the screencopy globals (`wlr-screencopy` +
+        // `ext-image-copy-capture` + the output source manager).
+        let screencopy_state = crate::screencopy::ScreencopyState::new(&dh);
         // Clipboard: the `wl_data_device_manager` global (see
         // `clipboard.rs`). Data-control (`zwlr_`/`ext-`) is
         // deliberately not advertised: no clipboard-manager client
@@ -919,6 +950,7 @@ impl GenesisState {
             cursor_shape_state,
             foreign_toplevel_list_state,
             foreign_toplevel_manager_state,
+            screencopy_state,
             data_device_state,
             session_lock_state,
             session_lock: SessionLock::default(),
@@ -1270,6 +1302,10 @@ impl GenesisState {
         // echo title/app_id/state changes, and close entries for
         // toplevels that went away (see `foreign_toplevel.rs`).
         self.sync_foreign_toplevels();
+        // Phase C1: send the cursor sessions their `enter` / `leave`
+        // / `position` / `hotspot` events for this loop's pointer
+        // location (see `screencopy.rs`).
+        crate::screencopy::ScreencopyState::sync_cursor_sessions(self);
     }
 
     /// Refresh a record's app id / title from the toplevel state. Emits a
@@ -1854,6 +1890,20 @@ delegate_foreign_toplevel_list!(GenesisState);
 delegate_global_dispatch!(GenesisState: [ZwlrForeignToplevelManagerV1: ForeignToplevelManagerGlobalData] => ForeignToplevelManagerState);
 delegate_dispatch!(GenesisState: [ZwlrForeignToplevelManagerV1: ()] => ForeignToplevelManagerState);
 delegate_dispatch!(GenesisState: [ZwlrForeignToplevelHandleV1: u64] => ForeignToplevelManagerState);
+// Phase C1: screencopy (`wlr-screencopy` + `ext-image-copy-capture`
+// + the output source manager). The `ext` source's data is the
+// target `Output` it was created from.
+delegate_global_dispatch!(GenesisState: [ZwlrScreencopyManagerV1: ()] => ScreencopyState);
+delegate_dispatch!(GenesisState: [ZwlrScreencopyManagerV1: ()] => ScreencopyState);
+delegate_dispatch!(GenesisState: [ZwlrScreencopyFrameV1: u64] => ScreencopyState);
+delegate_global_dispatch!(GenesisState: [ExtImageCopyCaptureManagerV1: ()] => ScreencopyState);
+delegate_dispatch!(GenesisState: [ExtImageCopyCaptureManagerV1: ()] => ScreencopyState);
+delegate_dispatch!(GenesisState: [ExtImageCopyCaptureSessionV1: u64] => ScreencopyState);
+delegate_dispatch!(GenesisState: [ExtImageCopyCaptureFrameV1: u64] => ScreencopyState);
+delegate_dispatch!(GenesisState: [ExtImageCopyCaptureCursorSessionV1: u64] => ScreencopyState);
+delegate_global_dispatch!(GenesisState: [ExtOutputImageCaptureSourceManagerV1: ()] => ScreencopyState);
+delegate_dispatch!(GenesisState: [ExtOutputImageCaptureSourceManagerV1: ()] => ScreencopyState);
+delegate_dispatch!(GenesisState: [ExtImageCaptureSourceV1: Output] => ScreencopyState);
 
 delegate_compositor!(GenesisState);
 delegate_shm!(GenesisState);

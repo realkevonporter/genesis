@@ -69,6 +69,7 @@ mod output;
 mod render;
 mod rounded;
 mod runtime_bridge;
+mod screencopy;
 mod server;
 mod session_lock;
 mod surface_registry;

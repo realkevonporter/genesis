@@ -77,6 +77,16 @@ serde_json = "1"
 # lockfile as a transitive dependency (0.3.12); listed directly with
 # the `server` feature only — Genesis is the server side here.
 wayland-protocols-wlr = { version = "0.3", features = ["server"] }
+# `ext-image-copy-capture-v1` + `ext-image-capture-source-v1` (Phase
+# C1): the screencopy successor protocols. Smithay 0.7.0 ships no
+# screencopy module at all (see `capture.rs`), so Genesis implements
+# both protocols from the maintained generated types in
+# `wayland-protocols` (staging). Already in the lockfile as a
+# transitive dependency (0.32.13); listed directly with `server` +
+# `staging` — the `ext::image_copy_capture` / `ext::image_capture_source`
+# modules are gated on the `staging` feature. Genesis is the server
+# side here.
+wayland-protocols = { version = "0.32", features = ["server", "staging"] }
 # PNG encoding for the bridge `capture` op (see `capture.rs`): the
 # `png` crate encodes the read-back RGBA buffer as `latest.png`.
 # Pure Rust, no system library; already fetched from crates.io.

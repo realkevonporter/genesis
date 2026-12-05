@@ -256,6 +256,46 @@ fn run_capture(
     crate::capture::resolve_capture(state, request, outcome);
 }
 
+/// Serve pending screencopy frames on the nested backend: render
+/// the scene into an offscreen target and resolve each frame
+/// (pixels written, `ready` sent). The nested backend has one
+/// output (the window); the cursor is not in its scene (the parent
+/// compositor draws it), so `overlay_cursor` is a no-op here — the
+/// captured frame never contains the cursor. A no-op when nothing
+/// is pending (no bind, no render).
+fn run_screencopy(state: &mut GenesisState, backend: &mut WinitGraphicsBackend<GlesRenderer>) {
+    if !state.screencopy_state.has_pending_frames() {
+        return;
+    }
+    let size = backend.window_size();
+    let output = state.output.clone();
+    let result = (|| -> Result<(), String> {
+        let (renderer, _window_target) = backend
+            .bind()
+            .map_err(|err| format!("screencopy failed: cannot bind window: {err:?}"))?;
+        ensure_rounded_program(state, renderer);
+        let (mut elements, popups) = collect_nested_elements(state, renderer)
+            .map_err(|err| format!("screencopy failed: cannot collect scene: {err}"))?;
+        let mut combined: Vec<NestedRenderElements> = popups
+            .into_iter()
+            .map(NestedRenderElements::Surface)
+            .collect();
+        combined.append(&mut elements);
+        crate::screencopy::resolve_screencopy_for_output::<
+            GlesRenderer,
+            GlesTexture,
+            NestedRenderElements,
+        >(state, renderer, &output, combined, size);
+        Ok(())
+    })();
+    if let Err(err) = result {
+        // The scene could not be collected or bound: fail every
+        // pending frame, mirroring the bridge capture's failure.
+        crate::screencopy::fail_pending_screencopy(state);
+        marker!("SCREENCOPY FAILED reason={err}");
+    }
+}
+
 /// Present one frame: render the scene into the winit window, send frame
 /// callbacks, and submit.
 ///
@@ -278,6 +318,10 @@ fn render(
     if let Some(request) = state.capture_request.take() {
         run_capture(state, backend, request);
     }
+    // Phase C1: serve pending screencopy frames after the presented
+    // frame, even when the frame itself failed (the offscreen render
+    // is independent of the window render).
+    run_screencopy(state, backend);
     // A frame was just presented: if a lock was requested and its
     // confirmation is still pending, the cleared frame it waited for
     // is now on screen, so the lock may be confirmed (see
