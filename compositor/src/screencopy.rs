@@ -927,6 +927,7 @@ impl ScreencopyState {
     /// other bit is a protocol error (`InvalidOption`, fatal).
     fn create_ext_session(
         state: &mut GenesisState,
+        client: &Client,
         data_init: &mut DataInit<'_, GenesisState>,
         session: New<ExtImageCopyCaptureSessionV1>,
         source: &ExtImageCaptureSourceV1,
@@ -969,6 +970,14 @@ impl ScreencopyState {
             frame_id: None,
             cursor: false,
         });
+        // Phase C16: a recorded `ext` session is a remote capture
+        // (a stopped session below is not recorded and is not one).
+        state.remote_note_capture(
+            client,
+            resource.id().protocol_id(),
+            "ext_image_copy_capture_session_v1",
+        );
+        state.remote_set_kill_target(client, crate::remote::KillTarget::Capture(resource.clone()));
         Self::send_ext_constraints(&resource, width, height);
         marker!("SCREENCOPY EXT SESSION id={id} size={width}x{height}");
     }
@@ -1295,7 +1304,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, u64, GenesisState> for ScreencopyState {
 impl Dispatch<ExtImageCopyCaptureManagerV1, (), GenesisState> for ScreencopyState {
     fn request(
         state: &mut GenesisState,
-        _client: &Client,
+        client: &Client,
         _resource: &ExtImageCopyCaptureManagerV1,
         request: ext_image_copy_capture_manager_v1::Request,
         _data: &(),
@@ -1308,7 +1317,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, (), GenesisState> for ScreencopyStat
                 source,
                 options,
             } => {
-                Self::create_ext_session(state, data_init, session, &source, options);
+                Self::create_ext_session(state, client, data_init, session, &source, options);
             }
             ext_image_copy_capture_manager_v1::Request::CreatePointerCursorSession {
                 session,
@@ -1394,7 +1403,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, u64, GenesisState> for ScreencopySta
 
     fn destroyed(
         state: &mut GenesisState,
-        _client: smithay::reexports::wayland_server::backend::ClientId,
+        client: smithay::reexports::wayland_server::backend::ClientId,
         _resource: &ExtImageCopyCaptureSessionV1,
         data: &u64,
     ) {
@@ -1405,6 +1414,14 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, u64, GenesisState> for ScreencopySta
             .iter()
             .find(|session| session.id == id)
             .and_then(|session| session.frame_id);
+        // Phase C16: only a recorded session was a remote capture
+        // — a stopped session (never recorded) releases nothing,
+        // so a client holding other sessions is not miscounted.
+        let was_recorded = state
+            .screencopy_state
+            .ext_sessions
+            .iter()
+            .any(|session| session.id == id);
         state
             .screencopy_state
             .ext_sessions
@@ -1414,6 +1431,9 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, u64, GenesisState> for ScreencopySta
                 .screencopy_state
                 .ext_frames
                 .retain(|frame| frame.id != frame_id);
+        }
+        if was_recorded {
+            state.remote_release_capture(client);
         }
     }
 }
@@ -1462,7 +1482,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64, GenesisState> for ScreencopyState
 impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64, GenesisState> for ScreencopyState {
     fn request(
         state: &mut GenesisState,
-        _client: &Client,
+        client: &Client,
         resource: &ExtImageCopyCaptureCursorSessionV1,
         request: ext_image_copy_capture_cursor_session_v1::Request,
         data: &u64,
@@ -1506,6 +1526,17 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64, GenesisState> for Screenc
                     frame_id: None,
                     cursor: true,
                 });
+                // Phase C16: a cursor capture session is a remote
+                // capture too (it captures the cursor image alone).
+                state.remote_note_capture(
+                    client,
+                    capture.id().protocol_id(),
+                    "ext_image_copy_capture_session_v1",
+                );
+                state.remote_set_kill_target(
+                    client,
+                    crate::remote::KillTarget::Capture(capture.clone()),
+                );
                 Self::send_ext_constraints(&capture, width, height);
                 if let Some(cursor_session) = state
                     .screencopy_state
@@ -1525,7 +1556,7 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64, GenesisState> for Screenc
 
     fn destroyed(
         state: &mut GenesisState,
-        _client: smithay::reexports::wayland_server::backend::ClientId,
+        client: smithay::reexports::wayland_server::backend::ClientId,
         _resource: &ExtImageCopyCaptureCursorSessionV1,
         data: &u64,
     ) {
@@ -1541,6 +1572,15 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64, GenesisState> for Screenc
             .cursor_sessions
             .retain(|session| session.id != id);
         if let Some(capture_id) = capture_id {
+            // Phase C16: the capture session is removed here too
+            // (see the session `destroyed` above) — release the
+            // remote capture only if it was still recorded, so a
+            // capture destroyed first is not released twice.
+            let capture_was_recorded = state
+                .screencopy_state
+                .ext_sessions
+                .iter()
+                .any(|session| session.id == capture_id);
             let frame_id = state
                 .screencopy_state
                 .ext_sessions
@@ -1556,6 +1596,9 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64, GenesisState> for Screenc
                     .screencopy_state
                     .ext_frames
                     .retain(|frame| frame.id != frame_id);
+            }
+            if capture_was_recorded {
+                state.remote_release_capture(client);
             }
         }
     }

@@ -290,6 +290,8 @@ struct BridgeRequest {
     /// The suspend reason, for `power-suspend` only (free text;
     /// defaults to `"bridge"`).
     reason: Option<String>,
+    /// The remote session id, for `remote-revoke` only.
+    remote_session: Option<u64>,
 }
 
 /// One output in a `display-status` reply.
@@ -407,6 +409,11 @@ struct BridgeResponse {
     /// lid, policy, phase, counts, DPMS.
     #[serde(skip_serializing_if = "Option::is_none")]
     power: Option<crate::power::PowerStateJson>,
+    /// The remote sessions, for the `remote-state` /
+    /// `remote-revoke` ops only (Phase C16): the live sessions
+    /// with their kinds + counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote: Option<crate::remote::RemoteStateJson>,
 }
 
 /// The animation config, for `animation-config` replies (C9): the
@@ -445,6 +452,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -472,6 +480,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -499,6 +508,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -526,6 +536,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -564,6 +575,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -597,6 +609,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -626,6 +639,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -655,6 +669,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -684,6 +699,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -720,6 +736,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -747,6 +764,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -774,6 +792,7 @@ impl BridgeResponse {
             tablets: Some(tablets),
             accessibility: None,
             power: None,
+            remote: None,
         }
     }
 
@@ -801,6 +820,7 @@ impl BridgeResponse {
             tablets: None,
             accessibility: Some(state),
             power: None,
+            remote: None,
         }
     }
 
@@ -828,6 +848,35 @@ impl BridgeResponse {
             tablets: None,
             accessibility: None,
             power: Some(state),
+            remote: None,
+        }
+    }
+
+    fn remote_ok(op: &str, state: crate::remote::RemoteStateJson) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: None,
+            workspaces: None,
+            current: None,
+            pid: None,
+            animation: None,
+            summoned: None,
+            tablets: None,
+            accessibility: None,
+            power: None,
+            remote: Some(state),
         }
     }
 }
@@ -2098,6 +2147,26 @@ fn handle_bridge_request(
                 "lid-simulate",
                 crate::power::power_json(state),
             ))
+        }
+        // Remote desktop (Phase C16, see `remote.rs`):
+        // `{"v": 1, "op": "remote-state"}` lists the live
+        // sessions; `remote-revoke` (`"remote_session": n`)
+        // disconnects the client holding that session.
+        "remote-state" => Some(BridgeResponse::remote_ok(
+            "remote-state",
+            crate::remote::remote_json(state),
+        )),
+        "remote-revoke" => {
+            let Some(session) = request.remote_session else {
+                return Some(BridgeResponse::err("remote-revoke", "malformed request"));
+            };
+            match state.remote_revoke(session) {
+                Ok(()) => Some(BridgeResponse::remote_ok(
+                    "remote-revoke",
+                    crate::remote::remote_json(state),
+                )),
+                Err(error) => Some(BridgeResponse::err("remote-revoke", &error)),
+            }
         }
         _ => Some(BridgeResponse::err(&request.op, "unknown op")),
     }

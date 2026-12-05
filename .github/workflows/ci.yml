@@ -333,6 +333,20 @@ jobs:
       - name: Run the suspend check
         run: compositor/tests/suspend-check.sh
 
+      # The remote-desktop check (C16): boots the same nested stack
+      # and proves the remote-desktop wiring — the virtual pointer
+      # manager is advertised at v2 and creates a pointer, an ext
+      # capture session shows the live screen, injected motion /
+      # click / key / scroll reach the focused app, a wlr one-shot
+      # capture creates no session, a disconnect releases a held
+      # button and ends the session, and remote-revoke disconnects
+      # the client (a malformed revoke is refused). No new
+      # dependencies: the check builds its clients from the
+      # already-installed wayland-protocols package and the vendored
+      # crate copies.
+      - name: Run the remote desktop check
+        run: compositor/tests/remote-desktop-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

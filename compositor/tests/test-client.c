@@ -1108,8 +1108,10 @@ static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time,
     (void)data;
     (void)pointer;
     (void)time;
-    (void)axis;
-    (void)value;
+    /* Phase C16: log the axis, so the remote-desktop check can prove
+     * a virtual pointer's scroll frame reaches the app. Motion stays
+     * unlogged (the sweep would flood the log). */
+    log_line("PTR AXIS axis=%u value=%f", axis, wl_fixed_to_double(value));
 }
 
 static void pointer_frame(void *data, struct wl_pointer *pointer)
@@ -1123,6 +1125,35 @@ static void pointer_frame(void *data, struct wl_pointer *pointer)
      * Without this, the first pointer motion would kill the client. */
 }
 
+/* Phase C16: the scroll frame also carries axis_source (opcode 6),
+ * axis_stop (opcode 7) and axis_discrete (opcode 8) — all three
+ * handlers MUST exist, or the first scroll kills the client the same
+ * way a missing frame handler would (the abort takes the whole M1
+ * window down with it, and every later pointer case fails on the
+ * missing surface). */
+static void pointer_axis_source(void *data, struct wl_pointer *pointer, uint32_t axis_source)
+{
+    (void)data;
+    (void)pointer;
+    log_line("PTR AXIS SOURCE source=%u", axis_source);
+}
+
+static void pointer_axis_stop(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis)
+{
+    (void)data;
+    (void)pointer;
+    (void)time;
+    log_line("PTR AXIS STOP axis=%u", axis);
+}
+
+static void pointer_axis_discrete(void *data, struct wl_pointer *pointer, uint32_t axis,
+                                  int32_t discrete)
+{
+    (void)data;
+    (void)pointer;
+    log_line("PTR AXIS DISCRETE axis=%u discrete=%d", axis, discrete);
+}
+
 static const struct wl_pointer_listener pointer_listener = {
     .enter = pointer_enter,
     .leave = pointer_leave,
@@ -1130,6 +1161,9 @@ static const struct wl_pointer_listener pointer_listener = {
     .button = pointer_button,
     .axis = pointer_axis,
     .frame = pointer_frame,
+    .axis_source = pointer_axis_source,
+    .axis_stop = pointer_axis_stop,
+    .axis_discrete = pointer_axis_discrete,
 };
 
 /* --- keyboard --- */

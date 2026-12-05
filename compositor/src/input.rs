@@ -110,10 +110,10 @@
 use smithay::{
     backend::{
         input::{
-            AbsolutePositionEvent, Axis, AxisRelativeDirection, ButtonState, Event, InputBackend,
-            InputEvent, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
-            PointerMotionEvent, ProximityState, TabletToolDescriptor, TabletToolEvent,
-            TabletToolProximityEvent, TouchEvent, TouchSlot,
+            AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Event,
+            InputBackend, InputEvent, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent,
+            PointerButtonEvent, PointerMotionEvent, ProximityState, TabletToolDescriptor,
+            TabletToolEvent, TabletToolProximityEvent, TouchEvent, TouchSlot,
         },
         libinput::LibinputInputBackend,
         winit::WinitInput,
@@ -1057,8 +1057,45 @@ fn axis_amounts<B: InputBackend>(event: &impl PointerAxisEvent<B>) -> (f64, f64)
     (amount(Axis::Horizontal), amount(Axis::Vertical))
 }
 
-/// Route a pointer axis (scroll) event to the surface under the pointer.
-pub fn pointer_axis(state: &mut GenesisState, horizontal: f64, vertical: f64, time: u32) {
+/// One scroll frame, as accumulated from a virtual pointer's axis
+/// requests between two `frame` requests (C16) — or as built by
+/// `pointer_axis` from a backend event. The v120 steps carry the
+/// discrete wheel notches; `stop` ends a finger scroll.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VirtualAxisFrame {
+    pub horizontal: Option<f64>,
+    pub horizontal_v120: Option<i32>,
+    pub vertical: Option<f64>,
+    pub vertical_v120: Option<i32>,
+    pub source: Option<AxisSource>,
+    pub horizontal_stop: bool,
+    pub vertical_stop: bool,
+    pub time: u32,
+}
+
+impl VirtualAxisFrame {
+    /// A frame carrying a single axis value pair, as the backends
+    /// send (source unknown, no v120 steps, no stop).
+    pub fn simple(horizontal: f64, vertical: f64, time: u32) -> Self {
+        Self {
+            horizontal: Some(horizontal),
+            horizontal_v120: None,
+            vertical: Some(vertical),
+            vertical_v120: None,
+            source: None,
+            horizontal_stop: false,
+            vertical_stop: false,
+            time,
+        }
+    }
+}
+
+/// Route a pointer axis (scroll) frame to the surface under the
+/// pointer. The virtual-pointer path (C16) calls this with the
+/// frame accumulated since the last `frame` request; the backends
+/// go through `pointer_axis`, which builds the same shape. A frame
+/// with no non-zero axis and no stop injects nothing.
+pub fn pointer_axis_full(state: &mut GenesisState, frame: VirtualAxisFrame) {
     state.note_input_activity();
     // Phase C6: while the switcher or overview is open, scroll
     // never reaches a client (modal — the wheel would scroll the
@@ -1066,22 +1103,50 @@ pub fn pointer_axis(state: &mut GenesisState, horizontal: f64, vertical: f64, ti
     if state.switcher.is_some() || state.overview.is_some() {
         return;
     }
+    let has_value =
+        frame.horizontal.is_some_and(|v| v != 0.0) || frame.vertical.is_some_and(|v| v != 0.0);
+    if !has_value && !frame.horizontal_stop && !frame.vertical_stop {
+        return;
+    }
+    if let Some(value) = frame.horizontal {
+        if value != 0.0 {
+            marker!("AXIS HORIZONTAL value={}", value);
+        }
+    }
+    if let Some(value) = frame.vertical {
+        if value != 0.0 {
+            marker!("AXIS VERTICAL value={}", value);
+        }
+    }
     let pointer = state.pointer.clone();
     pointer.axis(
         state,
         AxisFrame {
-            source: None,
+            source: frame.source,
             relative_direction: (
                 AxisRelativeDirection::Identical,
                 AxisRelativeDirection::Identical,
             ),
-            time,
-            axis: (horizontal, vertical),
-            v120: None,
-            stop: (false, false),
+            time: frame.time,
+            axis: (
+                frame.horizontal.unwrap_or(0.0),
+                frame.vertical.unwrap_or(0.0),
+            ),
+            v120: match (frame.horizontal_v120, frame.vertical_v120) {
+                (Some(h), Some(v)) => Some((h, v)),
+                (Some(h), None) => Some((h, 0)),
+                (None, Some(v)) => Some((0, v)),
+                (None, None) => None,
+            },
+            stop: (frame.horizontal_stop, frame.vertical_stop),
         },
     );
     pointer.frame(state);
+}
+
+/// Route a pointer axis (scroll) event to the surface under the pointer.
+pub fn pointer_axis(state: &mut GenesisState, horizontal: f64, vertical: f64, time: u32) {
+    pointer_axis_full(state, VirtualAxisFrame::simple(horizontal, vertical, time));
 }
 
 /// What the C14 accessibility filter does with a sticky-tracked
