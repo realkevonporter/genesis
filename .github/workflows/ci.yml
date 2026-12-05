@@ -179,6 +179,20 @@ jobs:
       - name: Run the window policy check
         run: compositor/tests/window-policy-check.sh
 
+      # The tiling check (Phase C7): boots the same nested stack
+      # and proves snap + tiling — a drag to the left edge previews
+      # ("SNAP PREVIEW zone=left") and snaps to the left half on
+      # release, a drag to the top-left corner snaps to the quarter,
+      # dragging a snapped window away un-snaps it to its pre-snap
+      # geometry, the bridge `window-snap` / `window-unsnap` ops
+      # (halves, quarters, top maximizes, the malformed-request /
+      # unknown-window / maximized refusals), and `window-tile`
+      # arranging three windows two-over-one while skipping a
+      # minimized one. No new dependencies: the check reuses the
+      # window-ops client and drives the pointer with xdotool.
+      - name: Run the tiling check
+        run: compositor/tests/tiling-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

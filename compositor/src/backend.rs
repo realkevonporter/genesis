@@ -215,6 +215,10 @@ fn collect_nested_elements(
     // it does not float above their popups.
     elements =
         crate::overview::insert_overview_elements(state, renderer, elements, scale, output_geo);
+    // C7: the snap preview, at the very front (topmost) — it shows
+    // where the dragged window will land.
+    elements =
+        crate::tiling::insert_snap_preview_elements(state, renderer, elements, scale, output_geo);
     // Cloned: `popup_elements` takes `&mut state` and the output —
     // the clone keeps the two borrows disjoint.
     let output = state.output.clone();

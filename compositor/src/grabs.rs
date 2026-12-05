@@ -66,10 +66,23 @@ fn window_alive(data: &GenesisState, window: &Window) -> bool {
 
 /// Interactive move: the window follows the pointer from its grab
 /// start, clamped so at least `MIN_VISIBLE_PX` stays on the output.
+/// The grab's `motion` also tracks the snap zone for the preview,
+/// and its `button` (release) snaps the window when the pointer is
+/// in a zone (Phase C7 — see `tiling.rs`).
 pub struct MoveGrab {
     window: Window,
     start_data: GrabStartData<GenesisState>,
     start_window_location: Point<i32, Logical>,
+    /// The dragged window's registry id, when it has one — the
+    /// release snap needs it (a `Window` alone has no id).
+    id: Option<u64>,
+    /// The window's geometry at grab start (surface location +
+    /// content size) — the restore point for a snap at the end of
+    /// this drag. When the drag started on a snapped window, this is
+    /// the pre-snap rect the un-snap restored to (see
+    /// `start_move_grab`); otherwise it is the geometry at grab
+    /// start.
+    start_geometry: Rectangle<i32, Logical>,
 }
 
 impl MoveGrab {
@@ -77,11 +90,15 @@ impl MoveGrab {
         window: Window,
         start_data: GrabStartData<GenesisState>,
         start_window_location: Point<i32, Logical>,
+        start_geometry: Rectangle<i32, Logical>,
+        id: Option<u64>,
     ) -> Self {
         Self {
             window,
             start_data,
             start_window_location,
+            start_geometry,
+            id,
         }
     }
 }
@@ -120,6 +137,52 @@ impl PointerGrab<GenesisState> for MoveGrab {
             .clamp(union.loc.y, union.loc.y + union.size.h - MIN_VISIBLE_PX);
         data.space.map_element(self.window.clone(), (x, y), false);
         data.needs_redraw = true;
+        // C7: the snap preview follows the pointer zone while
+        // dragging. Maximized / fullscreen windows cannot snap
+        // (`window_snap` refuses them), so no preview shows for
+        // them. The zone is the pointer's, not the window's — the
+        // pointer is what reaches the edge.
+        let output = data.output_for_point(event.location.to_i32_round());
+        let output_geo = data
+            .space
+            .output_geometry(&output)
+            .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), data.output_size));
+        let zone =
+            crate::tiling::snap_zone_for_point(event.location.to_i32_round(), output_geo, union);
+        let expanded = self
+            .id
+            .map(|id| data.manager_is_maximized(id) || data.manager_is_fullscreen(id))
+            .unwrap_or(false);
+        let next = if expanded {
+            None
+        } else {
+            zone.map(|zone| {
+                let work_area = data.work_area_for(&output);
+                crate::tiling::SnapPreview {
+                    zone,
+                    rect: crate::tiling::snap_frame_rect(zone, work_area),
+                }
+            })
+        };
+        if data.tiling.preview != next {
+            match next {
+                Some(preview) => {
+                    marker!(
+                        "SNAP PREVIEW zone={} rect={}x{}+{},{}",
+                        preview.zone.as_str(),
+                        preview.rect.size.w,
+                        preview.rect.size.h,
+                        preview.rect.loc.x,
+                        preview.rect.loc.y
+                    );
+                }
+                None => {
+                    marker!("SNAP PREVIEW CLEAR");
+                }
+            }
+            data.tiling.preview = next;
+            data.needs_redraw = true;
+        }
     }
 
     fn relative_motion(
@@ -140,6 +203,17 @@ impl PointerGrab<GenesisState> for MoveGrab {
     ) {
         handle.button(data, event);
         if event.button == BTN_LEFT && event.state == ButtonState::Released {
+            // C7: release in a snap zone snaps the window to the
+            // preview zone — the restore point is the geometry at
+            // grab start, so a re-snap restores to where the window
+            // was before the drag. Otherwise the window stays where
+            // the drag left it.
+            if let Some(preview) = data.tiling.preview.take() {
+                if let Some(id) = self.id {
+                    let _ =
+                        data.window_snap_with_restore(id, preview.zone, Some(self.start_geometry));
+                }
+            }
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }
@@ -237,7 +311,15 @@ impl PointerGrab<GenesisState> for MoveGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut GenesisState) {}
+    fn unset(&mut self, data: &mut GenesisState) {
+        // C7: a grab ending any other way (the window died, the grab
+        // was cancelled) drops the preview without snapping. After a
+        // release the button handler already took it, so this is a
+        // no-op there.
+        if data.tiling.preview.take().is_some() {
+            marker!("SNAP PREVIEW CLEAR");
+        }
+    }
 }
 
 /// Interactive resize: the window's size follows the pointer from
@@ -498,15 +580,53 @@ pub fn grab_start_data(
 /// focus. Used by `xdg_shell.rs` `move_request` and by `input.rs`
 /// frame title-bar presses.
 pub fn start_move_grab(data: &mut GenesisState, window: Window, serial: smithay::utils::Serial) {
-    let Some(start_location) = data.space.element_location(&window) else {
+    let Some(_start_location) = data.space.element_location(&window) else {
         return;
+    };
+    // C7: dragging a snapped window away un-snaps it first — the
+    // window restores to its pre-snap geometry, and the drag
+    // proceeds from there. The pre-snap rect is also the drag's
+    // restore point, so a re-snap at the end of this drag restores
+    // to where the window was before the drag, not to where the drag
+    // left it.
+    let id = data
+        .registry
+        .records()
+        .iter()
+        .find(|record| record.window == window)
+        .map(|record| record.id);
+    let pre_snap = id.and_then(|id| data.snap_record(id).map(|record| record.pre_snap));
+    if let Some(id) = id {
+        let _ = data.window_unsnap(id);
+    }
+    let start_window_location = data
+        .space
+        .element_location(&window)
+        .unwrap_or(Point::from((0, 0)));
+    let start_geometry = match pre_snap {
+        Some(rect) => rect,
+        None => {
+            // The current size, pending-aware (see
+            // `window_current_size` in `tiling.rs`): the committed
+            // geometry lags a configure the client has not acked yet.
+            let size = id
+                .and_then(|id| data.window_current_size(id))
+                .unwrap_or_else(|| window.geometry().size);
+            Rectangle::new(start_window_location, size)
+        }
     };
     let pointer = data.pointer.clone();
     let start_data = grab_start_data(&pointer);
     marker!("MOVE GRAB START window={:?}", window);
     pointer.set_grab(
         data,
-        MoveGrab::new(window, start_data, start_location),
+        MoveGrab::new(
+            window,
+            start_data,
+            start_window_location,
+            start_geometry,
+            id,
+        ),
         serial,
         Focus::Keep,
     );
@@ -525,6 +645,17 @@ pub fn start_resize_grab(
     let Some(start_location) = data.space.element_location(&window) else {
         return;
     };
+    // C7: a resize leaves the snap rect — the snap record goes (the
+    // window keeps its current geometry; it is no longer snapped).
+    if let Some(id) = data
+        .registry
+        .records()
+        .iter()
+        .find(|record| record.window == window)
+        .map(|record| record.id)
+    {
+        data.clear_snap(id);
+    }
     let pointer = data.pointer.clone();
     let start_data = grab_start_data(&pointer);
     marker!("RESIZE GRAB START window={:?} edges={:?}", window, edges);

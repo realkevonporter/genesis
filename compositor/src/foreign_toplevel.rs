@@ -1518,6 +1518,10 @@ impl GenesisState {
         target: &smithay::output::Output,
     ) {
         if entering {
+            // C7: entering maximized / fullscreen leaves the snap
+            // rect — the snap record goes (the window keeps its
+            // expanded geometry; it is no longer snapped).
+            self.clear_snap(surface_id);
             let location = self.space.element_location(window);
             // G4: the content size is saved alongside the location,
             // so the later unmaximize / unfullscreen can restore it

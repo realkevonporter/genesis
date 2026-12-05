@@ -241,6 +241,10 @@ struct BridgeRequest {
     surface_id: Option<u64>,
     /// Fullscreen on / off, for `window-fullscreen` only.
     fullscreen: Option<bool>,
+    /// The snap direction, for `window-snap` only (`"left"` /
+    /// `"right"` / `"top"` / `"bottom"` / `"top-left"` /
+    /// `"top-right"` / `"bottom-left"` / `"bottom-right"`).
+    direction: Option<String>,
     /// The display mode, for `display-mode` only (`"mirror"` /
     /// `"extend"`).
     mode: Option<String>,
@@ -337,6 +341,11 @@ struct BridgeResponse {
     /// op, or the observed state for `window-status`.
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<crate::window_ops::WindowStatus>,
+    /// The tiled windows' states, for `window-tile` only (see
+    /// `window_ops::WindowStatus`): the resulting states of the
+    /// windows the tile arranged, in workspace order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    windows: Option<Vec<crate::window_ops::WindowStatus>>,
     /// The workspace list, for the `workspace-*` ops only (see
     /// `workspaces::WorkspaceList`): the resulting state after the
     /// op, or the observed state for `workspace-list`.
@@ -367,6 +376,7 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            windows: None,
             workspaces: None,
             current: None,
             pid: None,
@@ -388,6 +398,7 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            windows: None,
             workspaces: None,
             current: None,
             pid: None,
@@ -409,6 +420,7 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            windows: None,
             workspaces: None,
             current: None,
             pid: None,
@@ -430,6 +442,7 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            windows: None,
             workspaces: None,
             current: None,
             pid: None,
@@ -462,6 +475,7 @@ impl BridgeResponse {
             side: side.map(|s| s.to_string()),
             outputs,
             window: None,
+            windows: None,
             workspaces: None,
             current: None,
             pid: None,
@@ -489,6 +503,31 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: Some(status),
+            windows: None,
+            workspaces: None,
+            current: None,
+            pid: None,
+        }
+    }
+
+    /// The `window-tile` reply: the tiled windows' resulting states
+    /// (see `window_ops::WindowStatus`), in workspace order.
+    fn windows_ok(op: &str, windows: Vec<crate::window_ops::WindowStatus>) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: Some(windows),
             workspaces: None,
             current: None,
             pid: None,
@@ -512,6 +551,7 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            windows: None,
             workspaces: Some(list.clone()),
             current: Some(list.current),
             pid: None,
@@ -535,6 +575,7 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            windows: None,
             workspaces: None,
             current: None,
             pid,
@@ -923,7 +964,8 @@ impl BridgeServer {
 /// refused too (fail-closed). Phase C5 adds the programmatic window
 /// ops `window-move` / `window-resize` / `window-minimize` /
 /// `window-maximize` / `window-restore` / `window-fullscreen` /
-/// `window-status` (see `window_ops.rs`) and the supervisor-only
+/// `window-status` / `window-snap` / `window-unsnap` /
+/// `window-tile` (see `window_ops.rs` / `tiling.rs`) and the supervisor-only
 /// `force-kill`, gated exactly like `supervisor-unlock`. Stage 4 adds `adopt` / `move` / `resize` /
 /// `release` (see `adoption.rs` for the semantics and the exact error
 /// strings). Screen capture adds `capture` (see `capture.rs`): it
@@ -1240,7 +1282,8 @@ fn handle_bridge_request(
         // Programmatic window ops (Phase C5, see `window_ops.rs`):
         // `window-move` / `window-resize` / `window-minimize` /
         // `window-maximize` / `window-restore` / `window-fullscreen`
-        // / `window-status`. A window is named by `surface_id` when
+        // / `window-status` / `window-snap` / `window-unsnap` /
+        // `window-tile`. A window is named by `surface_id` when
         // given, else by `session` (the bridge convention). The reply
         // carries the window's resulting (or, for `window-status`,
         // observed) state, so the caller needs no second roundtrip.
@@ -1365,6 +1408,54 @@ fn handle_bridge_request(
                 Err(error) => Some(BridgeResponse::err("window-status", error)),
             }
         }
+        // Tiling / snap (Phase C7, see `tiling.rs`):
+        // `window-snap` / `window-unsnap` / `window-tile`. The snap
+        // ops name their window the C5 way (by `surface_id` when
+        // given, else by `session`); `window-tile` names no window —
+        // it tiles the current workspace, and the reply carries the
+        // tiled windows' resulting states. A missing or unknown
+        // `direction` is "malformed request" (the direction is the
+        // op's whole argument).
+        "window-snap" => {
+            let Some(direction) = request.direction.as_deref() else {
+                return Some(BridgeResponse::err("window-snap", "malformed request"));
+            };
+            let Some(zone) = crate::tiling::SnapZone::parse(direction) else {
+                return Some(BridgeResponse::err("window-snap", "malformed request"));
+            };
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-snap", error)),
+                };
+            match state.window_snap(surface_id, zone) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-snap",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-snap", error)),
+            }
+        }
+        "window-unsnap" => {
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-unsnap", error)),
+                };
+            match state.window_unsnap(surface_id) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-unsnap",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-unsnap", error)),
+            }
+        }
+        "window-tile" => Some(BridgeResponse::windows_ok(
+            "window-tile",
+            state.window_tile(),
+        )),
         // Workspaces (Phase C6, see `workspaces.rs`):
         // `workspace-list` / `workspace-switch` /
         // `workspace-move-window`. Every reply carries the resulting
