@@ -141,6 +141,25 @@ jobs:
       - name: Run the pointer constraints check
         run: compositor/tests/pointer-constraints-check.sh
 
+      # The window-ops check (Phase C5): boots the same nested
+      # stack and proves the bridge window ops + force-kill — the
+      # holder maps 640x480 at (0,0), minimize unmaps it (a screencopy
+      # shows its pixels gone) and restore brings it back, maximize
+      # configures 1278x758 and restore returns 640x480, fullscreen
+      # configures exactly 1280x800, a move lands and clamps like a
+      # drag (-540,0), a resize configures + commits and clamps to the
+      # 320x200 floor, unknown windows / malformed requests error, a
+      # serial-backed token activates, a token with no serial marks
+      # urgent instead of stealing focus, a stale token and a
+      # wrong-app_id token are refused, and a client that ignores
+      # `close` is torn down by a supervisor-only `force-kill` (the
+      # reply carries its pid for the SIGKILL). No new dependencies:
+      # the check builds its client from the installed
+      # wayland-protocols package and the vendored crate copies, and
+      # drives the pointer with xdotool.
+      - name: Run the window ops check
+        run: compositor/tests/window-ops-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

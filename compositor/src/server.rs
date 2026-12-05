@@ -1303,6 +1303,18 @@ impl GenesisState {
         let keyboard = self.keyboard.clone();
         keyboard.set_focus(self, focus, serial);
         self.keyboard_focus_id = target_id;
+        // Phase C5: gaining keyboard focus clears demand-attention —
+        // the window the user is now looking at is no longer urgent.
+        // (The adopted-chromium early return above routes through
+        // `focus_adopted`, which focuses the Browser window — the
+        // urgency lives on the Browser window's surface, and a
+        // manager activation reaches here too.) The clear must not
+        // create the manager entry: a remapped surface gains focus
+        // before its old surface dies, and an early entry swallows
+        // the G4 retained-state restore.
+        if let Some(id) = target_id {
+            self.manager_clear_urgent(id);
+        }
         self.needs_redraw = true;
     }
 
@@ -1980,17 +1992,23 @@ impl XdgActivationHandler for GenesisState {
     /// A client asked to activate a surface (focus handoff, e.g. a
     /// notification click or `xdg-activation` token from another app).
     /// The surface is raised and given keyboard focus, exactly like a
-    /// pointer press on it (see `input.rs` click-to-focus). Tokens
-    /// are accepted as-is: there is no Shell focus policy yet to
-    /// refuse one, and the default implementation already considers
-    /// every token valid.
+    /// pointer press on it (see `input.rs` click-to-focus).
+    ///
+    /// Phase C5 token policy (see `window_ops.rs`): a token is usable
+    /// for 10 s after creation, and a token carrying an `app_id` may
+    /// only activate a surface with that app id. A token with no
+    /// serial — no user gesture behind it — marks the target urgent
+    /// (demand attention) instead of stealing focus when the target
+    /// is not already focused. A token is consumed (one-shot) only on
+    /// success; a refusal leaves it untouched, so a mismatch refusal
+    /// can be retried against the right surface.
     ///
     /// While locked, every activation is refused: the lock surface
     /// keeps focus, and the request is marked (see `session_lock.rs`).
     fn request_activation(
         &mut self,
-        _token: XdgActivationToken,
-        _token_data: smithay::wayland::xdg_activation::XdgActivationTokenData,
+        token: XdgActivationToken,
+        token_data: smithay::wayland::xdg_activation::XdgActivationTokenData,
         surface: WlSurface,
     ) {
         if self.is_locked() {
@@ -2007,38 +2025,55 @@ impl XdgActivationHandler for GenesisState {
             );
             return;
         }
+        let Some((surface_id, target_app_id, window)) = self
+            .registry
+            .records()
+            .iter()
+            .find(|record| record.object_id == surface.id())
+            .map(|record| (record.id, record.app_id.clone(), record.window.clone()))
+        else {
+            return;
+        };
         // Stage 4: an adopted Chromium surface is never activated
         // except through its Browser window's focus. Activation
         // requests for adopted surfaces that did not come via the
         // Browser window are ignored (the manager track routes its
         // own activate through `is_adopted` the same way).
-        if let Some(record) = self
-            .registry
-            .records()
-            .iter()
-            .find(|record| record.object_id == surface.id())
-        {
-            if self.is_adopted(record.id) {
-                marker!("ACTIVATION IGNORED adopted surface={}", record.id);
+        if self.is_adopted(surface_id) {
+            marker!("ACTIVATION IGNORED adopted surface={surface_id}");
+            return;
+        }
+        // Phase C5: validate the token before acting on it.
+        let target_focused = self.keyboard_focus_id == Some(surface_id);
+        match crate::window_ops::validate_activation_token(
+            token_data.timestamp,
+            token_data.app_id.as_deref(),
+            token_data.serial.is_some(),
+            &target_app_id,
+            target_focused,
+            std::time::Instant::now(),
+        ) {
+            Err(error) => {
+                marker!("ACTIVATION REFUSED {error} surface={surface_id}");
                 return;
             }
+            Ok(crate::window_ops::ActivationDecision::MarkUrgent) => {
+                self.activation_state().remove_token(&token);
+                self.manager_set_urgent(surface_id, true);
+                return;
+            }
+            Ok(crate::window_ops::ActivationDecision::Activate) => {
+                self.activation_state().remove_token(&token);
+            }
         }
-        let window = self
-            .registry
-            .records()
-            .iter()
-            .find(|record| record.object_id == surface.id())
-            .map(|record| record.window.clone());
-        if let Some(window) = window {
-            self.space.raise_element(&window, true);
-            self.set_keyboard_focus(Some(&window));
-            marker!(
-                "ACTIVATION surface={}",
-                self.keyboard_focus_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| "(none)".to_string())
-            );
-        }
+        self.space.raise_element(&window, true);
+        self.set_keyboard_focus(Some(&window));
+        marker!(
+            "ACTIVATION surface={}",
+            self.keyboard_focus_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "(none)".to_string())
+        );
     }
 }
 

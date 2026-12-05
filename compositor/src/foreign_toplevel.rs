@@ -348,6 +348,14 @@ struct ManagedToplevel {
     /// Window location saved when the window was minimized, restored
     /// on unminimize. `None` while not minimized.
     minimized_location: Option<Point<i32, Logical>>,
+    /// Whether the window is demanding attention (Phase C5): an
+    /// activation token with no user gesture behind it marked this
+    /// window instead of stealing focus. NOT part of the manager
+    /// `state` array — the protocol's enum has no urgent value — and
+    /// NOT retained across a surface's death: urgency is transient,
+    /// cleared when the window gains keyboard focus. The Shell reads
+    /// it through the bridge `window-status` op.
+    urgent: bool,
 }
 
 /// The manager global's state, owned by [`GenesisState`].
@@ -539,6 +547,108 @@ impl GenesisState {
             .unwrap_or(false)
     }
 
+    /// Whether the toplevel is minimized, for the programmatic
+    /// window ops (Phase C5 — see `window_ops.rs`). Same answer as
+    /// `is_minimized`; the `manager_is_*` name matches
+    /// `manager_is_maximized` / `manager_is_fullscreen`.
+    pub(crate) fn manager_is_minimized(&self, surface_id: u64) -> bool {
+        self.is_minimized(surface_id)
+    }
+
+    /// Whether the toplevel is demanding attention (Phase C5), from
+    /// its manager entry (false when there is no entry yet).
+    pub(crate) fn manager_is_urgent(&self, surface_id: u64) -> bool {
+        self.foreign_toplevel_manager_state
+            .entry(surface_id)
+            .map(|entry| entry.urgent)
+            .unwrap_or(false)
+    }
+
+    /// Mark a toplevel as demanding attention (Phase C5). Creates
+    /// the manager entry first when there is none yet, so the flag
+    /// cannot be lost to the sync. A no-op change emits no marker.
+    ///
+    /// Only ever called to MARK (urgent = true): clearing must go
+    /// through `manager_clear_urgent` instead. Clearing creates the
+    /// entry too, and an entry created early — e.g. by the focus
+    /// funnel when a remapped surface gains focus before its old
+    /// surface has died — makes `ensure_manager_entry` return early
+    /// and swallows the G4 retained-state restore (the retained
+    /// state does not exist yet at that point, and is never
+    /// re-taken once the entry exists).
+    pub(crate) fn manager_set_urgent(&mut self, surface_id: u64, urgent: bool) {
+        debug_assert!(urgent, "clear urgency via manager_clear_urgent, not here");
+        self.ensure_entry_for_record(surface_id);
+        let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) else {
+            return;
+        };
+        if entry.urgent == urgent {
+            return;
+        }
+        entry.urgent = urgent;
+        let session = entry.session.clone();
+        marker!("WINDOW URGENT session={session} surface={surface_id}");
+    }
+
+    /// Clear demand-attention on a toplevel (Phase C5). Deliberately
+    /// does NOT create the manager entry when there is none yet: a
+    /// fresh entry defaults to not-urgent, so there is nothing to
+    /// clear, and creating one here would swallow a G4
+    /// retained-state restore (see `manager_set_urgent`).
+    pub(crate) fn manager_clear_urgent(&mut self, surface_id: u64) {
+        let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) else {
+            return;
+        };
+        if !entry.urgent {
+            return;
+        }
+        entry.urgent = false;
+        let session = entry.session.clone();
+        marker!("WINDOW URGENT CLEARED session={session} surface={surface_id}");
+    }
+
+    /// The last known location of a toplevel that is not currently
+    /// mapped (Phase C5, for `window-status`): the location saved on
+    /// minimize, else the location saved on maximize/fullscreen,
+    /// else `None`. A mapped window reports its live location
+    /// instead — see `window_ops.rs`.
+    pub(crate) fn manager_saved_location(&self, surface_id: u64) -> Option<Point<i32, Logical>> {
+        self.foreign_toplevel_manager_state
+            .entry(surface_id)
+            .and_then(|entry| entry.minimized_location.or(entry.saved_location))
+    }
+
+    /// Drop a toplevel's manager entry WITHOUT retaining its state
+    /// (Phase C5, force-kill teardown): unlike
+    /// `close_manager_entry`, a force-killed client must not
+    /// resurrect maximized / minimized state if its session id is
+    /// ever reused, so no retained entry is captured and any
+    /// retained state the session already holds is dropped too.
+    /// Manager clients still see `closed` — the toplevel is gone.
+    pub(crate) fn manager_drop_entry(&mut self, surface_id: u64) {
+        let Some(entry) = self
+            .foreign_toplevel_manager_state
+            .toplevels
+            .iter()
+            .position(|entry| entry.surface_id == surface_id)
+            .map(|index| self.foreign_toplevel_manager_state.toplevels.remove(index))
+        else {
+            return;
+        };
+        self.foreign_toplevel_manager_state
+            .retained
+            .remove(&entry.session);
+        for weak in &entry.handles {
+            if let Ok(handle) = weak.upgrade() {
+                handle.closed();
+            }
+        }
+        if let Some(list_handle) = entry.list_handle {
+            list_handle.send_closed();
+        }
+        marker!("MANAGER TOPLEVEL DROPPED id={surface_id}");
+    }
+
     /// Make sure a manager entry exists for a live toplevel. A
     /// manager request can arrive in the same dispatch round as the
     /// toplevel's creation, before the sync has created the entry —
@@ -721,6 +831,7 @@ impl GenesisState {
                 saved_location,
                 saved_size,
                 minimized_location,
+                urgent: false,
             });
         let mut announced_state = state_bytes.to_vec();
         if let Some(retained) = retained {
@@ -1576,6 +1687,7 @@ mod tests {
                 saved_location: None,
                 saved_size: None,
                 minimized_location: None,
+                urgent: false,
             }
         }
         // Plain windowed: nothing to restore.
@@ -1600,5 +1712,24 @@ mod tests {
         assert!(retained.minimized);
         assert_eq!(retained.rectangle, Some((10, 20, 30, 40)));
         assert_eq!(retained.minimized_location, Some(Point::from((1, 41))));
+    }
+
+    /// C5 regression (Genesis #47 CI): clearing urgency must not
+    /// create the manager entry. `set_keyboard_focus` clears
+    /// urgency on every focus change; a remapped surface gains
+    /// focus before its old surface dies, and an entry created at
+    /// that point makes `ensure_manager_entry` return early, so the
+    /// G4 retained-state restore never runs (nested-check step 8:
+    /// "timed out waiting for manager restore after remap").
+    #[test]
+    fn clear_urgent_creates_no_manager_entry() {
+        use smithay::reexports::wayland_server::Display;
+        use smithay::utils::Size;
+        let display = Display::<GenesisState>::new().expect("wayland display");
+        let mut state = GenesisState::new(display.handle(), Size::from((1280, 800)));
+        assert!(state.foreign_toplevel_manager_state.entry(7).is_none());
+        state.manager_clear_urgent(7);
+        assert!(state.foreign_toplevel_manager_state.entry(7).is_none());
+        assert!(!state.manager_is_urgent(7));
     }
 }

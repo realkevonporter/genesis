@@ -78,6 +78,7 @@ mod server;
 mod session_lock;
 mod surface_registry;
 mod text;
+mod window_ops;
 mod xdg_shell;
 
 use std::process::ExitCode;
