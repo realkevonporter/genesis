@@ -76,6 +76,8 @@ impl XdgShellHandler for GenesisState {
             String::new(),
             session.clone(),
         );
+        // Phase C6: a new toplevel joins the current workspace.
+        self.workspaces.add_window(id);
         marker!(
             "SURFACE CREATED id={id} session={session} pid={}",
             pid.map(|pid| pid.to_string())

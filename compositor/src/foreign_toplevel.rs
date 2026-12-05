@@ -262,6 +262,10 @@ struct RetainedManagerState {
     rectangle: Option<(i32, i32, i32, i32)>,
     saved_location: Option<Point<i32, Logical>>,
     minimized_location: Option<Point<i32, Logical>>,
+    /// Window location saved when the window left the scene for a
+    /// workspace switch (Phase C6, see `apply_workspace_visibility`),
+    /// restored when its workspace becomes current again.
+    workspace_location: Option<Point<i32, Logical>>,
     saved_size: Option<Size<i32, Logical>>,
     maximized: bool,
     fullscreen: bool,
@@ -287,6 +291,7 @@ impl RetainedManagerState {
             && !fullscreen
             && entry.saved_location.is_none()
             && entry.minimized_location.is_none()
+            && entry.workspace_location.is_none()
             && entry.saved_size.is_none()
             && entry.rectangle.is_none()
         {
@@ -297,6 +302,7 @@ impl RetainedManagerState {
             rectangle: entry.rectangle,
             saved_location: entry.saved_location,
             minimized_location: entry.minimized_location,
+            workspace_location: entry.workspace_location,
             saved_size: entry.saved_size,
             maximized,
             fullscreen,
@@ -348,6 +354,15 @@ struct ManagedToplevel {
     /// Window location saved when the window was minimized, restored
     /// on unminimize. `None` while not minimized.
     minimized_location: Option<Point<i32, Logical>>,
+    /// Window location saved when the window left the scene for a
+    /// workspace switch (Phase C6, see `apply_workspace_visibility`),
+    /// restored when its workspace becomes current again. `None`
+    /// while the window is on the current workspace (or was never
+    /// switched away). Unlike `saved_location` this is the location
+    /// the window was actually at — including the maximized position
+    /// for a maximized window — so it never interferes with the
+    /// maximize/fullscreen restore.
+    workspace_location: Option<Point<i32, Logical>>,
     /// Whether the window is demanding attention (Phase C5): an
     /// activation token with no user gesture behind it marked this
     /// window instead of stealing focus. NOT part of the manager
@@ -618,6 +633,36 @@ impl GenesisState {
             .and_then(|entry| entry.minimized_location.or(entry.saved_location))
     }
 
+    /// Save the location a toplevel is leaving the scene from for a
+    /// workspace switch (Phase C6): `apply_workspace_visibility`
+    /// records it before the unmap, and takes it back on the remap,
+    /// so a window returns to exactly where it was instead of the
+    /// (0, 0) fallback. Creates the manager entry when there is none
+    /// yet — the entry is the save slot.
+    pub(crate) fn manager_save_workspace_location(
+        &mut self,
+        surface_id: u64,
+        location: Point<i32, Logical>,
+    ) {
+        self.ensure_entry_for_record(surface_id);
+        if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
+            entry.workspace_location = Some(location);
+        }
+    }
+
+    /// Take the location saved by `manager_save_workspace_location`
+    /// (Phase C6): the workspace remap consumes it, so a later
+    /// unminimize / unmaximize cannot mistake it for its own saved
+    /// location.
+    pub(crate) fn manager_take_workspace_location(
+        &mut self,
+        surface_id: u64,
+    ) -> Option<Point<i32, Logical>> {
+        self.foreign_toplevel_manager_state
+            .entry_mut(surface_id)
+            .and_then(|entry| entry.workspace_location.take())
+    }
+
     /// Drop a toplevel's manager entry WITHOUT retaining its state
     /// (Phase C5, force-kill teardown): unlike
     /// `close_manager_entry`, a force-killed client must not
@@ -805,16 +850,23 @@ impl GenesisState {
         let list_handle = self
             .foreign_toplevel_list_state
             .new_toplevel::<Self>(title.to_string(), app_id.to_string());
-        let (minimized, rectangle, saved_location, saved_size, minimized_location) = match &retained
-        {
+        let (
+            minimized,
+            rectangle,
+            saved_location,
+            saved_size,
+            minimized_location,
+            workspace_location,
+        ) = match &retained {
             Some(retained) => (
                 retained.minimized,
                 retained.rectangle,
                 retained.saved_location,
                 retained.saved_size,
                 retained.minimized_location,
+                retained.workspace_location,
             ),
-            None => (false, None, None, None, None),
+            None => (false, None, None, None, None, None),
         };
         self.foreign_toplevel_manager_state
             .toplevels
@@ -831,6 +883,7 @@ impl GenesisState {
                 saved_location,
                 saved_size,
                 minimized_location,
+                workspace_location,
                 urgent: false,
             });
         let mut announced_state = state_bytes.to_vec();
@@ -1687,6 +1740,7 @@ mod tests {
                 saved_location: None,
                 saved_size: None,
                 minimized_location: None,
+                workspace_location: None,
                 urgent: false,
             }
         }

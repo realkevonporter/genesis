@@ -255,6 +255,11 @@ struct BridgeRequest {
     /// The mode height, for `display-output` only / the content
     /// height, for `window-resize` only.
     h: Option<u16>,
+    /// The workspace index, for `workspace-switch` /
+    /// `workspace-move-window` only. An `i32` (not `usize`) so a
+    /// negative index deserializes and is refused as "malformed
+    /// request" instead of failing the whole line's parse.
+    index: Option<i32>,
 }
 
 /// One output in a `display-status` reply.
@@ -332,6 +337,14 @@ struct BridgeResponse {
     /// op, or the observed state for `window-status`.
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<crate::window_ops::WindowStatus>,
+    /// The workspace list, for the `workspace-*` ops only (see
+    /// `workspaces::WorkspaceList`): the resulting state after the
+    /// op, or the observed state for `workspace-list`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspaces: Option<crate::workspaces::WorkspaceList>,
+    /// The current workspace index, for the `workspace-*` ops only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<usize>,
     /// The client pid, for `force-kill` only: the pid the supervisor
     /// should SIGKILL. Absent when the session id carries no pid.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -354,6 +367,8 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            workspaces: None,
+            current: None,
             pid: None,
         }
     }
@@ -373,6 +388,8 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            workspaces: None,
+            current: None,
             pid: None,
         }
     }
@@ -392,6 +409,8 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            workspaces: None,
+            current: None,
             pid: None,
         }
     }
@@ -411,6 +430,8 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            workspaces: None,
+            current: None,
             pid: None,
         }
     }
@@ -441,6 +462,8 @@ impl BridgeResponse {
             side: side.map(|s| s.to_string()),
             outputs,
             window: None,
+            workspaces: None,
+            current: None,
             pid: None,
         }
     }
@@ -466,6 +489,31 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: Some(status),
+            workspaces: None,
+            current: None,
+            pid: None,
+        }
+    }
+
+    /// The `workspace-*` reply: the resulting (or observed)
+    /// workspace list (see `workspaces::WorkspaceList`).
+    fn workspace_ok(op: &str, list: crate::workspaces::WorkspaceList) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            workspaces: Some(list.clone()),
+            current: Some(list.current),
             pid: None,
         }
     }
@@ -487,6 +535,8 @@ impl BridgeResponse {
             side: None,
             outputs: None,
             window: None,
+            workspaces: None,
+            current: None,
             pid,
         }
     }
@@ -1313,6 +1363,55 @@ fn handle_bridge_request(
                     status,
                 )),
                 Err(error) => Some(BridgeResponse::err("window-status", error)),
+            }
+        }
+        // Workspaces (Phase C6, see `workspaces.rs`):
+        // `workspace-list` / `workspace-switch` /
+        // `workspace-move-window`. Every reply carries the resulting
+        // workspace list, so the caller needs no second roundtrip.
+        // `workspace-switch` creates workspaces up to the index
+        // (creating is the point — a negative index is "malformed
+        // request"). `workspace-move-window` names its window by
+        // `surface_id` when given, else by `session` (the C5
+        // convention), and reports "unknown window" when neither
+        // resolves.
+        "workspace-list" => Some(BridgeResponse::workspace_ok(
+            "workspace-list",
+            state.workspace_list(),
+        )),
+        "workspace-switch" => {
+            let Some(index) = request.index else {
+                return Some(BridgeResponse::err("workspace-switch", "malformed request"));
+            };
+            if index < 0 {
+                return Some(BridgeResponse::err("workspace-switch", "malformed request"));
+            }
+            Some(BridgeResponse::workspace_ok(
+                "workspace-switch",
+                state.workspace_switch(index as usize),
+            ))
+        }
+        "workspace-move-window" => {
+            let Some(index) = request.index else {
+                return Some(BridgeResponse::err(
+                    "workspace-move-window",
+                    "malformed request",
+                ));
+            };
+            if index < 0 {
+                return Some(BridgeResponse::err(
+                    "workspace-move-window",
+                    "malformed request",
+                ));
+            }
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("workspace-move-window", error)),
+                };
+            match state.workspace_move_window(surface_id, index as usize) {
+                Ok(list) => Some(BridgeResponse::workspace_ok("workspace-move-window", list)),
+                Err(error) => Some(BridgeResponse::err("workspace-move-window", error)),
             }
         }
         // Force-kill (Phase C5, see `window_ops.rs`): the

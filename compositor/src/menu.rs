@@ -357,6 +357,19 @@ pub fn focus_changed_event(session: &str, app_id: &str, title: &str) -> String {
     .to_string()
 }
 
+/// The current workspace changed (Phase C6). Sent to every connected
+/// bridge client (the shell needs it; an app can ignore it). `current`
+/// is the settled current index, `count` the number of workspaces.
+pub fn workspace_changed_event(current: usize, count: usize) -> String {
+    serde_json::json!({
+        "v": 1,
+        "event": "workspace-changed",
+        "current": current,
+        "count": count,
+    })
+    .to_string()
+}
+
 // --- State ---------------------------------------------------------------
 
 impl GenesisState {
@@ -406,6 +419,12 @@ impl GenesisState {
         {
             return Err("unknown menu");
         }
+        // Phase C6: opening a menu closes the switcher and the
+        // overview — the menu grab owns input from here, and the
+        // overlays are mutually exclusive with it (the reverse is
+        // true too: opening either closes the menu).
+        self.switcher_cancel();
+        self.overview_close();
         self.open_menu = Some(OpenMenu {
             menu_id: menu_id.to_string(),
             session: session.clone(),
@@ -425,6 +444,10 @@ impl GenesisState {
     /// `menu-open`). The items are not registered: they live on the
     /// open menu itself, under the synthetic [`INLINE_MENU_ID`].
     pub fn open_menu_inline(&mut self, session: &SessionId, items: Vec<MenuItem>, x: i32, y: i32) {
+        // Phase C6: opening a menu closes the switcher and the
+        // overview (see `open_menu_by_id`).
+        self.switcher_cancel();
+        self.overview_close();
         self.open_menu = Some(OpenMenu {
             menu_id: INLINE_MENU_ID.to_string(),
             session: session.clone(),
@@ -481,6 +504,16 @@ impl GenesisState {
         self.last_focus_event = Some(current);
         self.pending_bridge_events
             .push(focus_changed_event(&session, &app_id, &title));
+    }
+
+    /// Queue a `workspace-changed` bridge event (Phase C6). Called
+    /// from `workspace_switch` — the one place a workspace change
+    /// happens. No dedupe: a switch is an explicit user action, and
+    /// the shell reads `current` + `count` from every event.
+    pub fn queue_workspace_changed_event(&mut self, current: usize) {
+        let count = self.workspaces.workspaces.len();
+        self.pending_bridge_events
+            .push(workspace_changed_event(current, count));
     }
 }
 
@@ -644,8 +677,10 @@ impl GenesisState {
     /// Take the open menu (if any) and drop its buffers. The shared
     /// close path for pick / dismiss; op closes (`menu-close`,
     /// `menu-clear`, session drop) take it the same way through
-    /// `close_open_menu` / `clear_session_menus`.
-    fn take_open_menu(&mut self) -> Option<OpenMenu> {
+    /// `close_open_menu` / `clear_session_menus`. Phase C6: the
+    /// switcher / overview open through it too (the overlays are
+    /// mutually exclusive with the menu).
+    pub(crate) fn take_open_menu(&mut self) -> Option<OpenMenu> {
         let open = self.open_menu.take()?;
         Self::drop_menu_buffers(&mut self.menu_buffers, &open);
         Some(open)

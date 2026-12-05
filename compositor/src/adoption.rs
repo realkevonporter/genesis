@@ -757,6 +757,19 @@ impl GenesisState {
         let keyboard = self.keyboard.clone();
         keyboard.set_focus(self, focus, serial);
         self.keyboard_focus_id = chromium_id;
+        // Phase C6: the MRU list records the Browser window's id
+        // (the display identity) — the Chromium surface is the
+        // keyboard focus, but the user thinks of it as the Browser
+        // window (see `switcher_display`).
+        if let Some(browser_id) = self
+            .registry
+            .records()
+            .iter()
+            .find(|record| record.window == *browser)
+            .map(|record| record.id)
+        {
+            self.note_focus(browser_id);
+        }
         self.needs_redraw = true;
     }
 }
