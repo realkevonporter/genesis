@@ -279,6 +279,17 @@ struct BridgeRequest {
     /// The accessibility settings object, for `accessibility-set`
     /// only (see `accessibility.rs` `apply_accessibility_set`).
     accessibility: Option<serde_json::Value>,
+    /// The lid policy, for `power-lid-policy` only (`"sleep"` /
+    /// `"clamshell"`).
+    policy: Option<String>,
+    /// The lid state, for `lid-simulate` only (`true` = closed).
+    closed: Option<bool>,
+    /// A simulated external display, for `lid-simulate` only (test
+    /// hook — see `power.rs`).
+    external: Option<bool>,
+    /// The suspend reason, for `power-suspend` only (free text;
+    /// defaults to `"bridge"`).
+    reason: Option<String>,
 }
 
 /// One output in a `display-status` reply.
@@ -391,6 +402,11 @@ struct BridgeResponse {
     /// plus the current focus.
     #[serde(skip_serializing_if = "Option::is_none")]
     accessibility: Option<crate::accessibility::AccessibilityStateJson>,
+    /// The power state, for the `power-state` / `power-suspend` /
+    /// `power-lid-policy` / `lid-simulate` ops only (Phase C15):
+    /// lid, policy, phase, counts, DPMS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    power: Option<crate::power::PowerStateJson>,
 }
 
 /// The animation config, for `animation-config` replies (C9): the
@@ -428,6 +444,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -454,6 +471,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -480,6 +498,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -506,6 +525,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -543,6 +563,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -575,6 +596,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -603,6 +625,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -631,6 +654,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -659,6 +683,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -694,6 +719,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -720,6 +746,7 @@ impl BridgeResponse {
             summoned: Some(summoned),
             tablets: None,
             accessibility: None,
+            power: None,
         }
     }
 
@@ -746,6 +773,7 @@ impl BridgeResponse {
             summoned: None,
             tablets: Some(tablets),
             accessibility: None,
+            power: None,
         }
     }
 
@@ -772,6 +800,34 @@ impl BridgeResponse {
             summoned: None,
             tablets: None,
             accessibility: Some(state),
+            power: None,
+        }
+    }
+
+    fn power_ok(op: &str, state: crate::power::PowerStateJson) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: None,
+            workspaces: None,
+            current: None,
+            pid: None,
+            animation: None,
+            summoned: None,
+            tablets: None,
+            accessibility: None,
+            power: Some(state),
         }
     }
 }
@@ -1983,6 +2039,65 @@ fn handle_bridge_request(
             state.close_open_menu(&SessionId(session.clone()));
             state.needs_redraw = true;
             Some(BridgeResponse::ok("menu-close", Some(session)))
+        }
+        // Power / lid (Phase C15, see `power.rs`):
+        // `{"v": 1, "op": "power-state"}` reports the lid, policy,
+        // phase, counts and DPMS; `power-suspend` (optional
+        // `"reason"`) requests a suspend (the system-menu path);
+        // `power-lid-policy` (`"policy": "sleep" | "clamshell"`)
+        // sets the lid policy; `lid-simulate` (`"closed": bool`,
+        // optional `"external": bool`) injects a lid event — test
+        // only, gated on `SEVYN_TEST_LID=1`.
+        "power-state" => Some(BridgeResponse::power_ok(
+            "power-state",
+            crate::power::power_json(state),
+        )),
+        "power-suspend" => {
+            let reason = request.reason.as_deref().unwrap_or("bridge");
+            state.request_suspend(reason);
+            Some(BridgeResponse::power_ok(
+                "power-suspend",
+                crate::power::power_json(state),
+            ))
+        }
+        "power-lid-policy" => {
+            let Some(policy) = request
+                .policy
+                .as_deref()
+                .and_then(crate::power::LidPolicy::parse)
+            else {
+                return Some(BridgeResponse::err("power-lid-policy", "malformed request"));
+            };
+            state.power.lid_policy = policy;
+            Some(BridgeResponse::power_ok(
+                "power-lid-policy",
+                crate::power::power_json(state),
+            ))
+        }
+        "lid-simulate" => {
+            if std::env::var(crate::power::LID_SIMULATE_ENV).as_deref() != Ok("1") {
+                return Some(BridgeResponse::err(
+                    "lid-simulate",
+                    "lid-simulate unavailable (SEVYN_TEST_LID=1 not set)",
+                ));
+            }
+            let Some(closed) = request.closed else {
+                return Some(BridgeResponse::err("lid-simulate", "malformed request"));
+            };
+            // The `external` hint, when present, overrides the
+            // external-display computation for this one event (so the
+            // check can exercise the clamshell branch without
+            // hardware); it is cleared right after, so a later real
+            // lid event reads the hardware again.
+            if let Some(external) = request.external {
+                state.power.simulated_external = Some(external);
+            }
+            state.on_lid_switch(closed);
+            state.power.simulated_external = None;
+            Some(BridgeResponse::power_ok(
+                "lid-simulate",
+                crate::power::power_json(state),
+            ))
         }
         _ => Some(BridgeResponse::err(&request.op, "unknown op")),
     }

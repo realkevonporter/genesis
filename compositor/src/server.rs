@@ -505,6 +505,13 @@ pub struct GenesisState {
     /// = power on, `Some(false)` = power off). Set by input/inhibit
     /// (wake) and by `poll_idle` (idle); taken exactly once.
     pub wants_dpms: Option<bool>,
+    /// Suspend / lid state (Phase C15 — see `power.rs`): the lid
+    /// policy, the lid state, the suspend phase, and the counts.
+    pub power: crate::power::PowerState,
+    /// True on the standalone (DRM) backend, false nested. The
+    /// suspend executor reads this: standalone writes the real
+    /// sysfs path, nested dry-runs (see `power.rs`).
+    pub standalone: bool,
 
     /// Client connect/disconnect events, pushed by `ClientState`.
     pub client_events: Arc<Mutex<Vec<ClientEvent>>>,
@@ -613,6 +620,7 @@ impl GenesisState {
             1.0,
             Transform::Normal,
             Size::from((output_size.w, output_size.h)),
+            false,
         )
     }
 
@@ -641,7 +649,15 @@ impl GenesisState {
                 location: Point::from((0, 0)),
             },
         );
-        Self::new_inner(dh, output, logical_size, scale, transform, physical_size)
+        Self::new_inner(
+            dh,
+            output,
+            logical_size,
+            scale,
+            transform,
+            physical_size,
+            true,
+        )
     }
 
     /// Register an additional output (P1: a connector claimed at
@@ -1007,6 +1023,7 @@ impl GenesisState {
         output_scale: f64,
         output_transform: Transform,
         output_physical_size: Size<i32, Physical>,
+        standalone: bool,
     ) -> Self {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
@@ -1247,6 +1264,8 @@ impl GenesisState {
             last_activity: std::time::Instant::now(),
             dpms_off: false,
             wants_dpms: None,
+            power: crate::power::PowerState::default(),
+            standalone,
             client_events: Arc::new(Mutex::new(Vec::new())),
             adoptions: Vec::new(),
             pending_bridge_events: Vec::new(),
