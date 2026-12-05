@@ -95,11 +95,14 @@ smithay::backend::renderer::element::render_elements! {
 }
 
 // The render-element type for the nested (winit) backend: the scene's
-// surface elements plus the clipped adopted elements. The nested
-// backend draws no memory-backed cursor (the parent compositor draws
-// it), so there is no `Memory` variant here — the only difference
-// from `DrmRenderElements`. (A plain comment, not a doc comment:
-// rustdoc does not generate documentation for macro invocations.)
+// surface elements plus the clipped adopted elements. The `Memory`
+// variant is capture-only (C1): the presented nested scene never
+// draws a memory-backed cursor (the parent compositor draws it), but
+// the screencopy cursor capture renders the default cursor element
+// alone, and that element is memory-backed — without this variant
+// the capture path cannot name it. (A plain comment, not a doc
+// comment: rustdoc does not generate documentation for macro
+// invocations.)
 //
 // Concrete (`<=GlesRenderer`): the nested backend is GLES-only, and
 // the rounded variant needs a concrete renderer type (see above).
@@ -107,6 +110,9 @@ smithay::backend::renderer::element::render_elements! {
     pub NestedRenderElements<=GlesRenderer>;
     Surface=WaylandSurfaceRenderElement<GlesRenderer>,
     Wrapped=Wrap<WaylandSurfaceRenderElement<GlesRenderer>>,
+    /// The default cursor element, memory-backed — screencopy cursor
+    /// capture only (C1); the presented nested scene never uses it.
+    Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
     /// A surface element clipped to its adoption rect (Stage 4).
     Cropped=CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
     /// A toplevel window's root surface, drawn with the rounded-corner

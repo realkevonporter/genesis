@@ -982,18 +982,22 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
     let StandaloneLoop { state, drm, .. } = data;
     if drm.paused {
         crate::capture::fail_pending_capture(state, "output paused");
+        crate::screencopy::fail_pending_screencopy(state);
         return Ok(false);
     }
     let Some(primary_device) = drm.devices.first_mut() else {
         crate::capture::fail_pending_capture(state, "no output");
+        crate::screencopy::fail_pending_screencopy(state);
         return Ok(false);
     };
     let Some((primary_output, extra_outputs)) = primary_device.outputs.split_first_mut() else {
         crate::capture::fail_pending_capture(state, "no output");
+        crate::screencopy::fail_pending_screencopy(state);
         return Ok(false);
     };
     let Some(renderer) = state.drm_renderer.take() else {
         crate::capture::fail_pending_capture(state, "no renderer");
+        crate::screencopy::fail_pending_screencopy(state);
         return Ok(false);
     };
     // The primary output's wl output, for the capture pass (the
@@ -1102,6 +1106,16 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     ),
                 }
             }
+            // Phase C1: serve pending screencopy frames (each output
+            // with pending frames gets its own scene collect +
+            // offscreen render, on the primary device's renderer).
+            run_screencopy_drm::<GlesRenderer, GlesTexture, DrmGlesRenderElements, _>(
+                state,
+                &mut renderer,
+                |state, renderer, output| {
+                    collect_drm_elements_gles(state, renderer, program.as_ref(), output)
+                },
+            );
             state.drm_renderer = Some(DrmRenderer::Gles(renderer));
         }
         DrmRenderer::Pixman(mut renderer) => {
@@ -1187,6 +1201,16 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     ),
                 }
             }
+            // Phase C1: serve pending screencopy frames (see the GLES
+            // arm above).
+            run_screencopy_drm::<
+                PixmanRenderer,
+                pixman::Image<'static, 'static>,
+                DrmRenderElements<PixmanRenderer>,
+                _,
+            >(state, &mut renderer, |state, renderer, output| {
+                collect_drm_elements(state, renderer, output)
+            });
             state.drm_renderer = Some(DrmRenderer::Pixman(renderer));
         }
     }
@@ -1663,6 +1687,55 @@ fn run_capture_drm<R, T, E>(
         .transform_size(state.output_physical_size);
     let outcome = crate::capture::capture_offscreen::<R, T, E>(renderer, elements, size);
     crate::capture::resolve_capture(state, request, outcome);
+}
+
+/// Serve pending screencopy frames on the DRM backend: for each
+/// output with pending frames, collect that output's scene (via the
+/// caller's collector — the GLES path's rounded collect, or the
+/// Pixman path's generic one) and resolve its frames (pixels
+/// written, `ready` sent). The primary device's renderer serves
+/// every output (the collectors take the target output); secondary
+/// devices' renderers are not needed. A no-op when nothing is
+/// pending. A collect failure fails only that output's frames.
+fn run_screencopy_drm<R, T, E, F>(state: &mut GenesisState, renderer: &mut R, mut collect: F)
+where
+    R: Renderer + Offscreen<T> + ExportMem + ImportAll + ImportMem + ImportMemWl + ImportDmaWl,
+    R::TextureId: Clone + Texture + Send + 'static,
+    R::Error: std::fmt::Debug + 'static,
+    E: RenderElement<R>
+        + From<WaylandSurfaceRenderElement<R>>
+        + From<MemoryRenderBufferRenderElement<R>>,
+    F: FnMut(
+        &mut GenesisState,
+        &mut R,
+        &smithay::output::Output,
+    ) -> Result<Vec<E>, Box<dyn std::error::Error>>,
+{
+    if !state.screencopy_state.has_pending_frames() {
+        return;
+    }
+    let outputs = state.screencopy_state.pending_outputs();
+    for output in outputs {
+        let Some(mode) = output.current_mode() else {
+            crate::screencopy::fail_screencopy_for_output(state, &output);
+            continue;
+        };
+        // The offscreen buffer is the output's physical size (the
+        // mode size through the output transform — the same size the
+        // DRM compositor presents).
+        let size = output.current_transform().transform_size(mode.size);
+        match collect(state, renderer, &output) {
+            Ok(elements) => {
+                crate::screencopy::resolve_screencopy_for_output::<R, T, E>(
+                    state, renderer, &output, elements, size,
+                );
+            }
+            Err(err) => {
+                marker!("SCREENCOPY FAILED reason=cannot collect scene: {err}");
+                crate::screencopy::fail_screencopy_for_output(state, &output);
+            }
+        }
+    }
 }
 
 /// Render the scene with one concrete renderer and queue the frame.
