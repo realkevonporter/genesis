@@ -53,6 +53,7 @@
 
 mod adoption;
 mod always_on_top;
+mod animation;
 mod backend;
 mod capture;
 mod clipboard;

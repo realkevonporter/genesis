@@ -10,15 +10,12 @@
  *
  * Usage: window-ops-client <mode> [args]
  *
- *   holder            map window A (640x480, app_id sevyn.window-ops),
- *                     print WINDOW-OPS READY pid=<pid>, then keep
- *                     running: every configure is acked and committed
- *                     at the configured size, and every configure is
- *                     logged (WINDOW-OPS CONFIGURE w=.. h=..
- *                     maximized=.. fullscreen=.. activated=..). A
- *                     close request is logged (WINDOW-OPS
- *                     CLOSE-RECEIVED) and IGNORED — the client stays
- *                     alive, which is what the force-kill case needs.
+ *   holder-close      like `holder`, but a close request is honoured:
+ *                     the client logs WINDOW-OPS CLOSE-RECEIVED and
+ *                     exits 0 — the animation check's close case
+ *                     (the compositor must defer the close until the
+ *                     Close animation completes, so the client must
+ *                     still be alive mid-animation and gone after).
  *   token serial      map window A, wait for a pointer click (to
  *                     capture a button serial), create an activation
  *                     token with set_serial + set_app_id
@@ -82,6 +79,9 @@ static bool g_got_button = false;
 /* The activation token string, once the done event arrives. */
 static char g_token[512] = "";
 static bool g_got_token = false;
+/* `holder-close` mode: honour a close request by exiting (the
+ * `holder` mode ignores it — see `toplevel_close`). */
+static bool g_exit_on_close = false;
 
 static void log_line(const char *fmt, ...) {
     va_list args;
@@ -219,9 +219,14 @@ static void toplevel_configure(void *data, struct xdg_toplevel *toplevel,
 static void toplevel_close(void *data, struct xdg_toplevel *toplevel) {
     (void)data;
     (void)toplevel;
-    /* Ignored on purpose: the force-kill case needs a client that does
-     * not go away when asked to close. */
+    /* Ignored on purpose in `holder` mode: the force-kill case needs
+     * a client that does not go away when asked to close. In
+     * `holder-close` mode the close is honoured — the client exits,
+     * which is what the animation check's close case asserts. */
     log_line("CLOSE-RECEIVED");
+    if (g_exit_on_close) {
+        exit(0);
+    }
 }
 
 static void toplevel_configure_bounds(void *data, struct xdg_toplevel *toplevel,
@@ -484,7 +489,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (strcmp(g_mode, "holder") == 0) {
+    if (strcmp(g_mode, "holder") == 0 || strcmp(g_mode, "holder-close") == 0) {
+        if (strcmp(g_mode, "holder-close") == 0) {
+            g_exit_on_close = true;
+        }
         if (map_window("sevyn.window-ops", "Window Ops") != 0) {
             fprintf(stderr, "WINDOW-OPS FAIL: holder map failed\n");
             return 1;

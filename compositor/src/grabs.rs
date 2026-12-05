@@ -135,6 +135,11 @@ impl PointerGrab<GenesisState> for MoveGrab {
         let y = new_loc
             .y
             .clamp(union.loc.y, union.loc.y + union.size.h - MIN_VISIBLE_PX);
+        // C9: the drag wins over any in-flight animation (a no-op
+        // once the first motion has cancelled it).
+        if let Some(id) = self.id {
+            data.cancel_animation(id);
+        }
         data.space.map_element(self.window.clone(), (x, y), false);
         data.needs_redraw = true;
         // C7: the snap preview follows the pointer zone while
@@ -605,15 +610,24 @@ pub fn start_move_grab(data: &mut GenesisState, window: Window, serial: smithay:
         .unwrap_or(Point::from((0, 0)));
     let start_geometry = match pre_snap {
         Some(rect) => rect,
-        None => {
-            // The current size, pending-aware (see
-            // `window_current_size` in `tiling.rs`): the committed
-            // geometry lags a configure the client has not acked yet.
-            let size = id
-                .and_then(|id| data.window_current_size(id))
-                .unwrap_or_else(|| window.geometry().size);
-            Rectangle::new(start_window_location, size)
-        }
+        // The committed geometry (see `window_committed_rect`):
+        // while a geometry animation is in flight the space
+        // location is a transient intermediate, and a snap on
+        // release would restore to it instead of the geometry
+        // the last op set. (The drag anchor above stays the live
+        // location — the pointer delta applies to where the
+        // pixels are, not where they are headed.)
+        None => id
+            .and_then(|id| data.window_committed_rect(id))
+            .unwrap_or_else(|| {
+                // The current size, pending-aware (see
+                // `window_current_size` in `tiling.rs`): the committed
+                // geometry lags a configure the client has not acked yet.
+                let size = id
+                    .and_then(|id| data.window_current_size(id))
+                    .unwrap_or_else(|| window.geometry().size);
+                Rectangle::new(start_window_location, size)
+            }),
     };
     let pointer = data.pointer.clone();
     let start_data = grab_start_data(&pointer);

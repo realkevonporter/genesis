@@ -193,6 +193,13 @@ pub fn roundable_windows(state: &GenesisState) -> HashMap<Id, WlSurface> {
                     pending.states.contains(ToplevelState::Maximized),
                     pending.states.contains(ToplevelState::Fullscreen),
                 )
+                // C9: a window animating into/out of fullscreen is
+                // roundable for the transition — the pending
+                // Fullscreen bit is set at the animation's start,
+                // so `is_roundable` alone would drop its corners
+                // for the whole transition (the frame keeps the
+                // same exception — see `frame_specs`).
+                || state.animations.is_animating(record.id)
             })
         })
         .map(|record| {

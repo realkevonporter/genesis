@@ -210,8 +210,8 @@ use crate::{
     input as input_mod, marker, output as output_mod,
     render::{
         adopted_elements, cursor_element, default_cursor_element, lock_surface_elements,
-        popup_elements, send_frames, send_presentation_feedback, splice_adopted,
-        DrmGlesRenderElements, DrmRenderElements,
+        popup_elements, re_render_animated_windows, send_frames, send_presentation_feedback,
+        splice_adopted, wrap_animated_elements, DrmGlesRenderElements, DrmRenderElements,
     },
     rounded::{ensure_rounded_program, roundable_windows, rounded_element_for},
     runtime_bridge::BridgeServer,
@@ -983,6 +983,12 @@ fn create_gles_renderer(
 /// renders the primary's scene only.
 fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Error>> {
     let StandaloneLoop { state, drm, .. } = data;
+    // C9: advance the animation clock once per round, before any
+    // collect — progress is a pure function of wall-clock time, and
+    // while any animation is active `needs_redraw` stays set (see
+    // `advance_animations`). Runs even while paused, so an animation
+    // completes on schedule rather than freezing with the panel off.
+    state.advance_animations();
     if drm.paused {
         crate::capture::fail_pending_capture(state, "output paused");
         crate::screencopy::fail_pending_screencopy(state);
@@ -1544,7 +1550,7 @@ where
         .space
         .output_geometry(output)
         .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), state.output_size));
-    let mut space: Vec<E> = if state.is_locked() {
+    let space: Vec<E> = if state.is_locked() {
         lock_surface_elements(state, renderer, scale)
             .into_iter()
             .map(E::from)
@@ -1561,6 +1567,10 @@ where
             })
             .collect()
     };
+    // C9 Pass A: re-render transform-animating windows at their
+    // animated alpha, before the adoption splice and the rounding
+    // swap (see `render::re_render_animated_windows`).
+    let mut space = re_render_animated_windows(state, renderer, space, output, scale);
     if !state.is_locked() {
         // Stage 4: each adoption's clipped Chromium elements, spliced in
         // immediately above its Browser window's elements — the same
@@ -1635,7 +1645,17 @@ where
     R::TextureId: Clone + Texture + Send + 'static,
     R::Error: 'static,
 {
-    collect_drm_scene(state, renderer, output)
+    // C9 Pass B: the Pixman path has no rounding or frames, so the
+    // assembled scene is wrapped here (the GLES path wraps after
+    // its frame insertion — see `collect_drm_elements_gles`).
+    let elements = collect_drm_scene(state, renderer, output)?;
+    let output_scale = state.output_scale_for(output);
+    Ok(wrap_animated_elements(
+        state,
+        elements,
+        output,
+        output_scale,
+    ))
 }
 
 /// The GLES path's scene: the concrete enum, with normal-state
@@ -1710,6 +1730,11 @@ fn collect_drm_elements_gles(
     // where the dragged window will land.
     elements =
         crate::tiling::insert_snap_preview_elements(state, renderer, elements, scale, output_geo);
+    // C9 Pass B: wrap transform-animating windows in
+    // Relocate<Rescale<...>> around their animated centers — last,
+    // after every insertion, so the menu / switcher / overview /
+    // snap preview stay untransformed.
+    elements = wrap_animated_elements(state, elements, output, scale);
     Ok(elements)
 }
 

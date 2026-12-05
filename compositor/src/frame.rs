@@ -637,7 +637,8 @@ fn shadow_element(
         renderer,
         location,
         &buffer,
-        None,
+        // C9: the shadow fades with its window (frame alpha).
+        Some(spec.alpha),
         None,
         Some(rect.size),
         Kind::Unspecified,
@@ -668,6 +669,13 @@ struct FrameSpec {
     title: String,
     /// The registry app id — what selects the icon (see `icon.rs`).
     app_id: String,
+    /// The frame + shadow alpha this frame (C9): the transform
+    /// animation's alpha, fading 1→0 for a fullscreen-enter
+    /// geometry animation and 0→1 for unfullscreen, 1.0
+    /// otherwise (see `frame_alpha_for`). NOT part of the buffer
+    /// cache key — the raster is reused and only the element's
+    /// alpha changes, so no re-raster per animation frame.
+    alpha: f32,
 }
 
 /// Whether a window is the active app for its frame: it has keyboard
@@ -747,7 +755,12 @@ fn frame_specs(state: &GenesisState) -> Vec<FrameSpec> {
         let fullscreen = record
             .toplevel
             .with_pending_state(|pending| pending.states.contains(ToplevelState::Fullscreen));
-        if fullscreen {
+        // C9: a window animating into/out of fullscreen keeps its
+        // frame — the pending Fullscreen bit is set at the
+        // animation's start, so the skip rule would drop the frame
+        // for the whole transition; `frame_alpha_for` fades it out
+        // (entering) / in (leaving) instead.
+        if fullscreen && !state.animations.is_animating(record.id) {
             continue;
         }
         let maximized = record
@@ -779,6 +792,7 @@ fn frame_specs(state: &GenesisState) -> Vec<FrameSpec> {
             pressed: button_pressed,
             title: FrameText::display_title(&record.title, &record.app_id),
             app_id: record.app_id.clone(),
+            alpha: state.frame_alpha_for(record.id),
         });
     }
     specs
@@ -1251,7 +1265,8 @@ fn frame_element(
         renderer,
         location,
         &buffer,
-        None,
+        // C9: the frame fades with its window (frame alpha).
+        Some(spec.alpha),
         None,
         Some(spec.rect.size),
         Kind::Unspecified,
@@ -1357,6 +1372,7 @@ mod tests {
             pressed: None,
             title: "Terminal".to_string(),
             app_id: "terminal".to_string(),
+            alpha: 1.0,
         }
     }
 

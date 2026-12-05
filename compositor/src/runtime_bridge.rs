@@ -266,6 +266,15 @@ struct BridgeRequest {
     /// negative index deserializes and is refused as "malformed
     /// request" instead of failing the whole line's parse.
     index: Option<i32>,
+    /// Animations on / off, for `animation-config` only.
+    enabled: Option<bool>,
+    /// The base animation duration in ms, for `animation-config`
+    /// only (refused above 2000 ms — see
+    /// `MAX_ANIMATION_DURATION_MS`).
+    duration_ms: Option<u32>,
+    /// The animation curve name, for `animation-config` only
+    /// (`"ease-out"` / `"ease-in"` / `"ease-in-out"` / `"linear"`).
+    curve: Option<String>,
 }
 
 /// One output in a `display-status` reply.
@@ -360,6 +369,21 @@ struct BridgeResponse {
     /// should SIGKILL. Absent when the session id carries no pid.
     #[serde(skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
+    /// The animation config, for `animation-config` only (C9): the
+    /// config in effect after the op.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    animation: Option<AnimationConfigJson>,
+}
+
+/// The animation config, for `animation-config` replies (C9): the
+/// config in effect after the op. `curve` is the configured
+/// override's name, or `"default"` when each kind uses its own
+/// default curve.
+#[derive(Debug, Serialize)]
+struct AnimationConfigJson {
+    enabled: bool,
+    duration_ms: u32,
+    curve: String,
 }
 
 impl BridgeResponse {
@@ -382,6 +406,7 @@ impl BridgeResponse {
             workspaces: None,
             current: None,
             pid: None,
+            animation: None,
         }
     }
 
@@ -404,6 +429,7 @@ impl BridgeResponse {
             workspaces: None,
             current: None,
             pid: None,
+            animation: None,
         }
     }
 
@@ -426,6 +452,7 @@ impl BridgeResponse {
             workspaces: None,
             current: None,
             pid: None,
+            animation: None,
         }
     }
 
@@ -448,6 +475,7 @@ impl BridgeResponse {
             workspaces: None,
             current: None,
             pid: None,
+            animation: None,
         }
     }
 
@@ -481,6 +509,7 @@ impl BridgeResponse {
             workspaces: None,
             current: None,
             pid: None,
+            animation: None,
         }
     }
 
@@ -509,6 +538,7 @@ impl BridgeResponse {
             workspaces: None,
             current: None,
             pid: None,
+            animation: None,
         }
     }
 
@@ -533,6 +563,7 @@ impl BridgeResponse {
             workspaces: None,
             current: None,
             pid: None,
+            animation: None,
         }
     }
 
@@ -557,6 +588,7 @@ impl BridgeResponse {
             workspaces: Some(list.clone()),
             current: Some(list.current),
             pid: None,
+            animation: None,
         }
     }
 
@@ -581,6 +613,39 @@ impl BridgeResponse {
             workspaces: None,
             current: None,
             pid,
+            animation: None,
+        }
+    }
+
+    /// The `animation-config` reply (C9): the config in effect
+    /// after the op.
+    fn animation_ok(config: &crate::animation::AnimationConfig) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: "animation-config".to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: None,
+            workspaces: None,
+            current: None,
+            pid: None,
+            animation: Some(AnimationConfigJson {
+                enabled: config.enabled,
+                duration_ms: config.duration_ms,
+                curve: config
+                    .curve
+                    .map(|curve| curve.name().to_string())
+                    .unwrap_or_else(|| "default".to_string()),
+            }),
         }
     }
 }
@@ -1278,9 +1343,34 @@ fn handle_bridge_request(
             else {
                 return Some(BridgeResponse::err("close", "unknown session"));
             };
-            state.close_surface(record);
+            // C9: a close plays the Close animation (scale 1.0→0.96,
+            // alpha 1→0) and sends the close at its completion —
+            // `close_window` falls through to the immediate
+            // `close_surface` when animations are off, the window
+            // has no buffer, or it is unmapped.
+            state.close_window(record);
             state.needs_redraw = true;
             Some(BridgeResponse::ok("close", Some(session)))
+        }
+        // Animation config (Phase C9, see `animation.rs`):
+        // `{"v": 1, "op": "animation-config", "enabled": false}`
+        // disables all transitions (ops land instantly);
+        // `"duration_ms": 2000, "curve": "linear"` stretches them
+        // out on a linear curve (the check's deterministic
+        // mid-animation captures). Every field is optional — an
+        // absent field keeps its current value. A duration above
+        // 2000 ms or an unknown curve name is "malformed request"
+        // and the config is left untouched. The reply echoes the
+        // config in effect.
+        "animation-config" => {
+            match state.set_animation_config(
+                request.enabled,
+                request.duration_ms,
+                request.curve.as_deref(),
+            ) {
+                Ok(config) => Some(BridgeResponse::animation_ok(config)),
+                Err(error) => Some(BridgeResponse::err("animation-config", error)),
+            }
         }
         // Programmatic window ops (Phase C5, see `window_ops.rs`):
         // `window-move` / `window-resize` / `window-minimize` /
