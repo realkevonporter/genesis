@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use calloop::EventLoop;
 use smithay::{
+    backend::allocator::Buffer,
     backend::input::TabletToolDescriptor,
     backend::renderer::{element::memory::MemoryRenderBuffer, gles::GlesTexProgram},
     delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
@@ -114,6 +115,7 @@ use wayland_protocols_wlr::{
 use crate::{
     adoption::Adoption,
     cursor::{build_default_cursor_buffer, effective_shape, CursorTheme},
+    diag,
     display::{DisplayMode, DisplaySide, OutputDisplay, OutputRuntime, RememberedDisplay},
     drm::DrmRenderer,
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
@@ -1885,6 +1887,16 @@ impl DmabufHandler for GenesisState {
         dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
         notifier: smithay::wayland::dmabuf::ImportNotifier,
     ) {
+        // Defect-1 diagnostic: the buffer's fourcc + modifier at
+        // import time — the modifier is otherwise unobservable from
+        // the code, and it is what decides whether the secondary
+        // renderer can import the buffer.
+        let format = dmabuf.format();
+        diag!(
+            "dmabuf imported format={} modifier={:#x}",
+            format.code,
+            u64::from(format.modifier)
+        );
         let imported = match self.drm_renderer.as_mut() {
             Some(renderer) => renderer.import_dmabuf(&dmabuf).is_ok(),
             None => false,

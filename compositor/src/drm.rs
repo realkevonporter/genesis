@@ -303,6 +303,41 @@ impl DrmRenderer {
     }
 }
 
+/// The dmabuf formats every claimed DRM device can import: the
+/// intersection of the devices' `dmabuf_formats()` sets, for the
+/// client-facing `zwp_linux_dmabuf_v1` feedback (HDMI defect 1).
+///
+/// A `Format` is one (fourcc, modifier) pair, so the set
+/// intersection is per-format AND per-modifier: a tiled format the
+/// secondary renderer cannot import (Intel Y-tiling on the GF65's
+/// iGPU, which nouveau rejects and Pixman cannot map) is dropped
+/// from the advertisement, and clients allocate a buffer every
+/// renderer can import instead of one the secondary silently drops
+/// from its scene. A single device's intersection is the set itself,
+/// so single-GPU behaviour is unchanged.
+///
+/// There is deliberately no Linear-only fallback: each set IS the
+/// renderer's importable set (Pixman hardcodes its formats x
+/// Linear; GLES reports the EGL query result), so any `{code,
+/// Linear}` pair common to all devices is already in the
+/// intersection — a separate fallback could never add anything.
+/// An empty intersection advertises the empty set and clients fall
+/// back to SHM (correct, just not zero-copy).
+fn intersect_dmabuf_formats(sets: &[FormatSet]) -> FormatSet {
+    let mut sets = sets.iter();
+    let Some(first) = sets.next() else {
+        return FormatSet::default();
+    };
+    let mut acc = first.clone();
+    for other in sets {
+        acc = acc.intersection(other).cloned().collect();
+        if acc.iter().next().is_none() {
+            break;
+        }
+    }
+    acc
+}
+
 /// The GBM swapchain allocator behind the DRM compositor.
 /// (`GbmAllocator<A>` is generic over the fd type `A`, wrapping a
 /// `GbmDevice<A>` internally.)
@@ -1031,6 +1066,13 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
     // error for the round. Secondary outputs never propagate (see
     // the `render_device_*` helpers).
     let mut primary_result: Result<(), Box<dyn std::error::Error>> = Ok(());
+    // Defect-2 diagnostic (optional, off by default): time the
+    // primary render and each secondary device render, so the log
+    // names the slow renderer with numbers instead of a guess.
+    let render_timing = std::env::var("SEVYN_RENDER_TIMING")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let primary_started = Instant::now();
     match renderer {
         DrmRenderer::Gles(mut renderer) => {
             // Polish surface (b): compile the rounded-corner program on
@@ -1276,10 +1318,13 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
     // Secondary devices: each renders the same scene through its own
     // renderer (see the `render_device_*` helpers). Their errors are
     // logged there, never propagated.
+    let primary_ms = primary_started.elapsed().as_millis();
+    let mut secondary_ms: Vec<u128> = Vec::new();
     for device_state in drm.devices.iter_mut().skip(1) {
         let Some(renderer) = device_state.renderer.take() else {
             continue;
         };
+        let device_started = Instant::now();
         match renderer {
             DrmRenderer::Gles(mut renderer) => {
                 if render_device_gles(state, device_state, &mut renderer) {
@@ -1294,6 +1339,16 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                 device_state.renderer = Some(DrmRenderer::Pixman(renderer));
             }
         }
+        if render_timing {
+            secondary_ms.push(device_started.elapsed().as_millis());
+        }
+    }
+    if render_timing {
+        diag!(
+            "render timing primary_ms={} secondary_ms={:?}",
+            primary_ms,
+            secondary_ms
+        );
     }
     // The primary render's error propagates (as before): no frame
     // callbacks, and `needs_redraw` stays set so the next round
@@ -3441,21 +3496,42 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
     }
 
     // 8. The dmabuf global, so clients can submit zero-copy buffers:
-    // feedback built from the primary device's formats.
+    // feedback built from the intersection of ALL claimed devices'
+    // formats, so a buffer allocated against it imports on every
+    // renderer (HDMI defect 1: the secondary renderer silently
+    // drops surfaces whose Intel-tiled dmabufs it cannot import).
+    // An empty intersection advertises the empty set and clients
+    // fall back to SHM.
     let main_device = devices[0]
         .device_fd
         .dev_id()
         .map_err(|err| format!("cannot read DRM device id: {err}"))?;
-    let feedback = DmabufFeedbackBuilder::new(
-        main_device,
+    let mut all_formats: Vec<FormatSet> = Vec::with_capacity(devices.len());
+    all_formats.push(
         state
             .drm_renderer
             .as_ref()
             .expect("renderer just installed")
             .dmabuf_formats(),
-    )
-    .build()
-    .map_err(|err| format!("cannot build dmabuf feedback: {err}"))?;
+    );
+    for device in devices.iter().skip(1) {
+        all_formats.push(
+            device
+                .renderer
+                .as_ref()
+                .expect("secondary renderer installed")
+                .dmabuf_formats(),
+        );
+    }
+    let feedback_formats = intersect_dmabuf_formats(&all_formats);
+    marker!(
+        "DMABUF FEEDBACK devices={} formats={}",
+        all_formats.len(),
+        feedback_formats.iter().count()
+    );
+    let feedback = DmabufFeedbackBuilder::new(main_device, feedback_formats)
+        .build()
+        .map_err(|err| format!("cannot build dmabuf feedback: {err}"))?;
     state.dmabuf_global = Some(
         state
             .dmabuf_state
@@ -3892,6 +3968,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay::backend::allocator::{Format, Modifier};
 
     #[test]
     fn parse_scale_accepts_positive_scales() {
@@ -3926,6 +4003,96 @@ mod tests {
         assert!(parse_rotate("360").is_err());
         assert!(parse_rotate("-90").is_err());
         assert!(parse_rotate("ninety").is_err());
+    }
+
+    /// Build a `FormatSet` from (fourcc, modifier) pairs, for the
+    /// dmabuf-feedback tests.
+    fn formats(pairs: &[(Fourcc, Modifier)]) -> FormatSet {
+        pairs
+            .iter()
+            .map(|(code, modifier)| Format {
+                code: *code,
+                modifier: *modifier,
+            })
+            .collect()
+    }
+
+    /// A `FormatSet` as a sorted vec, so tests compare sets without
+    /// depending on insertion order (`FormatSet` has no `PartialEq`).
+    fn sorted(formats: &FormatSet) -> Vec<Format> {
+        let mut v: Vec<Format> = formats.iter().cloned().collect();
+        v.sort_by_key(|f| (f.code as u32, u64::from(f.modifier)));
+        v
+    }
+
+    /// The GF65 case (HDMI defect 1): the Intel primary advertises
+    /// Xrgb8888/Argb8888 with Y-tiling and Linear; the Pixman
+    /// secondary advertises Linear only. The feedback keeps exactly
+    /// the Linear pairs — the tiled pairs are dropped, so clients
+    /// allocate buffers the secondary can import.
+    #[test]
+    fn dmabuf_feedback_intersection_keeps_only_shared_pairs() {
+        let intel = formats(&[
+            (Fourcc::Xrgb8888, Modifier::I915_y_tiled),
+            (Fourcc::Xrgb8888, Modifier::Linear),
+            (Fourcc::Argb8888, Modifier::I915_y_tiled),
+            (Fourcc::Argb8888, Modifier::Linear),
+        ]);
+        let pixman = formats(&[
+            (Fourcc::Xrgb8888, Modifier::Linear),
+            (Fourcc::Argb8888, Modifier::Linear),
+        ]);
+        assert_eq!(
+            sorted(&intersect_dmabuf_formats(&[intel, pixman])),
+            sorted(&formats(&[
+                (Fourcc::Xrgb8888, Modifier::Linear),
+                (Fourcc::Argb8888, Modifier::Linear),
+            ]))
+        );
+    }
+
+    /// A fourcc code present on only one device is dropped from the
+    /// feedback, even if the other device shares a different code.
+    #[test]
+    fn dmabuf_feedback_intersection_drops_unshared_fourcc() {
+        let a = formats(&[
+            (Fourcc::Xrgb8888, Modifier::Linear),
+            (Fourcc::Argb8888, Modifier::Linear),
+        ]);
+        let b = formats(&[(Fourcc::Xrgb8888, Modifier::Linear)]);
+        assert_eq!(
+            sorted(&intersect_dmabuf_formats(&[a, b])),
+            sorted(&formats(&[(Fourcc::Xrgb8888, Modifier::Linear)]))
+        );
+    }
+
+    /// The same code with disjoint modifiers intersects to nothing:
+    /// a modifier is per-pair, not per-code.
+    #[test]
+    fn dmabuf_feedback_intersection_disjoint_modifiers_is_empty() {
+        let a = formats(&[(Fourcc::Xrgb8888, Modifier::I915_y_tiled)]);
+        let b = formats(&[(Fourcc::Xrgb8888, Modifier::Linear)]);
+        assert!(intersect_dmabuf_formats(&[a, b]).iter().next().is_none());
+    }
+
+    /// One device: the intersection is the set itself, so
+    /// single-GPU behaviour is unchanged.
+    #[test]
+    fn dmabuf_feedback_intersection_of_one_set_is_the_set() {
+        let only = formats(&[
+            (Fourcc::Xrgb8888, Modifier::I915_y_tiled),
+            (Fourcc::Xrgb8888, Modifier::Linear),
+        ]);
+        assert_eq!(
+            sorted(&intersect_dmabuf_formats(&[only.clone()])),
+            sorted(&only)
+        );
+    }
+
+    /// No devices: the empty set, not a panic.
+    #[test]
+    fn dmabuf_feedback_intersection_empty_input_is_empty() {
+        assert!(intersect_dmabuf_formats(&[]).iter().next().is_none());
     }
 
     /// The DRM scene list is front-to-back (topmost first): the
