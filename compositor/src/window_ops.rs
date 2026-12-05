@@ -188,6 +188,9 @@ pub struct WindowStatus {
     pub fullscreen: bool,
     pub activated: bool,
     pub urgent: bool,
+    /// Whether the window is always-on-top (Phase C8) — above
+    /// normal toplevels, below Top layer surfaces.
+    pub always_on_top: bool,
     /// The snap zone the window is snapped to, if any (Phase C7) —
     /// absent when the window is floating (or maximized, which is
     /// reported as `maximized` instead).
@@ -401,6 +404,7 @@ impl GenesisState {
             fullscreen,
             activated,
             urgent: self.manager_is_urgent(surface_id),
+            always_on_top: self.manager_is_always_on_top(surface_id),
             snap: self
                 .tiling
                 .snaps

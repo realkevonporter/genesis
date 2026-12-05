@@ -52,6 +52,7 @@
 //! failure (including DRM output lost), 2 usage error, 101 panic.
 
 mod adoption;
+mod always_on_top;
 mod backend;
 mod capture;
 mod clipboard;

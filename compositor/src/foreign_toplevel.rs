@@ -269,6 +269,11 @@ struct RetainedManagerState {
     saved_size: Option<Size<i32, Logical>>,
     maximized: bool,
     fullscreen: bool,
+    /// Whether the window was always-on-top (Phase C8). Retained
+    /// like maximized / fullscreen — unlike urgency, which is
+    /// transient — so a remapped always-on-top window stays
+    /// always-on-top.
+    always_on_top: bool,
     retained_at: Instant,
 }
 
@@ -289,6 +294,7 @@ impl RetainedManagerState {
         if !entry.minimized
             && !maximized
             && !fullscreen
+            && !entry.always_on_top
             && entry.saved_location.is_none()
             && entry.minimized_location.is_none()
             && entry.workspace_location.is_none()
@@ -306,6 +312,7 @@ impl RetainedManagerState {
             saved_size: entry.saved_size,
             maximized,
             fullscreen,
+            always_on_top: entry.always_on_top,
             retained_at: Instant::now(),
         })
     }
@@ -371,6 +378,16 @@ struct ManagedToplevel {
     /// cleared when the window gains keyboard focus. The Shell reads
     /// it through the bridge `window-status` op.
     urgent: bool,
+    /// Whether the window is always-on-top (Phase C8): its space
+    /// `z_index` is `ALWAYS_ON_TOP_Z_INDEX` (35) instead of
+    /// `RenderZindex::Shell` (30), so it renders above normal
+    /// windows and below Top layer surfaces. NOT part of the manager
+    /// `state` array — the protocol's enum has no always-on-top
+    /// value — and IS retained across a surface's death (see
+    /// `RetainedManagerState`): an always-on-top window that is
+    /// remapped stays always-on-top. The Shell reads it through the
+    /// bridge `window-status` op.
+    always_on_top: bool,
 }
 
 /// The manager global's state, owned by [`GenesisState`].
@@ -622,6 +639,48 @@ impl GenesisState {
         marker!("WINDOW URGENT CLEARED session={session} surface={surface_id}");
     }
 
+    /// Whether the toplevel is always-on-top (Phase C8), from its
+    /// manager entry (false when there is no entry yet).
+    pub(crate) fn manager_is_always_on_top(&self, surface_id: u64) -> bool {
+        self.foreign_toplevel_manager_state
+            .entry(surface_id)
+            .map(|entry| entry.always_on_top)
+            .unwrap_or(false)
+    }
+
+    /// Set / clear always-on-top on a toplevel (Phase C8). Creates
+    /// the manager entry first when there is none yet, so the flag
+    /// cannot be lost to the sync (same as `manager_set_urgent`).
+    /// Applies the layer at once: the window's space `z_index`
+    /// becomes `ALWAYS_ON_TOP_Z_INDEX` (35) or back to
+    /// `RenderZindex::Shell` (30), and the space is re-sorted with
+    /// a no-activation raise — `raise_element(window, false)` never
+    /// flips the Activated state; only the user's own raise
+    /// activates. A no-op change emits no marker. `raise_element`
+    /// is a no-op for an unmapped window, so a minimized window can
+    /// be flagged and returns to the top on restore. There is no
+    /// separate clear function: the only caller is the bridge op,
+    /// an explicit user action on a live window (unlike urgency,
+    /// nothing on the focus path clears it — so the C5
+    /// `clear_urgent` no-create lesson does not apply).
+    pub(crate) fn manager_set_always_on_top(&mut self, surface_id: u64, always_on_top: bool) {
+        self.ensure_entry_for_record(surface_id);
+        let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) else {
+            return;
+        };
+        if entry.always_on_top == always_on_top {
+            return;
+        }
+        entry.always_on_top = always_on_top;
+        let window = match self.registry.get(surface_id) {
+            Some(record) => record.window.clone(),
+            None => return,
+        };
+        window.override_z_index(crate::always_on_top::z_index_for(always_on_top));
+        self.space.raise_element(&window, false);
+        marker!("WINDOW ALWAYS-ON-TOP id={surface_id} always_on_top={always_on_top}");
+    }
+
     /// The last known location of a toplevel that is not currently
     /// mapped (Phase C5, for `window-status`): the location saved on
     /// minimize, else the location saved on maximize/fullscreen,
@@ -857,6 +916,7 @@ impl GenesisState {
             saved_size,
             minimized_location,
             workspace_location,
+            always_on_top,
         ) = match &retained {
             Some(retained) => (
                 retained.minimized,
@@ -865,8 +925,9 @@ impl GenesisState {
                 retained.saved_size,
                 retained.minimized_location,
                 retained.workspace_location,
+                retained.always_on_top,
             ),
-            None => (false, None, None, None, None, None),
+            None => (false, None, None, None, None, None, false),
         };
         self.foreign_toplevel_manager_state
             .toplevels
@@ -885,6 +946,7 @@ impl GenesisState {
                 minimized_location,
                 workspace_location,
                 urgent: false,
+                always_on_top,
             });
         let mut announced_state = state_bytes.to_vec();
         if let Some(retained) = retained {
@@ -925,6 +987,18 @@ impl GenesisState {
         else {
             return;
         };
+        // Phase C8: the new surface inherits the old window's layer
+        // — the z_index lives on the `Window`, and this is a new one.
+        // The window is already mapped by `place_window` at this
+        // point (or unmapped below, for a minimized restore — the
+        // stored z_index still sorts correctly on the later remap),
+        // so the re-sort raise lands it in the always-on-top band
+        // at once. `activate=false`: the restore must not flip the
+        // Activated state.
+        if retained.always_on_top {
+            window.override_z_index(crate::always_on_top::ALWAYS_ON_TOP_Z_INDEX);
+            self.space.raise_element(&window, false);
+        }
         let maximized = retained.maximized;
         let fullscreen = retained.fullscreen;
         let minimized = retained.minimized;
@@ -1746,10 +1820,19 @@ mod tests {
                 minimized_location: None,
                 workspace_location: None,
                 urgent: false,
+                always_on_top: false,
             }
         }
         // Plain windowed: nothing to restore.
         assert!(RetainedManagerState::capture(&entry(&[])).is_none());
+        // Always-on-top alone: retained, and only the flag.
+        let mut aot = entry(&[]);
+        aot.always_on_top = true;
+        let retained = RetainedManagerState::capture(&aot).expect("always-on-top retains");
+        assert!(retained.always_on_top);
+        assert!(!retained.maximized);
+        assert!(!retained.fullscreen);
+        assert!(!retained.minimized);
         // Maximized: retained, with the saved location + size.
         let mut maximized = entry(&[ManagerStateFlag::Maximized]);
         maximized.saved_location = Some(Point::from((176, 196)));
