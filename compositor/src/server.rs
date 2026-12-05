@@ -1308,9 +1308,12 @@ impl GenesisState {
         // (The adopted-chromium early return above routes through
         // `focus_adopted`, which focuses the Browser window — the
         // urgency lives on the Browser window's surface, and a
-        // manager activation reaches here too.)
+        // manager activation reaches here too.) The clear must not
+        // create the manager entry: a remapped surface gains focus
+        // before its old surface dies, and an early entry swallows
+        // the G4 retained-state restore.
         if let Some(id) = target_id {
-            self.manager_set_urgent(id, false);
+            self.manager_clear_urgent(id);
         }
         self.needs_redraw = true;
     }
