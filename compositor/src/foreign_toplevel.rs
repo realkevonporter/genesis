@@ -1375,7 +1375,16 @@ impl GenesisState {
         }
         toplevel.send_configure();
         if minimized {
-            let location = self.space.element_location(&window);
+            // C9: the pre-minimize location is the committed
+            // geometry — while a geometry animation is in flight,
+            // its target (the maximized rect for a
+            // maximized-then-minimized window), not the
+            // intermediate spot the pixels are passing through.
+            // The later unminimize maps at this location.
+            let location = self
+                .window_committed_rect(surface_id)
+                .map(|rect| rect.loc)
+                .or_else(|| self.space.element_location(&window));
             if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
                 entry.minimized_location = location;
             }

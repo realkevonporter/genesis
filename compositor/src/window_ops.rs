@@ -390,12 +390,22 @@ impl GenesisState {
                     pending.size,
                 )
             });
-        let size = pending_size.unwrap_or_else(|| record.window.geometry().size);
-        let location = self
+        let mut size = pending_size.unwrap_or_else(|| record.window.geometry().size);
+        let mut location = self
             .space
             .element_location(&record.window)
             .or_else(|| self.manager_saved_location(surface_id))
             .unwrap_or(Point::from((0, 0)));
+        // C9: while a geometry animation is in flight, the status
+        // reports the target — the size already does (the pending
+        // size is set at the op's start), and the pre-C9 contract
+        // is that the status reflects the geometry the op just
+        // set, not the transient intermediate the pixels are
+        // passing through.
+        if let Some(target) = self.geometry_target_for(surface_id) {
+            location = target.loc;
+            size = target.size;
+        }
         Ok(WindowStatus {
             surface_id,
             session: record.session.to_string(),

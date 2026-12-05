@@ -287,6 +287,29 @@ impl GenesisState {
         Some(pending.unwrap_or_else(|| record.window.geometry().size))
     }
 
+    /// A window's committed geometry: while a geometry animation
+    /// is in flight, its target rect — the geometry the last op
+    /// set, which the pixels are still moving toward; otherwise
+    /// the current space location + the pending-aware size (see
+    /// `window_current_size`). Status replies, snap restore
+    /// points, grab starts, and the pre-minimize save all read
+    /// this, so an op that arrives mid-animation observes the
+    /// committed geometry, not the transient intermediate the
+    /// space location happens to hold. (Under slow software
+    /// rendering a loop round can take ~200 ms, so the animation
+    /// barely advances between two bridge ops that arrive 200 ms
+    /// apart — the intermediate is usually still the from-rect.)
+    /// `None` when the window is unmapped (no space location).
+    pub(crate) fn window_committed_rect(&self, surface_id: u64) -> Option<Rectangle<i32, Logical>> {
+        if let Some(target) = self.geometry_target_for(surface_id) {
+            return Some(target);
+        }
+        let record = self.registry.get(surface_id)?;
+        let location = self.space.element_location(&record.window)?;
+        let size = self.window_current_size(surface_id)?;
+        Some(Rectangle::new(location, size))
+    }
+
     /// Clear a window's snap record without restoring (the window
     /// keeps its current geometry — it is no longer snapped). Used
     /// by the geometry-changing paths (see the module docs).
@@ -370,19 +393,14 @@ impl GenesisState {
         let restore = match (pre_snap, self.tiling.snaps.get(&surface_id)) {
             (Some(rect), _) => rect,
             (None, Some(record)) => record.pre_snap,
-            (None, None) => {
-                let location = self
-                    .space
-                    .element_location(&window)
-                    .unwrap_or(Point::from((0, 0)));
-                // The current size, pending-aware (see
-                // `window_current_size`): the committed geometry
-                // lags a configure the client has not acked yet.
-                let size = self
-                    .window_current_size(surface_id)
-                    .unwrap_or_else(|| window.geometry().size);
-                Rectangle::new(location, size)
-            }
+            // The committed geometry (see `window_committed_rect`):
+            // while a geometry animation is in flight the space
+            // location is a transient intermediate, and capturing
+            // it as the restore point would resurrect it on
+            // unsnap instead of the geometry the last op set.
+            (None, None) => self
+                .window_committed_rect(surface_id)
+                .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), window.geometry().size)),
         };
         self.apply_window_rect(surface_id, frame_rect);
         self.tiling.snaps.insert(

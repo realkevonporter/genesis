@@ -1072,6 +1072,26 @@ impl GenesisState {
         }
         out
     }
+
+    /// The target rect of a window's in-flight GEOMETRY animation,
+    /// if one is running. Transform animations have no geometry
+    /// target (they never move the window), so this is `None` for
+    /// them. The target is the window's committed geometry — the
+    /// geometry the last op set, which the pixels are still moving
+    /// toward. Status replies, snap restore points, grab starts,
+    /// and the pre-minimize save all read it (see
+    /// `window_committed_rect`): while the animation runs, the
+    /// space location is a transient intermediate, and an op that
+    /// arrives mid-animation must observe the committed geometry,
+    /// not the spot the pixels happen to be passing through.
+    pub(crate) fn geometry_target_for(&self, surface_id: u64) -> Option<Rectangle<i32, Logical>> {
+        let anim = self.animations.animations.get(&surface_id)?;
+        if anim.kind.is_geometry() {
+            Some(anim.to)
+        } else {
+            None
+        }
+    }
 }
 
 /// The Wayland-resource ids of a surface tree (the surface +

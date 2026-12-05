@@ -37,7 +37,11 @@
 #                         mid-animation (outside the growing window)
 #                         and red after; the holder logs intermediate
 #                         CONFIGURE sizes between 640x480 and
-#                         1278x758; status maximized=true after.
+#                         1278x758; status maximized=true after; the
+#                         maximize reply itself reports the target
+#                         geometry at once (committed-geometry rule
+#                         — the tiling check caught the stale
+#                         from-location in the reply).
 #   6. unmaximize         window-restore: (1100,750) background
 #                         mid-animation and after (back to 640x480),
 #                         center red after, maximized=false.
@@ -665,6 +669,15 @@ end_case "unminimize"
 begin_case
 REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-maximize\", \"session\": \"$HOLDER_SESSION\"}")"
 check_eq "$(jget "$REPLY" ok)" "true" "maximize" "maximize ok"
+# The reply reports the committed (target) geometry at once, even
+# though the pixels are still animating toward it — the tiling
+# check caught this: the status used to report the stale
+# from-location while the size already reported the target, so a
+# restore read mid-animation came back with the wrong y.
+check_eq "$(jget "$REPLY" window x)" "1" "maximize" "reply x is the target at once"
+check_eq "$(jget "$REPLY" window y)" "41" "maximize" "reply y is the target at once"
+check_eq "$(jget "$REPLY" window w)" "1278" "maximize" "reply width is the target at once"
+check_eq "$(jget "$REPLY" window h)" "758" "maximize" "reply height is the target at once"
 sleep 1
 capture1 "$WORK/boot1/max-mid.png"
 pixel_background "$WORK/boot1/max-mid.png" 1100 750 "maximize" "far corner is background mid-maximize"
@@ -688,6 +701,12 @@ end_case "maximize"
 begin_case
 REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-restore\", \"session\": \"$HOLDER_SESSION\"}")"
 check_eq "$(jget "$REPLY" ok)" "true" "unmaximize" "restore ok"
+# Same committed-geometry rule as the maximize case: the reply
+# reports the windowed target at once.
+check_eq "$(jget "$REPLY" window x)" "1" "unmaximize" "reply x is the target at once"
+check_eq "$(jget "$REPLY" window y)" "41" "unmaximize" "reply y is the target at once"
+check_eq "$(jget "$REPLY" window w)" "640" "unmaximize" "reply width is the target at once"
+check_eq "$(jget "$REPLY" window h)" "480" "unmaximize" "reply height is the target at once"
 sleep 1
 capture1 "$WORK/boot1/unmax-mid.png"
 pixel_background "$WORK/boot1/unmax-mid.png" 1100 750 "unmaximize" "far corner is background mid-unmaximize"
