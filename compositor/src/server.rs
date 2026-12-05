@@ -22,14 +22,16 @@ use std::sync::{Arc, Mutex};
 
 use calloop::EventLoop;
 use smithay::{
+    backend::input::TabletToolDescriptor,
     backend::renderer::{element::memory::MemoryRenderBuffer, gles::GlesTexProgram},
     delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
     delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
     delegate_idle_notify, delegate_input_method_manager, delegate_keyboard_shortcuts_inhibit,
     delegate_layer_shell, delegate_output, delegate_pointer_constraints, delegate_presentation,
     delegate_relative_pointer, delegate_seat, delegate_session_lock, delegate_shm,
-    delegate_single_pixel_buffer, delegate_text_input_manager, delegate_viewporter,
-    delegate_virtual_keyboard_manager, delegate_xdg_activation, delegate_xdg_shell,
+    delegate_single_pixel_buffer, delegate_tablet_manager, delegate_text_input_manager,
+    delegate_viewporter, delegate_virtual_keyboard_manager, delegate_xdg_activation,
+    delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface, PopupManager, Space, Window, WindowSurfaceType},
     input::{
         pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
@@ -68,7 +70,7 @@ use smithay::{
         },
         shm::{ShmHandler, ShmState},
         single_pixel_buffer::SinglePixelBufferState,
-        tablet_manager::TabletSeatHandler,
+        tablet_manager::{TabletManagerState, TabletSeatHandler},
         text_input::TextInputManagerState,
         viewporter::ViewporterState,
         virtual_keyboard::VirtualKeyboardManagerState,
@@ -123,6 +125,7 @@ use crate::{
     screencopy::ScreencopyState,
     session_lock::SessionLock,
     surface_registry::SurfaceRegistry,
+    tablet::TabletState,
     text::{FrameText, MenuText, FONT_NAME, MENU_FONT_NAME},
 };
 
@@ -259,6 +262,17 @@ pub struct GenesisState {
     #[allow(dead_code)]
     pub virtual_keyboard_state: VirtualKeyboardManagerState,
     pub ime: ImeState,
+
+    /// The `zwp_tablet_manager_v2` global (Phase C13). Created at
+    /// startup; retained so the global stays advertised.
+    #[allow(dead_code)]
+    pub tablet_manager_state: TabletManagerState,
+
+    // Phase C13: tablet state — the registered tablets + tools
+    // (Smithay handles), the tool cursor images clients set (recorded,
+    // not rendered in v1), and the per-tool routing state the
+    // `tablet-state` bridge op and the unit tests read.
+    pub tablet: TabletState,
 
     pub seat: Seat<Self>,
     /// The seat's keyboard handle (created once; Stage 2 has one seat).
@@ -1028,6 +1042,9 @@ impl GenesisState {
         // Phase C4: the pointer-constraints, relative-pointer and
         // keyboard-shortcuts-inhibit globals.
         let pointer_constraints = PointerConstraints::new(&dh);
+        // Phase C13: the tablet-manager global
+        // (`zwp_tablet_manager_v2`).
+        let tablet_manager_state = TabletManagerState::new::<Self>(&dh);
         // Clipboard: the `wl_data_device_manager` global (see
         // `clipboard.rs`). Data-control (`zwlr_`/`ext-`) is
         // deliberately not advertised: no clipboard-manager client
@@ -1171,6 +1188,8 @@ impl GenesisState {
             input_method_state,
             virtual_keyboard_state,
             ime: ImeState::default(),
+            tablet_manager_state,
+            tablet: TabletState::default(),
             seat,
             keyboard,
             pointer,
@@ -1827,6 +1846,7 @@ impl DmabufHandler for GenesisState {
 }
 
 delegate_dmabuf!(GenesisState);
+delegate_tablet_manager!(GenesisState);
 
 impl CompositorHandler for GenesisState {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -2104,13 +2124,16 @@ impl IdleNotifierHandler for GenesisState {
     }
 }
 
-// The cursor-shape protocol lets a client request a shape for a
-// tablet tool as well as for the pointer, so Smithay's
-// `delegate_cursor_shape!` requires `TabletSeatHandler`. Genesis has
-// no tablet hardware story and advertises no tablet global — this is
-// the empty implementation (the default `tablet_tool_image` is a
-// no-op), present only so the pointer half of cursor-shape works.
-impl TabletSeatHandler for GenesisState {}
+// The tablet protocol (Phase C13): the seat's tablet seat is the
+// source of tablet + tool handles (`input.rs` registers devices and
+// routes events through it); a client-set tool cursor image is
+// recorded in `TabletState` and NOT rendered in v1 — the cursor
+// renderer knows only the pointer cursor (see DESIGN.md).
+impl TabletSeatHandler for GenesisState {
+    fn tablet_tool_image(&mut self, tool: &TabletToolDescriptor, image: CursorImageStatus) {
+        self.tablet.note_tool_image(tool, image);
+    }
+}
 
 impl XdgActivationHandler for GenesisState {
     fn activation_state(&mut self) -> &mut XdgActivationState {

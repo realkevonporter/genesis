@@ -282,6 +282,20 @@ jobs:
       - name: Run the input-method check
         run: compositor/tests/input-method-check.sh
 
+      # The tablet check (C13): boots the same nested stack and
+      # proves the zwp_tablet_manager_v2 wiring — the global is
+      # advertised at v1 and binds, no tablet or tool is announced
+      # with no hardware attached, the tablet-state bridge op
+      # replies ok with tablets=[], and a second client can bind
+      # the manager and take a seat while the first stays alive.
+      # No new dependencies: the check builds its client from the
+      # installed wayland-protocols package. The routing half
+      # (proximity / axis / tip / button) is proven by the unit
+      # tests in tablet.rs — the nested backend delivers no tablet
+      # input, so no pen event can arrive in CI.
+      - name: Run the tablet check
+        run: compositor/tests/tablet-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

@@ -84,6 +84,7 @@ mod session_lock;
 mod shortcuts;
 mod surface_registry;
 mod switcher;
+mod tablet;
 mod text;
 mod tiling;
 mod window_ops;

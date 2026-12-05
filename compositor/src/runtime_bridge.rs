@@ -378,6 +378,11 @@ struct BridgeResponse {
     /// `osk-hide` / `osk-state` ops only (Phase C12).
     #[serde(skip_serializing_if = "Option::is_none")]
     summoned: Option<bool>,
+    /// The tablets, for the `tablet-state` op only (Phase C13):
+    /// one entry per registered tablet, each with the tools last
+    /// seen on it. Empty when no tablet is connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tablets: Option<Vec<crate::tablet::TabletStatusJson>>,
 }
 
 /// The animation config, for `animation-config` replies (C9): the
@@ -413,6 +418,7 @@ impl BridgeResponse {
             pid: None,
             animation: None,
             summoned: None,
+            tablets: None,
         }
     }
 
@@ -437,6 +443,7 @@ impl BridgeResponse {
             pid: None,
             animation: None,
             summoned: None,
+            tablets: None,
         }
     }
 
@@ -461,6 +468,7 @@ impl BridgeResponse {
             pid: None,
             animation: None,
             summoned: None,
+            tablets: None,
         }
     }
 
@@ -485,6 +493,7 @@ impl BridgeResponse {
             pid: None,
             animation: None,
             summoned: None,
+            tablets: None,
         }
     }
 
@@ -520,6 +529,7 @@ impl BridgeResponse {
             pid: None,
             animation: None,
             summoned: None,
+            tablets: None,
         }
     }
 
@@ -550,6 +560,7 @@ impl BridgeResponse {
             pid: None,
             animation: None,
             summoned: None,
+            tablets: None,
         }
     }
 
@@ -576,6 +587,7 @@ impl BridgeResponse {
             pid: None,
             animation: None,
             summoned: None,
+            tablets: None,
         }
     }
 
@@ -602,6 +614,7 @@ impl BridgeResponse {
             pid: None,
             animation: None,
             summoned: None,
+            tablets: None,
         }
     }
 
@@ -628,6 +641,7 @@ impl BridgeResponse {
             pid,
             animation: None,
             summoned: None,
+            tablets: None,
         }
     }
 
@@ -661,6 +675,7 @@ impl BridgeResponse {
                     .unwrap_or_else(|| "default".to_string()),
             }),
             summoned: None,
+            tablets: None,
         }
     }
 
@@ -685,6 +700,32 @@ impl BridgeResponse {
             pid: None,
             animation: None,
             summoned: Some(summoned),
+            tablets: None,
+        }
+    }
+
+    fn tablet_ok(op: &str, tablets: Vec<crate::tablet::TabletStatusJson>) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: None,
+            workspaces: None,
+            current: None,
+            pid: None,
+            animation: None,
+            summoned: None,
+            tablets: Some(tablets),
         }
     }
 }
@@ -1127,6 +1168,15 @@ fn handle_bridge_request(
             Some(BridgeResponse::osk_ok("osk-hide", false))
         }
         "osk-state" => Some(BridgeResponse::osk_ok("osk-state", state.ime.osk_summoned)),
+        // Tablet state (Phase C13, see `tablet.rs`): `{"v": 1,
+        // "op": "tablet-state"}` reports the registered tablets
+        // and the tools last seen on each (type, proximity, tip,
+        // pressure, tilt). Read-only: nothing about a tablet is
+        // configured through the bridge.
+        "tablet-state" => Some(BridgeResponse::tablet_ok(
+            "tablet-state",
+            state.tablet.status_json(),
+        )),
         // Display arrangement (HDMI P3, see `display.rs` + `drm.rs`):
         // `{"v": 1, "op": "display-mode", "mode": "extend",
         // "side": "left"}` arms extend (side defaults to "right");
