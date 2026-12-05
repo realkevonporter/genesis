@@ -520,6 +520,15 @@ pub fn cursor_element<R: Renderer + ImportAll>(
 where
     R::TextureId: Clone + 'static,
 {
+    // Phase C4: a locked pointer hides the compositor cursor (the
+    // client renders its own cursor at the hint position, or none
+    // at all — see `pointer_constraints.rs`, `sync_pointer_
+    // constraints`). `cursor_hidden` also covers the client's own
+    // `set_cursor(NULL)` hide, which already cleared
+    // `cursor_surface`, so this gate is a no-op for it.
+    if state.cursor_hidden {
+        return None;
+    }
     let (surface, hotspot) = state.cursor_surface.clone()?;
     let location =
         Point::<f64, Logical>::from((pointer.x - hotspot.x as f64, pointer.y - hotspot.y as f64));

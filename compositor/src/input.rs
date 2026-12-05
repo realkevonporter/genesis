@@ -120,7 +120,7 @@ use smithay::{
     desktop::{layer_map_for_output, LayerSurface, Window, WindowSurfaceType},
     input::{
         keyboard::FilterResult,
-        pointer::{AxisFrame, ButtonEvent, CursorIcon, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, CursorIcon, MotionEvent, RelativeMotionEvent},
         touch::{DownEvent, MotionEvent as TouchMotion, UpEvent},
     },
     reexports::{
@@ -499,17 +499,98 @@ fn resize_edge_for_zone(zone: FrameZone) -> Option<ResizeEdge> {
 
 /// Route a pointer motion event: update pointer focus to the leaf surface
 /// under the pointer (or clear it over empty space).
+///
+/// Absolute motion (winit + libinput absolute devices): the relative
+/// delta is synthesized from the attempted movement, since these
+/// backends report no relative deltas (the winit backend's
+/// `PointerMotionEvent` is `UnusedEvent`).
 pub fn pointer_motion(
     state: &mut GenesisState,
     location: Point<f64, Logical>,
     serial: Serial,
     time: u32,
 ) {
+    let previous = state.pointer_location;
+    let delta = location - previous;
+    route_pointer_motion(
+        state,
+        location,
+        serial,
+        time,
+        delta,
+        delta,
+        (time as u64) * 1000,
+    );
+}
+
+/// Route a relative pointer motion event (libinput): the backend
+/// reports real accelerated + unaccelerated deltas, and the absolute
+/// location accumulates the accelerated one. The constraint
+/// enforcement and the hit-test in `route_pointer_motion` are the
+/// same as for absolute motion — one routing function for both.
+pub fn pointer_relative_motion(
+    state: &mut GenesisState,
+    delta: Point<f64, Logical>,
+    delta_unaccel: Point<f64, Logical>,
+    utime: u64,
+    serial: Serial,
+    time: u32,
+) {
+    let attempted = state.pointer_location + delta;
+    route_pointer_motion(state, attempted, serial, time, delta, delta_unaccel, utime);
+}
+
+/// The one pointer-motion router, for absolute and relative motion
+/// alike. Enforces the active pointer constraint on the currently
+/// focused surface *before* the hit-test (see
+/// `pointer_constraints.rs`): a locked constraint holds the
+/// absolute location (the relative delta still flows to the client);
+/// a confined one clamps the attempted location to the constraint
+/// region; with no constraint the location is clamped to the output
+/// union as before. The relative event is emitted on every motion
+/// with a non-zero delta, alongside the absolute one — a client
+/// that bound a relative pointer gets the deltas either way.
+fn route_pointer_motion(
+    state: &mut GenesisState,
+    attempted: Point<f64, Logical>,
+    serial: Serial,
+    time: u32,
+    rel_delta: Point<f64, Logical>,
+    rel_unaccel: Point<f64, Logical>,
+    utime: u64,
+) {
     // Any input is activity: it resets the DPMS idle clock, tells the
     // idle-notifier, and wakes the display if it was powered off for
     // idle (see `idle.rs`). Every routing function below does the same;
     // these are the choke points for both backends.
     state.note_input_activity();
+    // Phase C4: constraint enforcement on the current focus (a
+    // constraint is only active while its surface has pointer
+    // focus). The relative delta is the *attempted* movement — the
+    // raw device movement, not the clamped one. A locked constraint
+    // holds the location and suppresses the absolute motion event
+    // entirely (see below) — the flag is carried out of the match
+    // for that.
+    let (location, locked) =
+        match state.pointer.current_focus().as_ref().and_then(|surface| {
+            crate::pointer_constraints::active_constraint(surface, &state.pointer)
+        }) {
+            Some(constraint) if constraint.locked => (state.pointer_location, true),
+            Some(constraint) => (
+                match (constraint.region.as_ref(), state.pointer_focus_origin) {
+                    (Some(region), Some(origin)) => {
+                        crate::pointer_constraints::clamp_to_region(region, origin, attempted)
+                    }
+                    // No region, or no recorded origin (cannot happen while
+                    // a constraint is active — the origin is set on the
+                    // focus computation that activated it): fall back to the
+                    // output clamp rather than wedging the pointer.
+                    _ => clamp_to_output(state, attempted),
+                },
+                false,
+            ),
+            None => (clamp_to_output(state, attempted), false),
+        };
     state.pointer_location = location;
     // The cursor is drawn at `pointer_location` at render time, and
     // both backends render only when `needs_redraw` is set — so motion
@@ -518,6 +599,11 @@ pub fn pointer_motion(
     state.needs_redraw = true;
     let hit = hit_test(state, location);
     let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
+    // The focused surface's global origin, for the pointer-constraints
+    // module (surface-local regions and cursor-position hints are
+    // translated through it). Updated on every focus computation, not
+    // just on focus change — the origin moves when the window does.
+    state.pointer_focus_origin = focus.as_ref().map(|(_, origin)| *origin);
     // Pointer focus is reported against the toplevel record that owns
     // the leaf surface under the pointer (subsurfaces are not registry
     // entries; the window is). A layer hit has no registry record, so
@@ -564,13 +650,35 @@ pub fn pointer_motion(
             );
         }
     }
-    let event = MotionEvent {
-        location,
-        serial,
-        time,
-    };
-    let pointer = state.pointer.clone();
-    pointer.motion(state, focus, &event);
+    // Relative motion first, then absolute: the client reads the
+    // deltas alongside the position they belong to. A zero delta
+    // (a re-delivered absolute position, or a libinput event with no
+    // movement) emits nothing — the client already has that position.
+    if rel_delta != Point::from((0.0, 0.0)) || rel_unaccel != Point::from((0.0, 0.0)) {
+        let relative = RelativeMotionEvent {
+            delta: rel_delta,
+            delta_unaccel: rel_unaccel,
+            utime,
+        };
+        let pointer = state.pointer.clone();
+        pointer.relative_motion(state, focus.clone(), &relative);
+    }
+    // No absolute motion while locked: the pointer did not move, and
+    // Smithay sends a `wl_pointer.motion` event for every
+    // `pointer.motion` call, even at an unchanged location — which
+    // would violate the lock (the client must see no absolute motion
+    // at all while locked; the pointer-constraints check asserts
+    // exactly that). The focus is unchanged too (the location is
+    // held), so there is nothing to report.
+    if !locked {
+        let event = MotionEvent {
+            location,
+            serial,
+            time,
+        };
+        let pointer = state.pointer.clone();
+        pointer.motion(state, focus, &event);
+    }
 }
 
 /// Route a pointer button event. On press, raise the window under the
@@ -641,6 +749,10 @@ pub fn pointer_button(
                 state.pointer_focus_id = focus_id;
                 state.pointer_focus_layer = focus_layer.clone();
                 state.pointer_focus_lock = focus_lock;
+                state.pointer_focus_origin = hit
+                    .as_ref()
+                    .and_then(|hit| hit.surface_focus())
+                    .map(|(_, o)| o);
                 marker!(
                     "POINTER FOCUS surface={} x={} y={}",
                     focus_id
@@ -1108,13 +1220,19 @@ pub fn dispatch_libinput_event(state: &mut GenesisState, event: InputEvent<Libin
             );
         }
         InputEvent::PointerMotion { event } => {
+            // Phase C4: libinput reports real relative deltas
+            // (accelerated + unaccelerated) — route them as relative
+            // motion, which accumulates the absolute location from
+            // them and emits the `zwp_relative_pointer` event.
             let serial = state.next_serial();
-            let delta = event.delta();
-            let location = clamp_to_output(
+            pointer_relative_motion(
                 state,
-                state.pointer_location + Point::<f64, Logical>::from((delta.x, delta.y)),
+                event.delta(),
+                event.delta_unaccel(),
+                event.time(),
+                serial,
+                event.time_msec(),
             );
-            pointer_motion(state, location, serial, event.time_msec());
         }
         InputEvent::PointerMotionAbsolute { event } => {
             let serial = state.next_serial();

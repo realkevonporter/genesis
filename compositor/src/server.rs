@@ -25,9 +25,10 @@ use smithay::{
     backend::renderer::{element::memory::MemoryRenderBuffer, gles::GlesTexProgram},
     delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
     delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
-    delegate_idle_notify, delegate_layer_shell, delegate_output, delegate_presentation,
-    delegate_seat, delegate_session_lock, delegate_shm, delegate_single_pixel_buffer,
-    delegate_viewporter, delegate_xdg_activation, delegate_xdg_shell,
+    delegate_idle_notify, delegate_keyboard_shortcuts_inhibit, delegate_layer_shell,
+    delegate_output, delegate_pointer_constraints, delegate_presentation,
+    delegate_relative_pointer, delegate_seat, delegate_session_lock, delegate_shm,
+    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface, PopupManager, Space, Window, WindowSurfaceType},
     input::{
         pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
@@ -112,6 +113,7 @@ use crate::{
     menu::{CachedMenuBuffer, MenuStore, OpenMenu},
     output as output_mod,
     output_management::{ModeKey, OutputManagementState},
+    pointer_constraints::PointerConstraints,
     runtime_bridge::{self, SessionId},
     screencopy::ScreencopyState,
     session_lock::SessionLock,
@@ -221,6 +223,12 @@ pub struct GenesisState {
     /// per-loop preferred-scale sync. Created at startup;
     /// retained so the global stays advertised.
     pub fractional_scale_state: crate::fractional_scale::FractionalScaleState,
+    /// Pointer constraints + relative pointer + keyboard-shortcuts
+    /// inhibit (Phase C4 — see `pointer_constraints.rs`): the three
+    /// globals + the constraint lifecycle state (cursor hint, lock
+    /// hide, active inhibitor). Created at startup; retained so the
+    /// globals stay advertised.
+    pub pointer_constraints: PointerConstraints,
     /// Clipboard (`wl_data_device`, see `clipboard.rs`): the
     /// `wl_data_device_manager` global + per-seat selection state.
     /// Created at startup; retained so the global stays advertised.
@@ -413,6 +421,12 @@ pub struct GenesisState {
     pub last_title_press: Option<(u64, u32)>,
     /// Last pointer location in output (logical) coordinates.
     pub pointer_location: Point<f64, Logical>,
+    /// Global origin of the surface under the pointer (the second
+    /// element of the focus hit), updated on every pointer-focus
+    /// computation. The pointer-constraints module reads it to
+    /// translate surface-local regions and cursor-position hints
+    /// into global coordinates (see `pointer_constraints.rs`).
+    pub pointer_focus_origin: Option<Point<f64, Logical>>,
     /// Surface id under the pointer, if any.
     pub pointer_focus_id: Option<u64>,
     /// Namespace of the layer surface under the pointer, if any (see
@@ -950,6 +964,9 @@ impl GenesisState {
         // Phase C3: the fractional-scale global
         // (`wp-fractional-scale-v1`).
         let fractional_scale_state = crate::fractional_scale::FractionalScaleState::new(&dh);
+        // Phase C4: the pointer-constraints, relative-pointer and
+        // keyboard-shortcuts-inhibit globals.
+        let pointer_constraints = PointerConstraints::new(&dh);
         // Clipboard: the `wl_data_device_manager` global (see
         // `clipboard.rs`). Data-control (`zwlr_`/`ext-`) is
         // deliberately not advertised: no clipboard-manager client
@@ -1075,6 +1092,7 @@ impl GenesisState {
             screencopy_state,
             output_management_state,
             fractional_scale_state,
+            pointer_constraints,
             data_device_state,
             session_lock_state,
             session_lock: SessionLock::default(),
@@ -1113,6 +1131,7 @@ impl GenesisState {
             icon_cache,
             serial_counter: 1,
             pointer_location: (0.0, 0.0).into(),
+            pointer_focus_origin: None,
             pointer_focus_id: None,
             pointer_focus_layer: None,
             frame_cursor_shape: None,
@@ -1435,6 +1454,10 @@ impl GenesisState {
         // preferred scale from its current output (see
         // `fractional_scale.rs`).
         crate::fractional_scale::FractionalScaleState::sync_preferred_scales(self);
+        // Phase C4: activate constraints whose surface gained focus,
+        // and end locks whose constraint went away (cursor restore +
+        // unlock warp — see `pointer_constraints.rs`).
+        PointerConstraints::sync_pointer_constraints(self);
     }
 
     /// Refresh a record's app id / title from the toplevel state. Emits a
@@ -1753,6 +1776,10 @@ impl SeatHandler for GenesisState {
         // offered to the newly focused client, and only that client
         // may set one (see `clipboard.rs`).
         crate::clipboard::note_keyboard_focus(self, seat, focused);
+        // Phase C4: a keyboard-shortcuts inhibitor follows keyboard
+        // focus too — active on its surface, inactive anywhere else
+        // (see `pointer_constraints.rs`).
+        PointerConstraints::note_keyboard_focus(self, focused);
         let label = focused.and_then(|surface| {
             self.registry
                 .by_object_id(&surface.id())
@@ -2044,6 +2071,9 @@ delegate_dispatch!(GenesisState: [ZwlrOutputModeV1: ModeKey] => OutputManagement
 delegate_dispatch!(GenesisState: [ZwlrOutputConfigurationV1: u64] => OutputManagementState);
 delegate_dispatch!(GenesisState: [ZwlrOutputConfigurationHeadV1: (u64, String)] => OutputManagementState);
 delegate_fractional_scale!(GenesisState);
+delegate_pointer_constraints!(GenesisState);
+delegate_relative_pointer!(GenesisState);
+delegate_keyboard_shortcuts_inhibit!(GenesisState);
 
 delegate_compositor!(GenesisState);
 delegate_shm!(GenesisState);
