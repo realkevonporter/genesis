@@ -373,6 +373,67 @@ fn render_frame(
     Ok(())
 }
 
+/// Apply a pending per-output runtime change on the nested
+/// backend (C2): the single output's scale/transform from its
+/// runtime record, the logical size, and a space refresh. There
+/// is no modeset — the winit window is the mode, and only the
+/// current size is a valid mode (see `modes_for_output`), so a
+/// mode request can only name it. The arrangement is meaningless
+/// with one output. The runtime record is the source of truth;
+/// the wl output state is brought to it, and the dirty flag is
+/// cleared. The caller (the loop) runs this once per round when
+/// the flag is set, mirroring the standalone backend's
+/// `apply_display_mode_change`.
+fn apply_output_runtime_nested(state: &mut GenesisState) {
+    let output = state.output.clone();
+    let name = output.name();
+    if let Some(runtime) = state.output_runtime.get(&name).copied() {
+        let current_scale = output.current_scale().integer_scale();
+        // The runtime record is the mode in effect: a client
+        // `set_custom_mode` (or a `set_mode` to a reported mode)
+        // changes it, and the wl output follows — the same way a
+        // real panel's mode event follows a modeset. The winit
+        // window stays its physical size; the compositor renders
+        // the logical output and the window scales it, like a
+        // panel showing a lower mode.
+        let target_mode = smithay::output::Mode {
+            size: Size::<i32, Physical>::from((
+                i32::from(runtime.mode.0),
+                i32::from(runtime.mode.1),
+            )),
+            refresh: i32::try_from(runtime.refresh).unwrap_or(0),
+        };
+        let mode_changed = output
+            .current_mode()
+            .map(|mode| mode.size != target_mode.size || mode.refresh != target_mode.refresh)
+            .unwrap_or(true);
+        if mode_changed
+            || runtime.scale != current_scale
+            || runtime.transform != output.current_transform()
+        {
+            output.change_current_state(
+                Some(target_mode),
+                Some(runtime.transform),
+                // `output::Scale` (the wl-output scale enum), not
+                // `utils::Scale` (the render-element scale).
+                Some(smithay::output::Scale::Integer(runtime.scale)),
+                Some(Point::from((0, 0))),
+            );
+            state.output_scale = runtime.scale;
+            state.output_transform = runtime.transform;
+        }
+        // The logical size follows the runtime mode (the mode in
+        // effect) through the runtime scale/transform.
+        let physical =
+            Size::<i32, Physical>::from((i32::from(runtime.mode.0), i32::from(runtime.mode.1)));
+        state.output_size =
+            crate::display::logical_size(physical, runtime.scale, runtime.transform);
+        state.space.refresh();
+        state.needs_redraw = true;
+    }
+    state.display_mode_dirty = false;
+}
+
 /// Run the nested compositor until shutdown. Returns `Ok(())` on a clean
 /// exit (signal or window close); errors are fatal startup/runtime
 /// failures and are reported by `main`.
@@ -430,9 +491,28 @@ pub fn run(
         let status = winit.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
                 // The parent compositor resized our window: the output
-                // follows it (scale stays 1 in Stage 2).
-                let logical = Size::from((size.w, size.h));
-                state.output_size = logical;
+                // follows it. The logical size is the window size
+                // through the runtime scale/transform (C2 — scale 1
+                // in Stage 2, until a protocol client changes it).
+                let physical = Size::from((size.w, size.h));
+                let name = state.output.name();
+                let (scale, transform) = state
+                    .output_runtime
+                    .get(&name)
+                    .map(|runtime| (runtime.scale, runtime.transform))
+                    .unwrap_or((1, Transform::Normal));
+                state.output_size = crate::display::logical_size(physical, scale, transform);
+                state.output_physical_size = physical;
+                // Phase C2: the mode IS the window size — the
+                // runtime record tracks it, so the protocol head
+                // advertises the new mode.
+                if let Some(record) = state.output_runtime.get_mut(&name) {
+                    record.mode = (
+                        u16::try_from(size.w).unwrap_or(0),
+                        u16::try_from(size.h).unwrap_or(0),
+                    );
+                    record.refresh = 60_000;
+                }
                 state.output.change_current_state(
                     Some(Mode {
                         size: Size::<i32, Physical>::from((size.w, size.h)),
@@ -444,6 +524,10 @@ pub fn run(
                 );
                 state.space.refresh();
                 state.needs_redraw = true;
+                // Phase C2: the head's mode changed — broadcast the
+                // new mode list + current mode to bound managers.
+                let dh = state.dh.clone();
+                crate::output_management::OutputManagementState::broadcast(&mut state, &dh);
             }
             WinitEvent::Input(event) => input::dispatch_input_event(&mut state, event),
             WinitEvent::CloseRequested => {
@@ -520,6 +604,17 @@ pub fn run(
                 diag!("input: display wake (nested mode: DPMS is a no-op)")
             }
             None => {}
+        }
+
+        // Phase C2: a pending output-management / bridge display
+        // change applies here — the nested backend has no modeset
+        // (the winit window IS the panel), so the apply is the wl
+        // output state + the logical size + a space refresh (see
+        // `apply_output_runtime_nested`, below). The mode follows
+        // the runtime record, so a client `set_custom_mode` shows
+        // up as a wl mode event; the window itself does not resize.
+        if state.display_mode_dirty {
+            apply_output_runtime_nested(&mut state);
         }
 
         if state.needs_redraw {
