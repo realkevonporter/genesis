@@ -127,7 +127,9 @@ use smithay::{
     reexports::{
         input::{
             event::{
-                pointer::ButtonState as InputButtonState, tablet_tool::TipState as InputTipState,
+                pointer::ButtonState as InputButtonState,
+                switch::{Switch as InputSwitch, SwitchState as InputSwitchState},
+                tablet_tool::TipState as InputTipState,
             },
             DeviceCapability as InputDeviceCapability,
         },
@@ -2297,6 +2299,29 @@ pub fn dispatch_libinput_event(state: &mut GenesisState, event: InputEvent<Libin
                 serial,
                 event.time_msec(),
             );
+        }
+        InputEvent::SwitchToggle { event } => {
+            // Phase C15: the lid switch. The input crate's inherent
+            // methods shadow Smithay's trait methods (the C13
+            // lesson), so call the inherent ones: `switch()` is the
+            // input crate's (`Option<InputSwitch>`), `switch_state()`
+            // the input crate's (`InputSwitchState`). For the lid,
+            // `On` is closed and `Off` is opened (documented in the
+            // vendored `input` 0.9.1 source). TabletMode (a
+            // convertible flipping) is logged and ignored — C15 is
+            // lid-only by scope. `Switch` is non-exhaustive, so a
+            // future switch kind falls through to the wildcard.
+            match event.switch() {
+                Some(InputSwitch::Lid) => {
+                    let closed = event.switch_state() == InputSwitchState::On;
+                    state.on_lid_switch(closed);
+                }
+                Some(InputSwitch::TabletMode) => {
+                    diag!("tablet-mode switch ignored (C15: lid only)");
+                }
+                Some(_) => {}
+                None => {}
+            }
         }
         _ => {}
     }

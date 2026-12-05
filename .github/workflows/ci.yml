@@ -317,6 +317,22 @@ jobs:
       - name: Run the accessibility check
         run: compositor/tests/accessibility-check.sh
 
+      # The suspend check (C15): boots the same nested stack and
+      # proves the suspend / lid wiring — the power-state bridge op
+      # (defaults: lid open, policy sleep, phase awake), a simulated
+      # lid close suspending after the 1 s lock grace (dry run in
+      # nested mode: the phase machine runs, the executor writes
+      # nothing), a lid open waking, the clamshell policy holding
+      # the internal panel off with no suspend, a menu suspend, a
+      # malformed policy rejected, and the lid-simulate test hook
+      # gated on SEVYN_TEST_LID=1 (a second boot without it refuses).
+      # No new dependencies: the check needs only Xvfb, Weston and
+      # the bridge helpers. The libinput SwitchToggle arm and the
+      # real sysfs write are proven by the unit tests in power.rs
+      # and on the GF65 after merge.
+      - name: Run the suspend check
+        run: compositor/tests/suspend-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

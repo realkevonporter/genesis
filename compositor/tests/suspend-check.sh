@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# suspend-check.sh — the suspend / lid check (Phase C15).
+#
+# Boots the nested compositor under a headless parent compositor and
+# proves the C15 wiring with bridge ops against the nested backend's
+# single output (1280x800, SEVYN-1). There is no lid switch in the
+# sandbox — no /dev/input, no uinput, and the nested backend delivers
+# no switch events — so the libinput SwitchToggle arm is proven by
+# the `lid-simulate` test hook (gated on `SEVYN_TEST_LID=1`), and the
+# real lid close/open is proven on the GF65 after merge (see
+# DESIGN.md). Nested has no kernel to suspend, so a suspend is a dry
+# run: the phase machine still runs (lock grace, phase, events,
+# DPMS), the executor writes nothing, and the resume path proves
+# the state machine without touching the host. The real sysfs write
+# is proven by the unit tests in power.rs (override path) and on the
+# GF65.
+#
+#   1. power-state-default  power-state replies ok: lid open,
+#                         policy sleep, phase awake, 0 suspends,
+#                         0 resumes, DPMS on.
+#   2. lid-close-sleeps   lid-simulate closed=true: lid closed,
+#                         phase pre-suspend; after the 1 s lock
+#                         grace the dry-run suspend + resume
+#                         completes (phase awake, 1 suspend, 1
+#                         resume) and the log carries SUSPENDING
+#                         reason=lid-closed + RESUMED.
+#   3. lid-open-wakes     lid-simulate closed=false: lid open,
+#                         phase awake, log carries "lid opened".
+#   4. policy-clamshell   power-lid-policy clamshell, then a lid
+#                         close with external=true: no suspend
+#                         (still 1 suspend), internal panel off,
+#                         DPMS re-apply logged; lid open clears the
+#                         panel hold; policy back to sleep.
+#   5. power-suspend-menu power-suspend reason=menu: after the
+#                         grace, 2 suspends / 2 resumes, log
+#                         carries SUSPENDING reason=menu.
+#   6. malformed-policy   power-lid-policy with a bogus policy (and
+#                         with no policy) replies ok=false.
+#   7. lid-simulate-gated a second boot WITHOUT SEVYN_TEST_LID=1:
+#                         lid-simulate replies ok=false (the test
+#                         hook must not fire in production), while
+#                         power-state still works.
+#
+# What this check does NOT prove: a real lid switch event reaching
+# the compositor (no switch device in the sandbox), the sysfs write
+# to /sys/power/state on real hardware, the DRM pause/activate
+# around a real suspend, or the desktop surviving a real resume.
+# Those are GF65 proofs, owed after merge.
+#
+# The parent stack is the same as tablet-check.sh: Xvfb ->
+# headless Weston (x11 backend) -> nested compositor.
+#
+# Usage:
+#   compositor/tests/suspend-check.sh
+#
+# Environment (all optional):
+#   SEVYN_COMPOSITOR_BIN  path to sevyn-compositor
+#                          (default: compositor/target/debug/sevyn-compositor)
+#   DISPLAY_NUMBER        X display number for Xvfb (default: 99)
+#   SUSPEND_TIMEOUT       seconds per wait step (default: 30)
+#
+# Exit 0 when every case passes, non-zero otherwise. All processes
+# are killed on exit (success or failure).
+
+set -u
+cd "$(dirname "$0")/../.." || exit 1
+
+COMPOSITOR_BIN="${SEVYN_COMPOSITOR_BIN:-compositor/target/debug/sevyn-compositor}"
+DISPLAY_NUMBER="${DISPLAY_NUMBER:-99}"
+TIMEOUT="${SUSPEND_TIMEOUT:-30}"
+
+WORK="$(mktemp -d /tmp/sevyn-suspend-check.XXXXXX)"
+mkdir -p "$WORK/boot1/run" "$WORK/boot2/run"
+COMPOSITOR_LOG1="$WORK/boot1/compositor.log"
+COMPOSITOR_ERR1="$WORK/boot1/compositor.err"
+COMPOSITOR_LOG2="$WORK/boot2/compositor.log"
+COMPOSITOR_ERR2="$WORK/boot2/compositor.err"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+CASE_FAIL=0
+
+ledger_pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    echo "suspend-check: $1: PASS"
+}
+
+ledger_fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    echo "suspend-check: $1: FAIL: $2" >&2
+}
+
+# fail <message>: infrastructure failure — abort the whole check.
+fail() {
+    echo "suspend-check: FAIL: $*" >&2
+    for log in "$COMPOSITOR_LOG1" "$COMPOSITOR_LOG2"; do
+        echo "suspend-check: --- $log ---" >&2
+        cat "$log" >&2 || true
+    done
+    for log in "$COMPOSITOR_ERR1" "$COMPOSITOR_ERR2"; do
+        echo "suspend-check: --- $log ---" >&2
+        tail -20 "$log" >&2 || true
+    done
+    exit 1
+}
+
+cleanup() {
+    for pid_file in "$WORK"/boot1/*.pid "$WORK"/boot2/*.pid; do
+        [ -f "$pid_file" ] || continue
+        kill "$(cat "$pid_file")" 2>/dev/null || true
+    done
+    sleep 1
+    for pid_file in "$WORK"/boot1/*.pid "$WORK"/boot2/*.pid; do
+        [ -f "$pid_file" ] || continue
+        kill -9 "$(cat "$pid_file")" 2>/dev/null || true
+    done
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# wait_for <file> <pattern> [description]: poll until the pattern appears.
+wait_for() {
+    local file="$1" pattern="$2" what="${3:-$pattern}"
+    local deadline=$((SECONDS + TIMEOUT))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if [ -f "$file" ] && grep -q -- "$pattern" "$file"; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    fail "timed out waiting for $what (pattern: $pattern)"
+}
+
+# begin_case / end_case <name>: a case fails when any check_eq inside it
+# mismatched; otherwise it passes.
+begin_case() { CASE_FAIL=0; }
+end_case() { [ "$CASE_FAIL" -eq 0 ] && ledger_pass "$1"; }
+
+# check_eq <actual> <expected> <case> <what>: ledger a mismatch.
+check_eq() {
+    if [ "$1" != "$2" ]; then
+        CASE_FAIL=1
+        ledger_fail "$3" "$4: expected [$2], got [$1]"
+        return 1
+    fi
+    return 0
+}
+
+# check_contains <file> <pattern> <case> <what>: ledger when absent.
+check_contains() {
+    if ! grep -q -- "$2" "$1"; then
+        CASE_FAIL=1
+        ledger_fail "$3" "$4: pattern [$2] not found in $1"
+        return 1
+    fi
+    return 0
+}
+
+# check_absent <file> <pattern> <case> <what>: ledger when present.
+check_absent() {
+    if grep -q -- "$2" "$1" 2>/dev/null; then
+        CASE_FAIL=1
+        ledger_fail "$3" "$4: pattern [$2] found in $1, expected absent"
+        return 1
+    fi
+    return 0
+}
+
+[ -x "$COMPOSITOR_BIN" ] || fail "compositor binary not found: $COMPOSITOR_BIN (run cargo build first)"
+command -v Xvfb >/dev/null || fail "Xvfb not found"
+command -v weston >/dev/null || fail "weston not found"
+command -v python3 >/dev/null || fail "python3 not found"
+
+# --- JSON helper ------------------------------------------------------------
+# jget.py <json> <key> [key...]: walk the keys, print the value ("true" /
+# "false" for booleans, "" when missing, "[]" for an empty list).
+cat >"$WORK/jget.py" <<'PYEOF'
+import json
+import sys
+
+d = json.loads(sys.argv[1])
+for k in sys.argv[2:]:
+    if isinstance(d, dict):
+        d = d.get(k, "")
+    else:
+        d = ""
+if isinstance(d, bool):
+    print("true" if d else "false")
+elif d is None:
+    print("")
+else:
+    print(d)
+PYEOF
+
+jget() {
+    python3 "$WORK/jget.py" "$1" "${@:2}"
+}
+
+# --- Bridge helper ----------------------------------------------------------
+# bridge.py <socket> <raw-line>: send one request line, print the reply
+# line (waits up to 10 s). Exits 1 with "EOF (no reply)" when the peer closes
+# without answering. The compositor also pushes async events on the
+# bridge (e.g. a `lid-changed` event after a lid-simulate): those
+# lines carry no "ok" field, so they are skipped — the reply is the
+# first line that parses as JSON with an "ok" key.
+cat >"$WORK/bridge.py" <<'PYEOF'
+import json
+import socket
+import sys
+
+path, payload = sys.argv[1], sys.argv[2]
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(10)
+sock.connect(path)
+sock.sendall(payload.encode() + b"\n")
+buf = b""
+while True:
+    while b"\n" not in buf:
+        try:
+            chunk = sock.recv(4096)
+        except ConnectionResetError:
+            # The peer closed with our request still unread: the socket
+            # resets instead of a clean EOF. Same meaning — no reply.
+            chunk = b""
+        if not chunk:
+            print("EOF (no reply)", file=sys.stderr)
+            sys.exit(1)
+        buf += chunk
+    line, buf = buf.split(b"\n", 1)
+    try:
+        message = json.loads(line.decode())
+    except ValueError:
+        continue
+    if isinstance(message, dict) and "ok" in message:
+        print(line.decode().strip())
+        sys.exit(0)
+    # An async event (no "ok"): skip it and keep reading.
+PYEOF
+
+# --- Parent stack -----------------------------------------------------------
+# start_stack <boot-dir> <display-number> [compositor args...]: Xvfb ->
+# Weston -> nested compositor. Sets the globals for that boot:
+# RUNTIME_DIR, COMPOSITOR_LOG, COMPOSITOR_ERR, COMPOSITOR_PID.
+# The compositor inherits SEVYN_TEST_LID from this script's
+# environment at spawn time: export it before boot 1, unset it
+# before boot 2.
+start_stack() {
+    local boot_dir="$1" display_number="$2"
+    shift 2
+    RUNTIME_DIR="$boot_dir/run"
+    COMPOSITOR_LOG="$boot_dir/compositor.log"
+    COMPOSITOR_ERR="$boot_dir/compositor.err"
+    export DISPLAY=":$display_number"
+    export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+    Xvfb ":$display_number" -screen 0 1280x800x24 >"$boot_dir/xvfb.log" 2>&1 &
+    echo $! >"$boot_dir/xvfb.pid"
+    sleep 2
+    kill -0 "$(cat "$boot_dir/xvfb.pid")" 2>/dev/null || fail "Xvfb failed to start (see $boot_dir/xvfb.log)"
+    weston --backend=x11-backend.so --socket=wayland-1 --width=1280 --height=800 \
+        >"$boot_dir/weston.log" 2>&1 &
+    echo $! >"$boot_dir/weston.pid"
+    local deadline=$((SECONDS + TIMEOUT))
+    while [ ! -S "$RUNTIME_DIR/wayland-1" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
+    [ -S "$RUNTIME_DIR/wayland-1" ] || fail "weston socket never appeared (see $boot_dir/weston.log)"
+    WAYLAND_DISPLAY=wayland-1 "$COMPOSITOR_BIN" --socket sevyn-nested-test --size 1280x800 "$@" \
+        >"$COMPOSITOR_LOG" 2>"$COMPOSITOR_ERR" &
+    echo $! >"$boot_dir/compositor.pid"
+    COMPOSITOR_PID="$(cat "$boot_dir/compositor.pid")"
+    wait_for "$COMPOSITOR_LOG" "SEVYN READY socket=sevyn-nested-test" "compositor READY"
+    wait_for "$COMPOSITOR_LOG" "SEVYN FIRST FRAME PRESENTED" "first presented frame"
+}
+
+# stop_stack <boot-dir>: clean SIGTERM shutdown; the compositor must exit
+# 0 with a clean-shutdown marker.
+stop_stack() {
+    local boot_dir="$1"
+    local pid
+    pid="$(cat "$boot_dir/compositor.pid")"
+    kill -TERM "$pid"
+    local deadline=$((SECONDS + TIMEOUT))
+    while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
+    kill -0 "$pid" 2>/dev/null && fail "compositor did not exit on SIGTERM"
+    wait "$pid"
+    local status=$?
+    [ "$status" -eq 0 ] || fail "compositor exited with status $status, not 0"
+    grep -q "SEVYN SHUTDOWN clean" "$boot_dir/compositor.log" || fail "missing SHUTDOWN clean marker"
+}
+
+# bridge1 <raw-line>: one bridge roundtrip on boot 1's socket.
+bridge1() {
+    python3 "$WORK/bridge.py" "$WORK/boot1/run/sevyn-compositor.sock" "$1"
+}
+
+# bridge2 <raw-line>: one bridge roundtrip on boot 2's socket.
+bridge2() {
+    python3 "$WORK/bridge.py" "$WORK/boot2/run/sevyn-compositor.sock" "$1"
+}
+
+# ============================ BOOT 1 =======================================
+# The lid-simulate test hook is on for this boot.
+export SEVYN_TEST_LID=1
+start_stack "$WORK/boot1" "$DISPLAY_NUMBER"
+
+# --- 1. power-state-default -------------------------------------------------
+begin_case
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "power-state-default" "power-state ok"
+check_eq "$(jget "$reply" op)" "power-state" "power-state-default" "power-state op"
+check_eq "$(jget "$reply" power lid_closed)" "false" "power-state-default" "lid open at boot"
+check_eq "$(jget "$reply" power lid_policy)" "sleep" "power-state-default" "default policy is sleep"
+check_eq "$(jget "$reply" power phase)" "awake" "power-state-default" "phase awake at boot"
+check_eq "$(jget "$reply" power suspend_count)" "0" "power-state-default" "no suspends yet"
+check_eq "$(jget "$reply" power resume_count)" "0" "power-state-default" "no resumes yet"
+check_eq "$(jget "$reply" power dpms_on)" "true" "power-state-default" "DPMS on at boot"
+end_case "power-state-default"
+
+# --- 2. lid-close-sleeps ----------------------------------------------------
+begin_case
+reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": true}")" || fail "lid-simulate bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "lid-close-sleeps" "lid-simulate ok"
+check_eq "$(jget "$reply" power lid_closed)" "true" "lid-close-sleeps" "lid closed after simulate"
+check_eq "$(jget "$reply" power phase)" "pre-suspend" "lid-close-sleeps" "phase pre-suspend during the lock grace"
+# Past the 1 s lock grace: the dry-run suspend + resume completes.
+sleep 3
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" power phase)" "awake" "lid-close-sleeps" "phase awake after the suspend cycle"
+check_eq "$(jget "$reply" power suspend_count)" "1" "lid-close-sleeps" "one suspend after the lid close"
+check_eq "$(jget "$reply" power resume_count)" "1" "lid-close-sleeps" "one resume after the lid close"
+check_contains "$COMPOSITOR_LOG1" "SUSPENDING reason=lid-closed" "lid-close-sleeps" "SUSPENDING marker with the lid reason"
+check_contains "$COMPOSITOR_LOG1" "RESUMED after 1 suspend" "lid-close-sleeps" "RESUMED marker after the first suspend"
+end_case "lid-close-sleeps"
+
+# --- 3. lid-open-wakes ------------------------------------------------------
+begin_case
+reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": false}")" || fail "lid-simulate bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "lid-open-wakes" "lid-simulate ok"
+check_eq "$(jget "$reply" power lid_closed)" "false" "lid-open-wakes" "lid open after simulate"
+check_eq "$(jget "$reply" power phase)" "awake" "lid-open-wakes" "phase awake after the lid opens"
+check_contains "$COMPOSITOR_LOG1" "LID OPENED" "lid-open-wakes" "LID OPENED marker in the log"
+end_case "lid-open-wakes"
+
+# --- 4. policy-clamshell ----------------------------------------------------
+begin_case
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-lid-policy\", \"policy\": \"clamshell\"}")" || fail "power-lid-policy bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "policy-clamshell" "power-lid-policy ok"
+check_eq "$(jget "$reply" power lid_policy)" "clamshell" "policy-clamshell" "policy is clamshell"
+# Lid close with an external display: no suspend, internal panel off.
+reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": true, \"external\": true}")" || fail "lid-simulate bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "policy-clamshell" "lid-simulate ok"
+check_eq "$(jget "$reply" power lid_closed)" "true" "policy-clamshell" "lid closed after simulate"
+check_eq "$(jget "$reply" power internal_panel_off)" "true" "policy-clamshell" "internal panel held off in clamshell"
+check_eq "$(jget "$reply" power phase)" "awake" "policy-clamshell" "no suspend in clamshell"
+sleep 2
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" power suspend_count)" "1" "policy-clamshell" "still one suspend — clamshell did not suspend"
+check_eq "$(jget "$reply" power internal_panel_off)" "true" "policy-clamshell" "internal panel still held off"
+check_contains "$COMPOSITOR_ERR1" "internal panel DPMS apply" "policy-clamshell" "DPMS re-apply logged on the clamshell transition"
+# Lid open clears the panel hold; policy back to sleep.
+reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": false}")" || fail "lid-simulate bridge failed"
+check_eq "$(jget "$reply" power internal_panel_off)" "false" "policy-clamshell" "internal panel back on after the lid opens"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-lid-policy\", \"policy\": \"sleep\"}")" || fail "power-lid-policy bridge failed"
+check_eq "$(jget "$reply" power lid_policy)" "sleep" "policy-clamshell" "policy back to sleep"
+end_case "policy-clamshell"
+
+# --- 5. power-suspend-menu --------------------------------------------------
+begin_case
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-suspend\", \"reason\": \"menu\"}")" || fail "power-suspend bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "power-suspend-menu" "power-suspend ok"
+check_eq "$(jget "$reply" power phase)" "pre-suspend" "power-suspend-menu" "phase pre-suspend during the lock grace"
+sleep 3
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" power phase)" "awake" "power-suspend-menu" "phase awake after the suspend cycle"
+check_eq "$(jget "$reply" power suspend_count)" "2" "power-suspend-menu" "two suspends after the menu request"
+check_eq "$(jget "$reply" power resume_count)" "2" "power-suspend-menu" "two resumes after the menu request"
+check_contains "$COMPOSITOR_LOG1" "SUSPENDING reason=menu" "power-suspend-menu" "SUSPENDING marker with the menu reason"
+check_contains "$COMPOSITOR_LOG1" "RESUMED after 2 suspends" "power-suspend-menu" "RESUMED marker after the second suspend"
+end_case "power-suspend-menu"
+
+# --- 6. malformed-policy ----------------------------------------------------
+begin_case
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-lid-policy\", \"policy\": \"bogus\"}")" || fail "power-lid-policy bridge failed"
+check_eq "$(jget "$reply" ok)" "false" "malformed-policy" "bogus policy rejected"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-lid-policy\"}")" || fail "power-lid-policy bridge failed"
+check_eq "$(jget "$reply" ok)" "false" "malformed-policy" "missing policy rejected"
+end_case "malformed-policy"
+
+check_absent "$COMPOSITOR_LOG1" "panicked" "boot1-no-panic" "no compositor panic in boot 1"
+stop_stack "$WORK/boot1"
+
+# ============================ BOOT 2 =======================================
+# The lid-simulate test hook is OFF for this boot: the op must refuse.
+unset SEVYN_TEST_LID
+start_stack "$WORK/boot2" "$((DISPLAY_NUMBER + 1))"
+
+# --- 7. lid-simulate-gated --------------------------------------------------
+begin_case
+reply="$(bridge2 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": true}")" || fail "lid-simulate bridge failed"
+check_eq "$(jget "$reply" ok)" "false" "lid-simulate-gated" "lid-simulate refused without SEVYN_TEST_LID=1"
+check_contains <(echo "$reply") "SEVYN_TEST_LID" "lid-simulate-gated" "refusal names the gate"
+reply="$(bridge2 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "lid-simulate-gated" "power-state still works on the gated boot"
+check_eq "$(jget "$reply" power lid_closed)" "false" "lid-simulate-gated" "lid still open — the gated simulate did nothing"
+end_case "lid-simulate-gated"
+
+check_absent "$COMPOSITOR_LOG2" "panicked" "boot2-no-panic" "no compositor panic in boot 2"
+stop_stack "$WORK/boot2"
+
+echo "suspend-check: PASS=$PASS_COUNT FAIL=$FAIL_COUNT"
+if [ "$FAIL_COUNT" -gt 0 ]; then
+    echo "suspend-check: FAIL — $FAIL_COUNT case(s) failed" >&2
+    exit 1
+fi
+echo "suspend-check: PASS — suspend + lid proven (power-state + lid-close-sleeps + lid-open-wakes + clamshell + menu suspend + malformed policy + gated simulate)"

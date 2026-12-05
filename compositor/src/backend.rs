@@ -71,6 +71,7 @@ use smithay::{
 
 use crate::{
     diag, input, marker,
+    power::{execute_suspend, suspend_target, PowerAction},
     render::{
         adopted_elements, lock_surface_elements, popup_elements, re_render_animated_windows,
         send_frames, send_presentation_feedback, splice_adopted, wrap_animated_elements,
@@ -672,6 +673,29 @@ pub fn run(
         // source is needed here; the DRM backend arms a one-shot
         // timer instead).
         state.poll_slow_keys();
+        // Phase C15: the suspend / lid poll. Nested has no panel
+        // and no kernel to suspend, so a suspend is a dry run: the
+        // phase machine still runs (lock grace, phase, events,
+        // DPMS), the executor writes nothing, and the resume path
+        // proves the state machine without touching the host.
+        // The nested loop ticks every 2 ms, so the poll is the
+        // timer — no wakeup source is needed here.
+        match state.poll_power() {
+            PowerAction::None => {}
+            PowerAction::DpmsApply => {
+                diag!("lid: internal panel DPMS apply (nested mode: DPMS is a no-op)")
+            }
+            PowerAction::SuspendNow { reason } => {
+                state.begin_suspend(&reason);
+                match execute_suspend(&suspend_target(state.standalone)) {
+                    Ok(()) => {
+                        state.needs_redraw = true;
+                        state.finish_resume();
+                    }
+                    Err(err) => state.abort_suspend(&err),
+                }
+            }
+        }
         match state.poll_idle() {
             Some(false) => {
                 diag!("idle: display would power off (nested mode: DPMS is a no-op)")

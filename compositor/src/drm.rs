@@ -208,6 +208,7 @@ use crate::{
     diag,
     display::{dedup_modes, DisplayMode, DisplaySide, ModeInfo, OutputDisplay},
     input as input_mod, marker, output as output_mod,
+    power::{execute_suspend, suspend_target, PowerAction},
     render::{
         adopted_elements, cursor_element, default_cursor_element, lock_surface_elements,
         popup_elements, re_render_animated_windows, relocate_layer_elements, send_frames,
@@ -606,6 +607,11 @@ struct StandaloneLoop {
     /// slow-keys press's deadline (see `arm_slow_keys_timer`).
     /// `None` while slow keys are off or nothing is pending.
     slow_keys_timer_token: Option<RegistrationToken>,
+    /// The one-shot power timer's token (C15), if armed: the calloop
+    /// `Timer` that wakes the loop at a pending suspend's lock-grace
+    /// deadline (see `arm_power_timer`). `None` while no suspend is
+    /// pending, so an idle compositor wakes for nothing.
+    power_timer_token: Option<RegistrationToken>,
     /// The number for the next wl output name (`SEVYN-2`,
     /// `SEVYN-3`, …). The primary is `SEVYN-1`; the counter only
     /// ever increases, so a name is never reused within a run.
@@ -2063,6 +2069,111 @@ fn arm_slow_keys_timer(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut Stand
     ) {
         Ok(token) => data.slow_keys_timer_token = Some(token),
         Err(err) => diag!("slow keys timer insert failed: {err}"),
+    }
+}
+
+/// Arm the one-shot power timer (C15): when a suspend is pending,
+/// the loop blocks on events, so without the timer a quiet system
+/// would never reach the lock-grace deadline (the same reason the
+/// menu hover and slow-keys polls need timers — see
+/// `arm_slow_keys_timer`). The timer callback applies the power
+/// poll, which suspends when the grace elapsed.
+fn arm_power_timer(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut StandaloneLoop) {
+    if data.power_timer_token.is_some() {
+        return;
+    }
+    let Some(deadline) = data.state.power_deadline() else {
+        return;
+    };
+    match handle.insert_source(
+        Timer::from_deadline(deadline),
+        |_, _, data: &mut StandaloneLoop| {
+            apply_power_action(data);
+            data.power_timer_token = None;
+            TimeoutAction::Drop
+        },
+    ) {
+        Ok(token) => data.power_timer_token = Some(token),
+        Err(err) => diag!("power timer insert failed: {err}"),
+    }
+}
+
+/// Apply the per-output DPMS state: for each enabled output, set
+/// DPMS to what `GenesisState::dpms_on_for` says (global idle /
+/// suspend off, or the internal panel held off by a clamshell lid
+/// close). Returns true when any set succeeded. Used by the idle
+/// transition (after `poll_idle`) and by the power DPMS re-apply
+/// (clamshell lid transitions) — one choke point, so an idle wake
+/// or a resume never re-powers a closed panel.
+fn apply_dpms(state: &GenesisState, drm: &mut DrmBackend) -> bool {
+    let mut applied = false;
+    for device_state in &mut drm.devices {
+        let targets: Vec<(connector::Handle, bool)> = device_state
+            .outputs
+            .iter()
+            .filter(|output| state.output_enabled(&output.output))
+            .map(|output| (output.connector, state.dpms_on_for(&output.output)))
+            .collect();
+        for (connector, on) in targets {
+            match device_state.set_dpms(connector, on) {
+                Ok(()) => applied = true,
+                Err(err) => diag!("DPMS set failed (on={on}): {err}"),
+            }
+        }
+    }
+    applied
+}
+
+/// Apply the per-round power poll: suspend when the lock grace
+/// elapsed (or the session locked), re-apply per-output DPMS on a
+/// clamshell lid transition. Called from the run callback (and from
+/// the power timer) — see `power.rs`.
+fn apply_power_action(data: &mut StandaloneLoop) {
+    match data.state.poll_power() {
+        PowerAction::None => {}
+        PowerAction::DpmsApply => {
+            if apply_dpms(&data.state, &mut data.drm) {
+                marker!("DPMS APPLY");
+            }
+        }
+        PowerAction::SuspendNow { reason } => {
+            suspend_now_standalone(data, &reason);
+        }
+    }
+}
+
+/// Suspend now (standalone): pause the DRM devices exactly like
+/// VT-switch-away, write the suspend state (blocks until resume),
+/// then re-activate the devices and run the post-resume handling.
+/// On a write error the devices are re-activated and the suspend
+/// is aborted (displays back on, phase awake).
+fn suspend_now_standalone(data: &mut StandaloneLoop, reason: &str) {
+    data.state.begin_suspend(reason);
+    for device_state in &mut data.drm.devices {
+        device_state.device.pause();
+    }
+    data.drm.paused = true;
+    let target = suspend_target(data.state.standalone);
+    match execute_suspend(&target) {
+        Ok(()) => {
+            for device_state in &mut data.drm.devices {
+                if let Err(err) = device_state.device.activate(false) {
+                    diag!("failed to re-activate DRM device: {err}");
+                }
+            }
+            data.drm.paused = false;
+            data.state.needs_redraw = true;
+            data.state.finish_resume();
+        }
+        Err(err) => {
+            for device_state in &mut data.drm.devices {
+                if let Err(err) = device_state.device.activate(false) {
+                    diag!("failed to re-activate DRM device: {err}");
+                }
+            }
+            data.drm.paused = false;
+            data.state.abort_suspend(&err);
+        }
     }
 }
 
@@ -3621,6 +3732,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         pending_notifier_removals: Vec::new(),
         menu_timer_token: None,
         slow_keys_timer_token: None,
+        power_timer_token: None,
         next_output_number,
     };
 
@@ -3687,6 +3799,11 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         // key would never forward (see `arm_slow_keys_timer`).
         data.state.poll_slow_keys();
         arm_slow_keys_timer(&loop_handle, data);
+        // Phase C15: the suspend / lid poll, then its one-shot
+        // timer (so a quiet system still reaches the lock-grace
+        // deadline).
+        apply_power_action(data);
+        arm_power_timer(&loop_handle, data);
         // Idle/DPMS (see `idle.rs`): a transition is reported exactly
         // once by `poll_idle`; the hardware call and its errors are
         // this backend's job. A failed DPMS set is logged, never fatal
@@ -3698,23 +3815,11 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
             // both displays off, and input wakes both. Phase C2: a
             // protocol-disabled output stays off — the idle path
             // must not wake a display the user turned off, and
-            // must not re-power one that was never on.
-            let mut applied = false;
-            for device_state in &mut data.drm.devices {
-                let connectors: Vec<connector::Handle> = device_state
-                    .outputs
-                    .iter()
-                    .filter(|output| data.state.output_enabled(&output.output))
-                    .map(|output| output.connector)
-                    .collect();
-                for connector in connectors {
-                    match device_state.set_dpms(connector, on) {
-                        Ok(()) => applied = true,
-                        Err(err) => diag!("DPMS set failed (on={on}): {err}"),
-                    }
-                }
-            }
-            if applied {
+            // must not re-power one that was never on. Phase C15:
+            // the per-output decision is in `apply_dpms`, which
+            // holds the internal panel off on a clamshell lid
+            // close instead of waking it.
+            if apply_dpms(&data.state, &mut data.drm) {
                 marker!("DPMS {}", if on { "ON" } else { "OFF" });
             }
         }
