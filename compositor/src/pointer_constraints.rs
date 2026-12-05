@@ -395,6 +395,17 @@ impl PointerConstraints {
             .unwrap_or_else(|| "(none)".to_string())
     }
 
+    /// True when the focused surface has an active
+    /// keyboard-shortcuts inhibitor (Phase C4): the focus hook
+    /// (`note_keyboard_focus`) activates the inhibitor when focus
+    /// lands on its surface and clears it when focus leaves, so this
+    /// is true exactly while the focused app has inhibited the
+    /// compositor's shortcuts. The C10 conflict rule consults it:
+    /// an inhibited app wins the key.
+    pub fn shortcuts_inhibited(&self) -> bool {
+        self.active_inhibitor.is_some()
+    }
+
     /// Per-loop sync, from `reconcile_surfaces` (after every
     /// dispatch, before the render — see the module docs). Owns
     /// focus-arrival activation and the lock-end transition

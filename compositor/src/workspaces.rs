@@ -17,10 +17,12 @@
 //!
 //! The compositor is mechanism; the Shell defines policy — the four
 //! C6 decisions (see `~/workspace/sevynos-genesis-complete/C6-DECISIONS.md`)
-//! are the policy, and the workspace keys are the macOS conventions
-//! they point at (see `DESIGN.md` in the C6 work dir): Ctrl-Left /
-//! Ctrl-Right switch workspaces, Ctrl-Cmd-Left / Ctrl-Cmd-Right move
-//! the focused window to the adjacent workspace, and dragging a window
+//! are the policy, and the workspace keys are the chords they point
+//! at (see `DESIGN.md` in the C6 work dir, and the C10 design for the
+//! move: Ctrl+arrows became the snap keys, so the workspace chords
+//! moved one modifier over): Ctrl-Cmd-Left / Ctrl-Cmd-Right switch
+//! workspaces, Ctrl-Cmd-Shift-Left / Ctrl-Cmd-Shift-Right move the
+//! focused window to the adjacent workspace, and dragging a window
 //! between workspaces happens in the overview. The dock is not involved
 //! (decision 4: keep as-is).
 //!

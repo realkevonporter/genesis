@@ -160,7 +160,7 @@ pub fn switcher_thumb_rect(cell: Rectangle<i32, Logical>) -> Rectangle<i32, Logi
 /// backends (Winit adds 8 to the scancode, libinput adds 8 to the
 /// evdev key — the Wayland wl_keyboard convention), so raw evdev
 /// numbers never match it; the xkb keysym is backend-independent
-/// (see `input::handle_c6_key`, which resolves it the same way the
+/// (see `input::handle_global_key`, which resolves it the same way the
 /// menu grab does). `ISO_Left_Tab` is Shift-Tab — the same physical
 /// key, and the direction comes from `modifiers.shift` at the call
 /// site, not from the keysym.
