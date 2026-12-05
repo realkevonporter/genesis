@@ -142,6 +142,7 @@ use smithay::{
 };
 
 use crate::{
+    accessibility::StickyModifier,
     diag,
     frame::FrameButton,
     grabs::{start_move_grab, start_resize_grab},
@@ -1081,11 +1082,157 @@ pub fn pointer_axis(state: &mut GenesisState, horizontal: f64, vertical: f64, ti
     pointer.frame(state);
 }
 
+/// What the C14 accessibility filter does with a sticky-tracked
+/// modifier press/release: forward it, swallow it, or swallow it
+/// and set the modifier's xkb depressed bit (see
+/// `accessibility.rs` `StickyOutcome`).
+fn sticky_verdict(state: &mut GenesisState, m: StickyModifier, pressed: bool) -> FilterResult<()> {
+    use crate::accessibility::StickyOutcome;
+    let outcome = if pressed {
+        state.accessibility.sticky_press(m)
+    } else {
+        state.accessibility.sticky_release(m)
+    };
+    match outcome {
+        StickyOutcome::Forward => FilterResult::Forward,
+        StickyOutcome::Intercept => FilterResult::Intercept(()),
+        StickyOutcome::InterceptAndSet(set) => {
+            state.a11y_set_modifier_bit(m, set);
+            FilterResult::Intercept(())
+        }
+    }
+}
+
 /// Route a keyboard event to the keyboard-focused surface. Most keys
 /// are forwarded (the filter returns `Forward`); the global
 /// shortcuts — the switcher / overview / workspace keys (Phase C6)
 /// and the lock / snap keys (Phase C10) — are intercepted in
 /// `handle_global_key` before the client sees them.
+///
+/// Phase C14: the filter is the accessibility pipeline, in this
+/// order — bounce (drop fast repeats), slow (defer the press until
+/// its delay elapses), global keys, sticky (latch / lock / consume).
+/// The filter runs inside `input_intercept` (Smithay's documented
+/// async-decision split): a slow-keys press is intercepted there
+/// and forwarded later by `poll_slow_keys` with the ORIGINAL
+/// serial/time. A forwarded non-modifier press consumes latched
+/// sticky modifiers AFTER the forward, so the press sees them (see
+/// `accessibility_after_forward`).
+pub fn keyboard_key(
+    state: &mut GenesisState,
+    keycode: Keycode,
+    key_state: KeyState,
+    serial: Serial,
+    time: u32,
+) {
+    use crate::accessibility::AccessibilityState;
+    state.note_input_activity();
+    // While locked, keyboard focus is the lock surface (the id stays
+    // `None` — a lock surface has no registry record), so the marker
+    // reports `lock` instead of `(none)` (see `focus_changed`).
+    let focus_label = state
+        .keyboard_focus_id
+        .map(|id| id.to_string())
+        .or_else(|| {
+            state
+                .keyboard
+                .current_focus()
+                .filter(|surface| state.is_lock_surface(surface))
+                .map(|_| "lock".to_string())
+        })
+        .unwrap_or_else(|| "(none)".to_string());
+    marker!(
+        "KEY key={keycode:?} state={} focus={focus_label}",
+        match key_state {
+            KeyState::Pressed => "pressed",
+            KeyState::Released => "released",
+        },
+    );
+    // Phases C6 + C10: the global shortcuts (switcher / overview /
+    // workspace keys, lock keys, snap keys) intercept before the
+    // client sees the key, through `keyboard.input`'s filter — the
+    // filter resolves the keysym (a raw keycode is evdev + 8 here,
+    // so it is never matched directly; see `handle_global_key`)
+    // and the verdict decides whether the key is forwarded. A
+    // committing modifier release still forwards, so the client's
+    // modifier state stays in sync (see
+    // `GlobalKey::CommitRelease`).
+    let keyboard = state.keyboard.clone();
+    let pressed = key_state == KeyState::Pressed;
+    let (verdict, mods_changed) =
+        keyboard.input_intercept(state, keycode, key_state, |state, modifiers, keysym| {
+            let keysym = keysym.modified_sym();
+            // C14 (1): bounce keys — a press within the delay of the
+            // previous press of the same keycode is dropped, and its
+            // release is dropped too (the client never saw the
+            // press, so it must never see the release).
+            if state.accessibility.bounce_enabled {
+                if pressed {
+                    if state.accessibility.bounce_drop(keycode) {
+                        marker!("BOUNCE KEYS DROP key={keycode:?}");
+                        return FilterResult::Intercept(());
+                    }
+                } else if state.accessibility.bounce_release(keycode) {
+                    return FilterResult::Intercept(());
+                }
+            }
+            // C14 (2): slow keys — hold the press until its delay
+            // elapses (`poll_slow_keys` forwards it with the original
+            // serial/time); a release before the deadline drops it.
+            // `mods_changed` for the later forward is whether this
+            // key changes the xkb modifier state (see
+            // `keysym_is_modifier`).
+            if state.accessibility.slow_enabled {
+                if pressed {
+                    state.accessibility.slow_defer(
+                        keycode,
+                        serial,
+                        time,
+                        AccessibilityState::keysym_is_modifier(keysym),
+                    );
+                    return FilterResult::Intercept(());
+                }
+                if state.accessibility.slow_cancel(keycode) {
+                    return FilterResult::Intercept(());
+                }
+            }
+            // C14 (3): the global shortcuts. A committing switcher
+            // release still forwards — and it must never latch (see
+            // the C14 design), so the sticky bookkeeping forgets it.
+            match handle_global_key(state, keysym, modifiers, key_state) {
+                GlobalKey::Forward => {}
+                GlobalKey::Swallowed => return FilterResult::Intercept(()),
+                GlobalKey::CommitRelease => {
+                    if let Some(m) = AccessibilityState::modifier_for_keysym(keysym) {
+                        state.accessibility.sticky_note_forwarded_release(m);
+                    }
+                    return FilterResult::Forward;
+                }
+            }
+            // C14 (4): sticky keys. A non-modifier press marks held
+            // modifiers used, and arms the latch-consume that runs
+            // after the forward.
+            if state.accessibility.sticky_enabled {
+                if let Some(m) = AccessibilityState::modifier_for_keysym(keysym) {
+                    return sticky_verdict(state, m, pressed);
+                }
+                if pressed {
+                    state.accessibility.sticky_mark_used();
+                    if state.accessibility.sticky_any_latched() {
+                        state.accessibility.consume_latched_after_forward = true;
+                    }
+                }
+            }
+            FilterResult::Forward
+        });
+    if let FilterResult::Forward = verdict {
+        keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
+        // C14: a forwarded press consumes latched sticky modifiers
+        // after the forward (so the press sees them).
+        state.accessibility_after_forward(key_state);
+    }
+}
+
 /// What `keyboard_key` does with a key after the global-shortcut
 /// interception.
 enum GlobalKey {
@@ -1340,64 +1487,6 @@ fn handle_global_key(
         return GlobalKey::Swallowed;
     }
     GlobalKey::Forward
-}
-
-pub fn keyboard_key(
-    state: &mut GenesisState,
-    keycode: Keycode,
-    key_state: KeyState,
-    serial: Serial,
-    time: u32,
-) {
-    state.note_input_activity();
-    // While locked, keyboard focus is the lock surface (the id stays
-    // `None` — a lock surface has no registry record), so the marker
-    // reports `lock` instead of `(none)` (see `focus_changed`).
-    let focus_label = state
-        .keyboard_focus_id
-        .map(|id| id.to_string())
-        .or_else(|| {
-            state
-                .keyboard
-                .current_focus()
-                .filter(|surface| state.is_lock_surface(surface))
-                .map(|_| "lock".to_string())
-        })
-        .unwrap_or_else(|| "(none)".to_string());
-    marker!(
-        "KEY key={keycode:?} state={} focus={focus_label}",
-        match key_state {
-            KeyState::Pressed => "pressed",
-            KeyState::Released => "released",
-        },
-    );
-    // Phases C6 + C10: the global shortcuts (switcher / overview /
-    // workspace keys, lock keys, snap keys) intercept before the
-    // client sees the key, through `keyboard.input`'s filter — the
-    // filter resolves the keysym (a raw keycode is evdev + 8 here,
-    // so it is never matched directly; see `handle_global_key`)
-    // and the verdict decides whether the key is forwarded. A
-    // committing modifier release still forwards, so the client's
-    // modifier state stays in sync (see
-    // `GlobalKey::CommitRelease`).
-    let keyboard = state.keyboard.clone();
-    keyboard.input::<(), _>(
-        state,
-        keycode,
-        key_state,
-        serial,
-        time,
-        |state, modifiers, keysym| match handle_global_key(
-            state,
-            keysym.modified_sym(),
-            modifiers,
-            key_state,
-        ) {
-            GlobalKey::Forward => FilterResult::Forward,
-            GlobalKey::Swallowed => FilterResult::Intercept(()),
-            GlobalKey::CommitRelease => FilterResult::Forward,
-        },
-    );
 }
 
 /// Dispatch one winit input event into the routing functions above.

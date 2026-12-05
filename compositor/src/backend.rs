@@ -107,6 +107,7 @@ type NestedSceneElements = (Vec<NestedRenderElements>, Vec<NestedRenderElements>
 fn collect_nested_elements(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
+    magnify: bool,
 ) -> Result<NestedSceneElements, Box<dyn std::error::Error>> {
     // While locked, the scene is the lock surfaces only (see
     // `render::lock_surface_elements`): no toplevels, no layers, no
@@ -241,6 +242,19 @@ fn collect_nested_elements(
     // after every insertion, so the menu / switcher / overview /
     // snap preview stay untransformed.
     elements = wrap_animated_elements(state, elements, &output, scale);
+    // C14: the magnifier present pass — last, after the animation
+    // wrap, so it is the outermost transform. Only the presented
+    // frame magnifies (`magnify` is false for capture and
+    // screencopy, which keep the unmagnified scene).
+    if magnify {
+        elements = crate::render::apply_magnifier_with_recollect(
+            state,
+            elements,
+            &output,
+            scale,
+            |state| collect_nested_elements(state, renderer, false).map(|(elements, _)| elements),
+        );
+    }
     // The popups are converted to the scene enum here (C9: an
     // animating window's popups are wrapped with its transform by
     // the same pass, so the callers draw them as-is). The output
@@ -295,7 +309,7 @@ fn run_capture(
         // Polish surface (b): the rounded-corner program is compiled
         // lazily on the first frame (see `render_frame`).
         ensure_rounded_program(state, renderer);
-        let (mut elements, popups) = collect_nested_elements(state, renderer)
+        let (mut elements, popups) = collect_nested_elements(state, renderer, false)
             .map_err(|err| format!("capture failed: cannot collect scene: {err}"))?;
         // Popups first: `draw_render_elements` draws the list in
         // reverse, so the first element is topmost — the same order
@@ -327,7 +341,7 @@ fn run_screencopy(state: &mut GenesisState, backend: &mut WinitGraphicsBackend<G
             .bind()
             .map_err(|err| format!("screencopy failed: cannot bind window: {err:?}"))?;
         ensure_rounded_program(state, renderer);
-        let (mut elements, popups) = collect_nested_elements(state, renderer)
+        let (mut elements, popups) = collect_nested_elements(state, renderer, false)
             .map_err(|err| format!("screencopy failed: cannot collect scene: {err}"))?;
         let mut combined: Vec<NestedRenderElements> = popups;
         combined.append(&mut elements);
@@ -396,7 +410,7 @@ fn render_frame(
         // Polish surface (b): compile the rounded-corner program on
         // the first frame (lazy — the renderer is created by the bind).
         ensure_rounded_program(state, renderer);
-        let (elements, popups) = collect_nested_elements(state, renderer)?;
+        let (elements, popups) = collect_nested_elements(state, renderer, true)?;
 
         let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
         frame.clear(Color32F::new(0.05, 0.05, 0.08, 1.0), &[damage])?;
@@ -653,6 +667,11 @@ pub fn run(
         // the timer — no wakeup source is needed here (the DRM
         // backend arms a one-shot timer instead — see `drm.rs`).
         state.poll_menu_hover();
+        // C14: forward any slow-keys press whose hold delay has
+        // elapsed (same 2 ms tick as the menu poll — no wakeup
+        // source is needed here; the DRM backend arms a one-shot
+        // timer instead).
+        state.poll_slow_keys();
         match state.poll_idle() {
             Some(false) => {
                 diag!("idle: display would power off (nested mode: DPMS is a no-op)")

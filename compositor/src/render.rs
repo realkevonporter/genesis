@@ -13,12 +13,14 @@ use smithay::{
     backend::renderer::{
         element::{
             memory::MemoryRenderBufferRenderElement,
+            solid::SolidColorRenderElement,
             surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
             utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
             AsRenderElements, Element, Id, Kind, Wrap,
         },
         gles::GlesRenderer,
-        ImportAll, ImportDmaWl, ImportMem, ImportMemWl, Renderer,
+        utils::CommitCounter,
+        Color32F, ImportAll, ImportDmaWl, ImportMem, ImportMemWl, Renderer,
     },
     desktop::{layer_map_for_output, PopupManager, Window},
     reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
@@ -31,6 +33,7 @@ use smithay::{
 };
 
 use crate::{
+    accessibility::{MagnifierMode, MAGNIFIER_BORDER_RGB, MAGNIFIER_BORDER_THICKNESS},
     animation::AnimatedTransform,
     cursor::{resolve_themed_cursor, CURSOR_SIZE},
     frame::{FrameElement, ShadowElement},
@@ -78,6 +81,22 @@ smithay::backend::renderer::element::render_elements! {
     /// layer surfaces at their surface-tree origin, ignoring the
     /// LayerMap's arrange position — see `relocate_layer_elements`.
     Layer=RelocateRenderElement<WaylandSurfaceRenderElement<R>>,
+    /// A magnifier-wrapped element, cropped to the magnifier region
+    /// (C14): the region is the lens / split / docked rect, or the
+    /// full output for full-screen zoom — see `apply_magnifier`.
+    /// The identity `Rescale` (scale 1.0) keeps this type distinct
+    /// from `Thumbnail` (`Crop<Relocate<Rescale<WaylandSurface>>>`):
+    /// the macro generates one `From` impl per variant type, so two
+    /// variants with the same inner type do not compile.
+    MagCropSurface=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>>>,
+    /// A wrapped surface element, magnifier-wrapped and cropped (C14).
+    MagCropWrapped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<Wrap<WaylandSurfaceRenderElement<R>>>>>,
+    /// A clipped adopted element, magnifier-wrapped and cropped (C14).
+    MagCropCropped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<R>>>>>,
+    /// A layer surface, magnifier-wrapped and cropped (C14).
+    MagCropLayer=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RelocateRenderElement<WaylandSurfaceRenderElement<R>>>>>,
+    /// A magnifier region border / divider (C14): a solid violet bar.
+    MagBorder=SolidColorRenderElement,
 }
 
 // The render-element type for the DRM backend's GLES path: the same
@@ -142,6 +161,28 @@ smithay::backend::renderer::element::render_elements! {
     /// layer surfaces at their surface-tree origin, ignoring the
     /// LayerMap's arrange position — see `relocate_layer_elements`.
     Layer=RelocateRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    /// A magnifier-wrapped element, cropped to the magnifier region
+    /// (C14): the region is the lens / split / docked rect, or the
+    /// full output for full-screen zoom — see `apply_magnifier`.
+    /// The identity `Rescale` (scale 1.0) keeps this type distinct
+    /// from `Thumbnail` (`Crop<Relocate<Rescale<WaylandSurface>>>`):
+    /// the macro generates one `From` impl per variant type, so two
+    /// variants with the same inner type do not compile.
+    MagCropSurface=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
+    /// A wrapped surface element, magnifier-wrapped and cropped (C14).
+    MagCropWrapped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<Wrap<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
+    /// A clipped adopted element, magnifier-wrapped and cropped (C14).
+    MagCropCropped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
+    /// A rounded root element, magnifier-wrapped and cropped (C14).
+    MagCropRounded=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RoundedCornersElement>>>,
+    /// A frame element, magnifier-wrapped and cropped (C14).
+    MagCropFrame=CropRenderElement<RelocateRenderElement<RescaleRenderElement<FrameElement>>>,
+    /// A shadow element, magnifier-wrapped and cropped (C14).
+    MagCropShadow=CropRenderElement<RelocateRenderElement<RescaleRenderElement<ShadowElement>>>,
+    /// A layer surface, magnifier-wrapped and cropped (C14).
+    MagCropLayer=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RelocateRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
+    /// A magnifier region border / divider (C14): a solid violet bar.
+    MagBorder=SolidColorRenderElement,
 }
 
 /// Wrap one scene element for an in-flight animation (C9): rescale
@@ -353,6 +394,449 @@ pub fn wrap_animated_elements<E: WrapAnimated>(
     out
 }
 
+/// Wrap an element in the magnifier transform (C14), mirroring
+/// `WrapAnimated`: rescale about `origin` by the zoom, relocate by
+/// `offset`, and crop to `region` — the lens / split / docked rect,
+/// or the full output for full-screen zoom. `None` when the
+/// transformed element does not intersect the region at all (it
+/// contributes nothing to the magnified view). Implemented per scene
+/// enum because the wrappable leaf types differ.
+///
+/// There is deliberately no transform-only variant: a
+/// `Relocate<Rescale<Leaf>>` magnifier variant would have the same
+/// type as the animation variant for that leaf, and the
+/// `render_elements!` macro generates one `From` impl per variant
+/// type, so two variants with the same inner type do not compile.
+/// The crop is what distinguishes the magnifier wrappers.
+pub trait WrapMagnified: Element {
+    fn wrap_magnified_crop(
+        self,
+        origin: Point<i32, Physical>,
+        zoom: Scale<f64>,
+        offset: Point<i32, Physical>,
+        region: Rectangle<i32, Physical>,
+        output_scale: Scale<f64>,
+    ) -> Option<Self>
+    where
+        Self: Sized;
+    /// Whether this element renders at normal scale above the
+    /// magnified scene: compositor chrome (menu, switcher,
+    /// overview, snap preview, thumbnails) and in-flight
+    /// animations, which are transient and never magnified in v1.
+    /// The default (false) means the element is magnified.
+    fn is_magnifier_passthrough(&self) -> bool {
+        false
+    }
+}
+
+impl WrapMagnified for DrmGlesRenderElements {
+    fn wrap_magnified_crop(
+        self,
+        origin: Point<i32, Physical>,
+        zoom: Scale<f64>,
+        offset: Point<i32, Physical>,
+        region: Rectangle<i32, Physical>,
+        output_scale: Scale<f64>,
+    ) -> Option<Self> {
+        Some(match self {
+            Self::Surface(el) => {
+                // The identity Rescale (scale 1.0) keeps this type
+                // distinct from `Thumbnail` — see the `MagCropSurface`
+                // comment on the enum.
+                let identity =
+                    RescaleRenderElement::from_element(el, Point::from((0, 0)), Scale::from(1.0));
+                Self::MagCropSurface(CropRenderElement::from_element(
+                    wrap_leaf(identity, origin, zoom, offset),
+                    output_scale,
+                    region,
+                )?)
+            }
+            Self::Wrapped(el) => Self::MagCropWrapped(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Cropped(el) => Self::MagCropCropped(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Rounded(el) => Self::MagCropRounded(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Frame(el) => Self::MagCropFrame(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Shadow(el) => Self::MagCropShadow(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Layer(el) => Self::MagCropLayer(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            other => other,
+        })
+    }
+
+    fn is_magnifier_passthrough(&self) -> bool {
+        matches!(
+            self,
+            Self::Menu(_)
+                | Self::Switcher(_)
+                | Self::Overview(_)
+                | Self::SnapPreview(_)
+                | Self::Thumbnail(_)
+                | Self::AnimSurface(_)
+                | Self::AnimWrapped(_)
+                | Self::AnimCropped(_)
+                | Self::AnimRounded(_)
+                | Self::AnimFrame(_)
+                | Self::AnimShadow(_)
+                | Self::Memory(_)
+                | Self::MagCropSurface(_)
+                | Self::MagCropWrapped(_)
+                | Self::MagCropCropped(_)
+                | Self::MagCropRounded(_)
+                | Self::MagCropFrame(_)
+                | Self::MagCropShadow(_)
+                | Self::MagCropLayer(_)
+                | Self::MagBorder(_)
+        )
+    }
+}
+
+impl WrapMagnified for NestedRenderElements {
+    fn wrap_magnified_crop(
+        self,
+        origin: Point<i32, Physical>,
+        zoom: Scale<f64>,
+        offset: Point<i32, Physical>,
+        region: Rectangle<i32, Physical>,
+        output_scale: Scale<f64>,
+    ) -> Option<Self> {
+        Some(match self {
+            Self::Surface(el) => {
+                let identity =
+                    RescaleRenderElement::from_element(el, Point::from((0, 0)), Scale::from(1.0));
+                Self::MagCropSurface(CropRenderElement::from_element(
+                    wrap_leaf(identity, origin, zoom, offset),
+                    output_scale,
+                    region,
+                )?)
+            }
+            Self::Wrapped(el) => Self::MagCropWrapped(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Cropped(el) => Self::MagCropCropped(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Rounded(el) => Self::MagCropRounded(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Frame(el) => Self::MagCropFrame(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Shadow(el) => Self::MagCropShadow(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Layer(el) => Self::MagCropLayer(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            other => other,
+        })
+    }
+
+    fn is_magnifier_passthrough(&self) -> bool {
+        matches!(
+            self,
+            Self::Menu(_)
+                | Self::Switcher(_)
+                | Self::Overview(_)
+                | Self::SnapPreview(_)
+                | Self::Thumbnail(_)
+                | Self::AnimSurface(_)
+                | Self::AnimWrapped(_)
+                | Self::AnimCropped(_)
+                | Self::AnimRounded(_)
+                | Self::AnimFrame(_)
+                | Self::AnimShadow(_)
+                | Self::Memory(_)
+                | Self::MagCropSurface(_)
+                | Self::MagCropWrapped(_)
+                | Self::MagCropCropped(_)
+                | Self::MagCropRounded(_)
+                | Self::MagCropFrame(_)
+                | Self::MagCropShadow(_)
+                | Self::MagCropLayer(_)
+                | Self::MagBorder(_)
+        )
+    }
+}
+
+impl<R: ImportAll + ImportMem + ImportMemWl + ImportDmaWl> WrapMagnified for DrmRenderElements<R>
+where
+    R::TextureId: Clone + 'static,
+{
+    fn wrap_magnified_crop(
+        self,
+        origin: Point<i32, Physical>,
+        zoom: Scale<f64>,
+        offset: Point<i32, Physical>,
+        region: Rectangle<i32, Physical>,
+        output_scale: Scale<f64>,
+    ) -> Option<Self> {
+        Some(match self {
+            Self::Surface(el) => {
+                let identity =
+                    RescaleRenderElement::from_element(el, Point::from((0, 0)), Scale::from(1.0));
+                Self::MagCropSurface(CropRenderElement::from_element(
+                    wrap_leaf(identity, origin, zoom, offset),
+                    output_scale,
+                    region,
+                )?)
+            }
+            Self::Wrapped(el) => Self::MagCropWrapped(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Cropped(el) => Self::MagCropCropped(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Layer(el) => Self::MagCropLayer(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            other => other,
+        })
+    }
+
+    fn is_magnifier_passthrough(&self) -> bool {
+        matches!(
+            self,
+            Self::AnimSurface(_)
+                | Self::AnimWrapped(_)
+                | Self::AnimCropped(_)
+                | Self::Memory(_)
+                | Self::MagCropSurface(_)
+                | Self::MagCropWrapped(_)
+                | Self::MagCropCropped(_)
+                | Self::MagCropLayer(_)
+                | Self::MagBorder(_)
+        )
+    }
+}
+
+/// The magnifier region's border (C14): a 2px violet outline around
+/// the lens, a divider on the split / docked boundary. The border
+/// sits above the magnified scene and below the chrome.
+fn magnifier_border_rects(
+    mode: MagnifierMode,
+    region: Rectangle<i32, Physical>,
+) -> Vec<Rectangle<i32, Physical>> {
+    let t = MAGNIFIER_BORDER_THICKNESS;
+    match mode {
+        MagnifierMode::Lens => vec![
+            Rectangle::new(region.loc, Size::from((region.size.w, t))),
+            Rectangle::new(
+                Point::from((region.loc.x, region.loc.y + region.size.h - t)),
+                Size::from((region.size.w, t)),
+            ),
+            Rectangle::new(region.loc, Size::from((t, region.size.h))),
+            Rectangle::new(
+                Point::from((region.loc.x + region.size.w - t, region.loc.y)),
+                Size::from((t, region.size.h)),
+            ),
+        ],
+        // The divider is centred on the region's boundary: the
+        // bottom edge of the top half (split) / the top edge of
+        // the strip (docked).
+        MagnifierMode::Split => vec![Rectangle::new(
+            Point::from((region.loc.x, region.loc.y + region.size.h - t / 2)),
+            Size::from((region.size.w, t)),
+        )],
+        MagnifierMode::Docked => vec![Rectangle::new(
+            Point::from((region.loc.x, region.loc.y - t / 2)),
+            Size::from((region.size.w, t)),
+        )],
+        MagnifierMode::Fullscreen => Vec::new(),
+    }
+}
+
+/// The magnifier present pass (C14): rebuild the scene list so the
+/// magnified view is what presents. Runs last, after the animation
+/// wrap, in both backends — the collectors call it (see
+/// `apply_magnifier_with_recollect`); captures and screencopy never
+/// call it, so they keep the unmagnified scene.
+///
+/// The merged list is front-to-back: chrome + animations at normal
+/// scale, then the border, then the magnified scene, then (regional
+/// modes only) the normal scene underneath. The magnifier is a
+/// no-op when disabled, locked, or the overview is open — the list
+/// passes through untouched.
+///
+/// `normal` is a second, independent collection of the same scene
+/// (regional modes only): the magnified copies and the normal
+/// copies are different values of the same elements, and the
+/// element types are not `Clone`, so the pass cannot duplicate the
+/// list itself. Full-screen needs no normal copy (the magnified
+/// scene, cropped to the full output, replaces the whole output).
+/// A regional mode with no `normal` (the recollect failed)
+/// presents unmagnified rather than a broken scene.
+pub fn apply_magnifier<E: WrapMagnified + From<SolidColorRenderElement>>(
+    state: &GenesisState,
+    elements: Vec<E>,
+    normal: Option<Vec<E>>,
+    output: &smithay::output::Output,
+    scale: f64,
+) -> Vec<E> {
+    if !state.accessibility.magnifier_enabled || state.is_locked() || state.overview.is_some() {
+        return elements;
+    }
+    let output_geo = state
+        .space
+        .output_geometry(output)
+        .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), state.output_size));
+    let output_scale = Scale::from(scale);
+    // Pointer: global logical → output-local logical → physical.
+    let pointer_local = state.pointer_location - output_geo.loc.to_f64();
+    let pointer_phys = Point::<i32, Physical>::from((
+        (pointer_local.x * scale).round() as i32,
+        (pointer_local.y * scale).round() as i32,
+    ));
+    let output_phys = Size::<i32, Physical>::from((
+        (output_geo.size.w as f64 * scale).round() as i32,
+        (output_geo.size.h as f64 * scale).round() as i32,
+    ));
+    let t = state
+        .accessibility
+        .magnifier_transform(pointer_phys, output_phys);
+    let mode = state.accessibility.magnifier_mode;
+    // Regional modes need the normal copy; full-screen crops to
+    // the whole output instead.
+    let region = match (t.region, normal) {
+        (Some(region), Some(normal)) => {
+            return apply_magnifier_regional(state, elements, normal, output_scale, t, region, mode)
+        }
+        (Some(_), None) => return elements,
+        (None, _) => Rectangle::new(Point::from((0, 0)), output_phys),
+    };
+    let mut out: Vec<E> = Vec::with_capacity(elements.len());
+    for element in elements {
+        if element.is_magnifier_passthrough() {
+            out.push(element);
+        } else if let Some(wrapped) =
+            element.wrap_magnified_crop(t.origin, t.scale, t.offset, region, output_scale)
+        {
+            out.push(wrapped);
+        }
+    }
+    out
+}
+
+/// The regional half of `apply_magnifier` (lens / split / docked):
+/// the merged list is chrome, then the border, then the magnified
+/// scene (cropped to the region), then the normal scene underneath.
+fn apply_magnifier_regional<E: WrapMagnified + From<SolidColorRenderElement>>(
+    state: &GenesisState,
+    elements: Vec<E>,
+    normal: Vec<E>,
+    output_scale: Scale<f64>,
+    t: crate::accessibility::MagnifierTransform,
+    region: Rectangle<i32, Physical>,
+    mode: MagnifierMode,
+) -> Vec<E> {
+    let _ = state;
+    let mut out: Vec<E> = Vec::with_capacity(elements.len() + normal.len() + 4);
+    // The magnifiable half, wrapped; the passthrough half goes to
+    // the front of the merged list at normal scale.
+    let mut magnified: Vec<E> = Vec::with_capacity(elements.len());
+    for element in elements {
+        if element.is_magnifier_passthrough() {
+            out.push(element);
+        } else if let Some(wrapped) =
+            element.wrap_magnified_crop(t.origin, t.scale, t.offset, region, output_scale)
+        {
+            magnified.push(wrapped);
+        }
+    }
+    // The border, above the magnified scene, below the chrome.
+    let (r, g, b) = MAGNIFIER_BORDER_RGB;
+    let color = Color32F::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
+    for rect in magnifier_border_rects(mode, region) {
+        out.push(E::from(SolidColorRenderElement::new(
+            Id::new(),
+            rect,
+            CommitCounter::default(),
+            color,
+            Kind::Unspecified,
+        )));
+    }
+    out.append(&mut magnified);
+    // The normal scene underneath: chrome is already at the front,
+    // so it is filtered out here, and an element entirely inside
+    // the region contributes only its magnified copy — its normal
+    // copy would only show unzoomed pixels through transparent
+    // magnified content.
+    for element in normal {
+        if element.is_magnifier_passthrough() {
+            continue;
+        }
+        let geo = element.geometry(output_scale);
+        if geo.intersection(region) == Some(geo) {
+            continue;
+        }
+        out.push(element);
+    }
+    out
+}
+
+/// Apply the magnifier at the end of a collector (C14): when the
+/// magnifier is active, regional modes re-collect the scene for
+/// the normal copy (full-screen needs none — see
+/// `apply_magnifier`); when it is inactive, locked, or the
+/// overview is open, the list passes through untouched and the
+/// recollect never runs. A failed recollect presents unmagnified.
+pub fn apply_magnifier_with_recollect<E: WrapMagnified + From<SolidColorRenderElement>>(
+    state: &mut GenesisState,
+    elements: Vec<E>,
+    output: &smithay::output::Output,
+    scale: f64,
+    recollect: impl FnOnce(&mut GenesisState) -> Result<Vec<E>, Box<dyn std::error::Error>>,
+) -> Vec<E> {
+    if !state.accessibility.magnifier_enabled || state.is_locked() || state.overview.is_some() {
+        return elements;
+    }
+    let normal = if state.accessibility.magnifier_mode.is_regional() {
+        recollect(state).ok()
+    } else {
+        None
+    };
+    apply_magnifier(state, elements, normal, output, scale)
+}
+
 /// Relocate every layer-surface element in `elements` to its
 /// arranged geometry (C12).
 ///
@@ -556,6 +1040,28 @@ smithay::backend::renderer::element::render_elements! {
     /// layer surfaces at their surface-tree origin, ignoring the
     /// LayerMap's arrange position — see `relocate_layer_elements`.
     Layer=RelocateRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    /// A magnifier-wrapped element, cropped to the magnifier region
+    /// (C14): the region is the lens / split / docked rect, or the
+    /// full output for full-screen zoom — see `apply_magnifier`.
+    /// The identity `Rescale` (scale 1.0) keeps this type distinct
+    /// from `Thumbnail` (`Crop<Relocate<Rescale<WaylandSurface>>>`):
+    /// the macro generates one `From` impl per variant type, so two
+    /// variants with the same inner type do not compile.
+    MagCropSurface=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
+    /// A wrapped surface element, magnifier-wrapped and cropped (C14).
+    MagCropWrapped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<Wrap<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
+    /// A clipped adopted element, magnifier-wrapped and cropped (C14).
+    MagCropCropped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
+    /// A rounded root element, magnifier-wrapped and cropped (C14).
+    MagCropRounded=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RoundedCornersElement>>>,
+    /// A frame element, magnifier-wrapped and cropped (C14).
+    MagCropFrame=CropRenderElement<RelocateRenderElement<RescaleRenderElement<FrameElement>>>,
+    /// A shadow element, magnifier-wrapped and cropped (C14).
+    MagCropShadow=CropRenderElement<RelocateRenderElement<RescaleRenderElement<ShadowElement>>>,
+    /// A layer surface, magnifier-wrapped and cropped (C14).
+    MagCropLayer=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RelocateRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
+    /// A magnifier region border / divider (C14): a solid violet bar.
+    MagBorder=SolidColorRenderElement,
 }
 
 /// The clipped render elements for every live adoption, one entry per

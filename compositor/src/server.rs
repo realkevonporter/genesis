@@ -274,6 +274,11 @@ pub struct GenesisState {
     // `tablet-state` bridge op and the unit tests read.
     pub tablet: TabletState,
 
+    // Phase C14: accessibility state — sticky/slow/bounce keys,
+    // high contrast, the magnifier, and the screen-reader bridge
+    // channel (see `accessibility.rs`). All off by default.
+    pub accessibility: crate::accessibility::AccessibilityState,
+
     pub seat: Seat<Self>,
     /// The seat's keyboard handle (created once; Stage 2 has one seat).
     pub keyboard: smithay::input::keyboard::KeyboardHandle<Self>,
@@ -1190,6 +1195,7 @@ impl GenesisState {
             ime: ImeState::default(),
             tablet_manager_state,
             tablet: TabletState::default(),
+            accessibility: crate::accessibility::AccessibilityState::default(),
             seat,
             keyboard,
             pointer,
@@ -1551,23 +1557,35 @@ impl GenesisState {
         }
 
         // Drop records whose toplevel is gone.
-        let gone: Vec<(u64, SessionId, bool)> = self
+        let gone: Vec<(u64, SessionId, String, String, bool)> = self
             .registry
             .records()
             .iter()
             .filter(|record| !live.contains(&record.object_id))
-            .map(|record| (record.id, record.session.clone(), record.close_requested))
+            .map(|record| {
+                (
+                    record.id,
+                    record.session.clone(),
+                    record.app_id.clone(),
+                    record.title.clone(),
+                    record.close_requested,
+                )
+            })
             .collect();
         // Stage 4: drop adoptions whose Browser or Chromium surface is
         // gone first — a dead Chromium notifies the Runtime with the
         // `chromium_died` event (see `adoption.rs`).
-        let gone_ids: Vec<u64> = gone.iter().map(|(id, _, _)| *id).collect();
+        let gone_ids: Vec<u64> = gone.iter().map(|(id, _, _, _, _)| *id).collect();
         self.reconcile_adoptions(&gone_ids);
         let mut focus_lost = false;
-        for (id, session, close_requested) in gone {
+        for (id, session, app_id, title, close_requested) in gone {
             if self.keyboard_focus_id == Some(id) {
                 focus_lost = true;
             }
+            // Phase C14: the screen reader hears the window close
+            // (queued before the record is removed — after that the
+            // app id / title are gone).
+            self.queue_accessibility_window_event(&session.to_string(), id, &app_id, &title, false);
             // C9: a dead window's animation ends with it — a
             // completion must never run into a removed record (the
             // completion guards on the record, but cancelling here

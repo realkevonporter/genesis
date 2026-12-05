@@ -51,6 +51,7 @@
 //! (exit 0). Exit codes: 0 clean shutdown, 1 fatal startup/runtime
 //! failure (including DRM output lost), 2 usage error, 101 panic.
 
+mod accessibility;
 mod adoption;
 mod always_on_top;
 mod animation;
