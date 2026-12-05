@@ -1048,14 +1048,18 @@ pub fn pointer_axis(state: &mut GenesisState, horizontal: f64, vertical: f64, ti
     pointer.frame(state);
 }
 
-/// Route a keyboard event to the keyboard-focused surface. Every key is
-/// forwarded (the filter returns `Forward`); Stage 2 defines no
-/// compositor keybindings — a global-shortcut story is a follow-up.
-/// What `keyboard_key` does with a key after the C6 interception.
-enum C6Key {
-    /// Not a C6 key: forward to the focused client as usual.
+/// Route a keyboard event to the keyboard-focused surface. Most keys
+/// are forwarded (the filter returns `Forward`); the global
+/// shortcuts — the switcher / overview / workspace keys (Phase C6)
+/// and the lock / snap keys (Phase C10) — are intercepted in
+/// `handle_global_key` before the client sees them.
+/// What `keyboard_key` does with a key after the global-shortcut
+/// interception.
+enum GlobalKey {
+    /// Not a global key: forward to the focused client as usual.
     Forward,
-    /// Consumed by the switcher/overview: do not forward.
+    /// Consumed by the switcher/overview or a global shortcut: do
+    /// not forward.
     Swallowed,
     /// The held modifier's release: it committed the switcher, and
     /// the release itself is still forwarded to the (newly focused)
@@ -1065,27 +1069,33 @@ enum C6Key {
     CommitRelease,
 }
 
-/// Intercept a key for the switcher / overview / workspaces (Phase
-/// C6) before it reaches the focused client. The modifier state is
-/// read BEFORE `keyboard.input` runs (see `keyboard_key`): the
-/// modifiers were pressed in earlier events, so the state already
-/// holds them. Returns what `keyboard_key` should do with the key.
+/// Intercept a key for the global shortcuts (Phases C6 + C10) before
+/// it reaches the focused client. The modifier state is read BEFORE
+/// `keyboard.input` runs (see `keyboard_key`): the modifiers were
+/// pressed in earlier events, so the state already holds them.
+/// Returns what `keyboard_key` should do with the key.
+///
+/// The order is the policy (see `shortcuts.rs` and the C10 design):
+/// while locked, nothing fires; the lock keys fire next, before the
+/// modal branches, so the user can always lock; the switcher and
+/// overview are modal while open (every key goes to them, never to
+/// the client); then a global trigger consults the conflict rule
+/// (app wins when focused) before dispatching.
 ///
 /// The switcher and overview are modal while open: every key goes
 /// to them, never to the client (the menu grab's rule). The
-/// workspace keys (Ctrl-Left/Right, Ctrl-Cmd-Left/Right) are the
-/// macOS convention the C6 decisions point at — flagged in the
-/// design so Kevon can change them with one word. While locked,
-/// no C6 key fires.
-fn handle_c6_key(
+/// workspace keys are the C6 macOS-convention chords moved one
+/// modifier over by C10 (Ctrl+arrows became the snap keys — see the
+/// C10 design). While locked, no global key fires.
+fn handle_global_key(
     state: &mut GenesisState,
     keysym: Keysym,
     modifiers: &ModifiersState,
     key_state: KeyState,
-) -> C6Key {
+) -> GlobalKey {
     use crate::switcher::{is_held_release, switcher_trigger};
     if state.is_locked() {
-        return C6Key::Forward;
+        return GlobalKey::Forward;
     }
     // The keysym (not the raw keycode) is the match: Smithay's
     // `Keycode::raw()` is the evdev code + 8 on both backends (Winit
@@ -1097,6 +1107,21 @@ fn handle_c6_key(
     // .modified_sym()`). The modifiers arrive with it, already
     // updated for this key.
     let pressed = key_state == KeyState::Pressed;
+    // Phase C10: the lock keys (Ctrl-Cmd-Q, Super+L) fire before
+    // anything else — including the modal branches below, so the
+    // user can always lock, even with the switcher or overview
+    // open. They bypass the conflict rule (see below): a fullscreen
+    // app must never be able to block locking. Only the press
+    // locks; the release forwards, so the client's modifier state
+    // stays in sync. The lock itself is a bridge event — Genesis
+    // cannot lock (see `session_lock.rs`); the Shell acts on it.
+    if pressed {
+        if let Some(label) = crate::shortcuts::lock_key_label(keysym, modifiers) {
+            state.queue_lock_requested_event();
+            marker!("LOCK REQUESTED key={label}");
+            return GlobalKey::Swallowed;
+        }
+    }
     // The switcher is open: Tab / Shift-Tab / arrows advance,
     // Enter commits, Esc cancels, the held modifier's release
     // commits. Every other key is swallowed (modal).
@@ -1106,32 +1131,32 @@ fn handle_c6_key(
             match keysym {
                 Keysym::Tab | Keysym::ISO_Left_Tab => {
                     state.switcher_advance(!modifiers.shift);
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
                 Keysym::Left => {
                     state.switcher_advance(false);
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
                 Keysym::Right => {
                     state.switcher_advance(true);
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
                 Keysym::Return | Keysym::KP_Enter => {
                     state.switcher_commit();
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
                 Keysym::Escape => {
                     state.switcher_cancel();
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
-                _ => return C6Key::Swallowed,
+                _ => return GlobalKey::Swallowed,
             }
         }
         if is_held_release(keysym, mode) {
             state.switcher_commit();
-            return C6Key::CommitRelease;
+            return GlobalKey::CommitRelease;
         }
-        return C6Key::Swallowed;
+        return GlobalKey::Swallowed;
     }
     // The overview is open: F3 / Esc close, Enter picks the hovered
     // cell, arrows move the hover. Every other key is swallowed.
@@ -1141,7 +1166,7 @@ fn handle_c6_key(
             match keysym {
                 Keysym::F3 | Keysym::Escape => {
                     state.overview_toggle();
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
                 Keysym::Return | Keysym::KP_Enter => {
                     if let Some(hovered) = state.overview.as_ref().and_then(|o| o.hovered) {
@@ -1150,50 +1175,117 @@ fn handle_c6_key(
                             state.overview_pick(id);
                         }
                     }
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
                 Keysym::Left => {
                     state.overview_arrow(-1, 0, geo);
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
                 Keysym::Right => {
                     state.overview_arrow(1, 0, geo);
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
                 Keysym::Up => {
                     state.overview_arrow(0, -1, geo);
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
                 Keysym::Down => {
                     state.overview_arrow(0, 1, geo);
-                    return C6Key::Swallowed;
+                    return GlobalKey::Swallowed;
                 }
-                _ => return C6Key::Swallowed,
+                _ => return GlobalKey::Swallowed,
             }
         }
-        return C6Key::Swallowed;
+        return GlobalKey::Swallowed;
     }
-    // Neither is open: the open triggers.
+    // Neither is open: the open triggers. Only presses trigger;
+    // releases forward (the client's modifier state stays in sync).
     if !pressed {
-        return C6Key::Forward;
+        return GlobalKey::Forward;
     }
-    if keysym == Keysym::F3 {
+    // Phase C10: is this key a global trigger at all? Only a
+    // trigger consults the conflict rule — ordinary keys forward
+    // without it. The chords are disjoint (snap is ctrl+arrows,
+    // workspace is ctrl+logo+arrows, the switcher is Tab+logo/alt,
+    // the overview is F3), so the order below is documentation,
+    // not disambiguation.
+    let is_snap = modifiers.ctrl
+        && !modifiers.logo
+        && !modifiers.alt
+        && !modifiers.shift
+        && crate::shortcuts::snap_zone_for_key(keysym).is_some();
+    let is_overview = keysym == Keysym::F3;
+    let switcher = switcher_trigger(keysym, modifiers.logo, modifiers.alt);
+    let is_workspace = modifiers.ctrl
+        && modifiers.logo
+        && !modifiers.alt
+        && matches!(keysym, Keysym::Left | Keysym::Right);
+    if !(is_snap || is_overview || switcher.is_some() || is_workspace) {
+        return GlobalKey::Forward;
+    }
+    // The conflict rule (Kevon, C10 decision 3) — APP WINS WHEN
+    // FOCUSED: when the focused app wants this key, it gets it.
+    // Either signal counts: an active keyboard-shortcuts inhibitor
+    // on the focused surface (C4), or a menu shortcut registered
+    // for the focused session. The lock keys never reach here (they
+    // returned above).
+    if state.pointer_constraints.shortcuts_inhibited() {
+        marker!("SHORTCUT CONFLICT key={keysym:?} source=inhibitor");
+        return GlobalKey::Forward;
+    }
+    if crate::shortcuts::focused_menu_shortcut_matches(state, keysym, modifiers) {
+        marker!("SHORTCUT CONFLICT key={keysym:?} source=menu");
+        return GlobalKey::Forward;
+    }
+    // Snap keys (Kevon, C10 decision 2): Ctrl+arrows snap the
+    // focused window through the C7 machinery (the same function
+    // the `window-snap` bridge op calls — one snap path).
+    // Ctrl+Down is "less": a snapped window un-snaps, a maximized
+    // window restores, anything else takes the bottom half.
+    if is_snap {
+        let Some(focused) = state.keyboard_focus_id else {
+            return GlobalKey::Swallowed;
+        };
+        let result = match keysym {
+            Keysym::Down => {
+                if state.snap_record(focused).is_some() {
+                    state.window_unsnap(focused)
+                } else if state.manager_is_maximized(focused) {
+                    state.window_restore(focused)
+                } else {
+                    state.window_snap(focused, crate::tiling::SnapZone::Bottom)
+                }
+            }
+            _ => {
+                let zone =
+                    crate::shortcuts::snap_zone_for_key(keysym).expect("is_snap checked the zone");
+                state.window_snap(focused, zone)
+            }
+        };
+        if let Err(err) = result {
+            marker!("WINDOW SNAP FAILED id={focused} err={err}");
+        }
+        return GlobalKey::Swallowed;
+    }
+    if is_overview {
         state.overview_open();
-        return C6Key::Swallowed;
+        return GlobalKey::Swallowed;
     }
-    if let Some(mode) = switcher_trigger(keysym, modifiers.logo, modifiers.alt) {
+    if let Some(mode) = switcher {
         state.switcher_open(mode);
-        return C6Key::Swallowed;
+        return GlobalKey::Swallowed;
     }
-    // Workspace keys (macOS convention): Ctrl-Left/Right switches
-    // workspaces; Ctrl-Cmd-Left/Right moves the focused window to
-    // the adjacent workspace. Consumed — the client never sees
-    // these.
-    if modifiers.ctrl && matches!(keysym, Keysym::Left | Keysym::Right) {
+    // Workspace keys (Phase C6, chords moved by C10 — see the C10
+    // design: Ctrl+arrows became the snap keys, so the workspace
+    // chords moved one modifier over): Ctrl+Cmd+Left/Right switches
+    // workspaces; Ctrl+Cmd+Shift+Left/Right moves the focused
+    // window to the adjacent workspace. Consumed — the client never
+    // sees these.
+    if is_workspace {
         let current = state.workspaces.current;
-        if modifiers.logo {
+        if modifiers.shift {
             let Some(focused) = state.keyboard_focus_id else {
-                return C6Key::Swallowed;
+                return GlobalKey::Swallowed;
             };
             let target = if keysym == Keysym::Left {
                 current.checked_sub(1)
@@ -1212,9 +1304,9 @@ fn handle_c6_key(
         } else {
             state.workspace_switch(current + 1);
         }
-        return C6Key::Swallowed;
+        return GlobalKey::Swallowed;
     }
-    C6Key::Forward
+    GlobalKey::Forward
 }
 
 pub fn keyboard_key(
@@ -1246,14 +1338,15 @@ pub fn keyboard_key(
             KeyState::Released => "released",
         },
     );
-    // Phase C6: the switcher / overview / workspace keys intercept
-    // before the client sees the key, through `keyboard.input`'s
-    // filter — the filter resolves the keysym (a raw keycode is
-    // evdev + 8 here, so it is never matched directly; see
-    // `handle_c6_key`) and the C6 verdict decides whether the key
-    // is forwarded. A committing modifier release still forwards,
-    // so the client's modifier state stays in sync (see
-    // `C6Key::CommitRelease`).
+    // Phases C6 + C10: the global shortcuts (switcher / overview /
+    // workspace keys, lock keys, snap keys) intercept before the
+    // client sees the key, through `keyboard.input`'s filter — the
+    // filter resolves the keysym (a raw keycode is evdev + 8 here,
+    // so it is never matched directly; see `handle_global_key`)
+    // and the verdict decides whether the key is forwarded. A
+    // committing modifier release still forwards, so the client's
+    // modifier state stays in sync (see
+    // `GlobalKey::CommitRelease`).
     let keyboard = state.keyboard.clone();
     keyboard.input::<(), _>(
         state,
@@ -1261,15 +1354,15 @@ pub fn keyboard_key(
         key_state,
         serial,
         time,
-        |state, modifiers, keysym| match handle_c6_key(
+        |state, modifiers, keysym| match handle_global_key(
             state,
             keysym.modified_sym(),
             modifiers,
             key_state,
         ) {
-            C6Key::Forward => FilterResult::Forward,
-            C6Key::Swallowed => FilterResult::Intercept(()),
-            C6Key::CommitRelease => FilterResult::Forward,
+            GlobalKey::Forward => FilterResult::Forward,
+            GlobalKey::Swallowed => FilterResult::Intercept(()),
+            GlobalKey::CommitRelease => FilterResult::Forward,
         },
     );
 }

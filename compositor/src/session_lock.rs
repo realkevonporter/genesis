@@ -99,6 +99,19 @@ use smithay::{
 
 use crate::{marker, server::GenesisState};
 
+/// The user pressed a lock key (Phase C10). Sent to every connected
+/// bridge client (the Shell / Runtime acts on it — its lock client
+/// calls `manager.lock`). No session field: the lock is session-wide,
+/// not per-window. Rides the unsolicited-event pattern
+/// (`pending_bridge_events`, drained by `BridgeServer::poll`).
+pub fn lock_requested_event() -> String {
+    serde_json::json!({
+        "v": 1,
+        "event": "lock-requested",
+    })
+    .to_string()
+}
+
 /// The lock surface's identity string, where a name is needed (see the
 /// module docs — the session-lock surface itself has no layer
 /// namespace, so this is a label, not a protocol field).
@@ -128,6 +141,17 @@ impl GenesisState {
     /// client has not unlocked — including after the lock client died).
     pub fn is_locked(&self) -> bool {
         self.session_lock.locked
+    }
+
+    /// Queue a `lock-requested` bridge event (Phase C10): the user
+    /// pressed a lock key (Ctrl-Cmd-Q or Super+L). Genesis cannot
+    /// lock itself — `ext-session-lock-v1` is client-initiated, and
+    /// the compositor is the server — so the event is the mechanism:
+    /// the Shell / Runtime acts on it (its lock client calls
+    /// `manager.lock`). No dedupe: a lock key is an explicit user
+    /// action, and every press is a fresh request.
+    pub fn queue_lock_requested_event(&mut self) {
+        self.pending_bridge_events.push(lock_requested_event());
     }
 
     /// The live lock surfaces' `WlSurface`s, for render / frame /

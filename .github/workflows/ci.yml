@@ -226,6 +226,23 @@ jobs:
       - name: Run the animation check
         run: compositor/tests/animation-check.sh
 
+      # The global-shortcuts check (Phase C10): boots the same nested
+      # stack and proves the global shortcut table with two real
+      # Wayland clients (global-shortcuts-client.c — A red + a
+      # keyboard-shortcuts inhibitor, B blue) — Ctrl+arrows snap
+      # (left / right / Up maximizes / Down restores, un-snaps, then
+      # takes the bottom half), Super+L and Ctrl+Cmd+Q both emit the
+      # `lock-requested` bridge event, an active inhibitor and a
+      # registered "⌃←" menu shortcut each shadow Ctrl+Left (the key
+      # reaches the app, no snap), the lock key still fires with the
+      # inhibitor active, and Ctrl+Cmd+arrows switch workspaces
+      # (the old C6 chords, moved so snap could take Ctrl+arrows).
+      # No new dependencies: the check builds its client from the
+      # installed wayland-protocols package and the vendored crate
+      # copies, and drives keys with xdotool.
+      - name: Run the global shortcuts check
+        run: compositor/tests/global-shortcuts-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface
