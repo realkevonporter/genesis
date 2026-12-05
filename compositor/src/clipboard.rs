@@ -19,20 +19,16 @@
 //!   keyboard focus — the selection is offered to the newly focused
 //!   client, and a client that just took focus can set it.
 //! * **Drag-and-drop is not this module.** `DataDeviceHandler`
-//!   requires the DnD grab traits, so they are implemented with
-//!   their empty defaults — client-initiated drags run Smithay's
-//!   protocol mechanics but no Genesis policy. Real drag-and-drop
-//!   (gap #18) is a follow-up, not a side effect of the clipboard.
+//!   requires the DnD grab traits, so they live in `drag.rs` —
+//!   the drag policy (icon, highlight, eligibility) is a piece
+//!   of its own (Phase C11).
 
 use smithay::{
     delegate_data_device,
     input::Seat,
     reexports::wayland_server::{protocol::wl_surface::WlSurface, Client, Resource},
     wayland::selection::{
-        data_device::{
-            set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
-            ServerDndGrabHandler,
-        },
+        data_device::{set_data_device_focus, DataDeviceHandler, DataDeviceState},
         SelectionHandler, SelectionSource, SelectionTarget,
     },
 };
@@ -70,12 +66,6 @@ impl SelectionHandler for GenesisState {
         }
     }
 }
-
-// Drag-and-drop grab handlers: empty defaults (see the module docs).
-// The traits are required by DataDeviceHandler; no Genesis DnD
-// policy exists yet.
-impl ClientDndGrabHandler for GenesisState {}
-impl ServerDndGrabHandler for GenesisState {}
 
 impl DataDeviceHandler for GenesisState {
     fn data_device_state(&self) -> &DataDeviceState {

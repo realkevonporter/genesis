@@ -537,6 +537,11 @@ pub struct GenesisState {
     /// gesture fires.
     pub swipe_tracker: crate::overview::TouchSwipeTracker,
 
+    // --- Phase C11: drag-and-drop (see `drag.rs`).
+    /// The live drag, if any, plus the rasterized drop-highlight
+    /// buffers.
+    pub drag: crate::drag::DragState,
+
     // --- Phase C7: tiling / snap (see `tiling.rs`).
     /// The snap records, the live drag preview, and the preview
     /// buffer cache.
@@ -1201,6 +1206,7 @@ impl GenesisState {
             switcher_buffers: HashMap::new(),
             overview_buffers: HashMap::new(),
             swipe_tracker: crate::overview::TouchSwipeTracker::default(),
+            drag: crate::drag::DragState::default(),
             tiling: crate::tiling::TilingState::default(),
             animations: crate::animation::AnimationState::default(),
             capture_request: None,
