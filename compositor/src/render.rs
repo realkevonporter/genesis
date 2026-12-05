@@ -73,6 +73,11 @@ smithay::backend::renderer::element::render_elements! {
     AnimWrapped=RelocateRenderElement<RescaleRenderElement<Wrap<WaylandSurfaceRenderElement<R>>>>,
     /// A clipped adopted element, animation-wrapped (C9).
     AnimCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<R>>>>,
+    /// A layer surface, relocated to its arranged geometry (C12):
+    /// Smithay 0.7.0's `Space::render_elements_for_output` places
+    /// layer surfaces at their surface-tree origin, ignoring the
+    /// LayerMap's arrange position — see `relocate_layer_elements`.
+    Layer=RelocateRenderElement<WaylandSurfaceRenderElement<R>>,
 }
 
 // The render-element type for the DRM backend's GLES path: the same
@@ -132,6 +137,11 @@ smithay::backend::renderer::element::render_elements! {
     AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement>>,
     /// A shadow element, animation-wrapped (C9).
     AnimShadow=RelocateRenderElement<RescaleRenderElement<ShadowElement>>,
+    /// A layer surface, relocated to its arranged geometry (C12):
+    /// Smithay 0.7.0's `Space::render_elements_for_output` places
+    /// layer surfaces at their surface-tree origin, ignoring the
+    /// LayerMap's arrange position — see `relocate_layer_elements`.
+    Layer=RelocateRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
 }
 
 /// Wrap one scene element for an in-flight animation (C9): rescale
@@ -170,6 +180,58 @@ fn wrap_leaf<E: Element>(
         offset,
         Relocate::Relative,
     )
+}
+
+/// Relocate a layer-surface element to its arranged geometry (C12).
+/// Implemented per scene enum because the wrappable leaf types
+/// differ — the same shape as `WrapAnimated`. Only the plain
+/// `Surface` variant is ever a layer surface (the space returns
+/// `Surface` elements for layers); every other variant passes
+/// through unchanged.
+pub trait RelocateLayer: Element {
+    fn relocate_layer(self, offset: Point<i32, Physical>) -> Self;
+}
+
+impl RelocateLayer for NestedRenderElements {
+    fn relocate_layer(self, offset: Point<i32, Physical>) -> Self {
+        match self {
+            Self::Surface(el) => Self::Layer(RelocateRenderElement::from_element(
+                el,
+                offset,
+                Relocate::Relative,
+            )),
+            other => other,
+        }
+    }
+}
+
+impl RelocateLayer for DrmGlesRenderElements {
+    fn relocate_layer(self, offset: Point<i32, Physical>) -> Self {
+        match self {
+            Self::Surface(el) => Self::Layer(RelocateRenderElement::from_element(
+                el,
+                offset,
+                Relocate::Relative,
+            )),
+            other => other,
+        }
+    }
+}
+
+impl<R: ImportAll + ImportMem + ImportMemWl + ImportDmaWl> RelocateLayer for DrmRenderElements<R>
+where
+    R::TextureId: Clone + 'static,
+{
+    fn relocate_layer(self, offset: Point<i32, Physical>) -> Self {
+        match self {
+            Self::Surface(el) => Self::Layer(RelocateRenderElement::from_element(
+                el,
+                offset,
+                Relocate::Relative,
+            )),
+            other => other,
+        }
+    }
 }
 
 impl WrapAnimated for DrmGlesRenderElements {
@@ -289,6 +351,57 @@ pub fn wrap_animated_elements<E: WrapAnimated>(
         }
     }
     out
+}
+
+/// Relocate every layer-surface element in `elements` to its
+/// arranged geometry (C12).
+///
+/// Smithay 0.7.0's `Space::render_elements_for_output` places layer
+/// surfaces at their surface-tree origin (`surface.bbox().loc` plus
+/// the output location), ignoring the LayerMap's arrange position —
+/// so a bottom-anchored OSK (arranged at (320, 600)) rendered at
+/// (0, 0), and a bottom-anchored dock at (0, 0) too (its pixels were
+/// never asserted, so the dock check never caught it). Input
+/// hit-testing and the drag highlight use `layer_geometry` directly
+/// and were never affected.
+///
+/// The fix is applied here, right after the space collection and
+/// before the rest of the pipeline (rounding, frames, animations),
+/// so every later pass sees the corrected positions. The delta is
+/// the arranged location minus the surface-tree origin, in physical
+/// pixels at the output's scale; elements that are not layer
+/// surfaces pass through untouched, and a layer already at its
+/// arranged position (delta zero) is left alone.
+pub fn relocate_layer_elements<E: RelocateLayer>(
+    elements: Vec<E>,
+    output: &smithay::output::Output,
+    scale: f64,
+) -> Vec<E> {
+    let layer_map = layer_map_for_output(output);
+    let mut deltas = std::collections::HashMap::new();
+    for layer in layer_map.layers() {
+        let Some(geometry) = layer_map.layer_geometry(layer) else {
+            continue;
+        };
+        let delta = geometry.loc - layer.bbox().loc;
+        if delta == Point::from((0, 0)) {
+            continue;
+        }
+        deltas.insert(
+            Id::from_wayland_resource(layer.wl_surface()),
+            delta.to_physical_precise_round(scale),
+        );
+    }
+    if deltas.is_empty() {
+        return elements;
+    }
+    elements
+        .into_iter()
+        .map(|element| match deltas.get(element.id()) {
+            Some(delta) => element.relocate_layer(*delta),
+            None => element,
+        })
+        .collect()
 }
 
 /// Pass A (C9): for each window with a transform animation in
@@ -438,6 +551,11 @@ smithay::backend::renderer::element::render_elements! {
     AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement>>,
     /// A shadow element, animation-wrapped (C9).
     AnimShadow=RelocateRenderElement<RescaleRenderElement<ShadowElement>>,
+    /// A layer surface, relocated to its arranged geometry (C12):
+    /// Smithay 0.7.0's `Space::render_elements_for_output` places
+    /// layer surfaces at their surface-tree origin, ignoring the
+    /// LayerMap's arrange position — see `relocate_layer_elements`.
+    Layer=RelocateRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
 }
 
 /// The clipped render elements for every live adoption, one entry per

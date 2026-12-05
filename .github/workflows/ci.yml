@@ -263,6 +263,25 @@ jobs:
       - name: Run the drag-and-drop check
         run: compositor/tests/drag-drop-check.sh
 
+      # The input-method / virtual-keyboard / OSK check (Phase C12):
+      # boots the same nested stack and proves the C12 wiring with
+      # real Wayland clients (input-method-client.c — a blue text
+      # field, a zwp_input_method_v2 IME with a magenta popup, a
+      # zwp_virtual_keyboard_v1 client sending key 30, an Overlay
+      # layer-surface OSK) — text-input focus routes to the IME
+      # (ACTIVATE + surrounding + content + done, no OSK summoned
+      # by focus alone), the IME's commit_string + preedit reach the
+      # field, the popup renders at parent origin + cursor rect, the
+      # osk-show / osk-hide / osk-state bridge ops flip the summon
+      # state, the virtual keyboard's keys reach the field as
+      # wl_keyboard events, and the mapped OSK overlays the maximized
+      # field without shrinking it and without stealing keyboard
+      # focus. No new dependencies: the check builds its client from
+      # the installed wayland-protocols package and the vendored
+      # crate copies, and drives the pointer with xdotool.
+      - name: Run the input-method check
+        run: compositor/tests/input-method-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

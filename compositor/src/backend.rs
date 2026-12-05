@@ -128,7 +128,7 @@ fn collect_nested_elements(
     let space_elements = state
         .space
         .render_elements_for_output(renderer, &state.output, 1.0)?;
-    let mut elements: Vec<NestedRenderElements> = space_elements
+    let elements: Vec<NestedRenderElements> = space_elements
         .into_iter()
         .map(|element| match element {
             smithay::desktop::space::SpaceRenderElements::Surface(element) => {
@@ -148,6 +148,11 @@ fn collect_nested_elements(
     // Cloned: the collect takes `&mut state` and the output — the
     // clone keeps the two borrows disjoint.
     let output = state.output.clone();
+    // C12: the space places layer surfaces at their surface-tree
+    // origin, ignoring the arrange position — relocate them to
+    // their arranged geometry (see
+    // `render::relocate_layer_elements`).
+    let mut elements = crate::render::relocate_layer_elements(elements, &output, scale);
     elements = re_render_animated_windows(state, renderer, elements, &output, scale);
     // The nested backend has one output at (0, 0): the scene's
     // global coordinates ARE the output's local coordinates, so the
@@ -241,10 +246,17 @@ fn collect_nested_elements(
     // the same pass, so the callers draw them as-is). The output
     // clone above keeps the `&mut state` / `&output` borrows
     // disjoint.
-    let popups: Vec<NestedRenderElements> = popup_elements(state, renderer, scale, &output)
+    let mut popups: Vec<NestedRenderElements> = popup_elements(state, renderer, scale, &output)
         .into_iter()
         .map(NestedRenderElements::Surface)
         .collect();
+    // Phase C12: the IME popup, with the xdg popups (same list,
+    // same suppression rules — see `input_method.rs`).
+    popups.extend(
+        crate::input_method::ime_popup_elements(state, renderer, scale, &output)
+            .into_iter()
+            .map(NestedRenderElements::Surface),
+    );
     let popups = wrap_animated_elements(state, popups, &output, scale);
     Ok((elements, popups))
 }

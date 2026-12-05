@@ -210,8 +210,9 @@ use crate::{
     input as input_mod, marker, output as output_mod,
     render::{
         adopted_elements, cursor_element, default_cursor_element, lock_surface_elements,
-        popup_elements, re_render_animated_windows, send_frames, send_presentation_feedback,
-        splice_adopted, wrap_animated_elements, DrmGlesRenderElements, DrmRenderElements,
+        popup_elements, re_render_animated_windows, relocate_layer_elements, send_frames,
+        send_presentation_feedback, splice_adopted, wrap_animated_elements, DrmGlesRenderElements,
+        DrmRenderElements, RelocateLayer,
     },
     rounded::{ensure_rounded_program, roundable_windows, rounded_element_for},
     runtime_bridge::BridgeServer,
@@ -1522,6 +1523,7 @@ where
     R::TextureId: Clone + Texture + Send + 'static,
     R::Error: 'static,
     E: Element
+        + RelocateLayer
         + From<WaylandSurfaceRenderElement<R>>
         + From<Wrap<WaylandSurfaceRenderElement<R>>>
         + From<CropRenderElement<WaylandSurfaceRenderElement<R>>>
@@ -1567,6 +1569,11 @@ where
             })
             .collect()
     };
+    // C12: the space places layer surfaces at their surface-tree
+    // origin, ignoring the arrange position — relocate them to
+    // their arranged geometry (see
+    // `render::relocate_layer_elements`).
+    let space = relocate_layer_elements(space, output, scale);
     // C9 Pass A: re-render transform-animating windows at their
     // animated alpha, before the adoption splice and the rounding
     // swap (see `render::re_render_animated_windows`).
@@ -1582,10 +1589,17 @@ where
                 .collect();
         space = splice_adopted(space, adopted);
     }
-    let popups: Vec<E> = popup_elements(state, renderer, scale, output)
+    let mut popups: Vec<E> = popup_elements(state, renderer, scale, output)
         .into_iter()
         .map(E::from)
         .collect();
+    // Phase C12: the IME popup, with the xdg popups (same list,
+    // same suppression rules — see `input_method.rs`).
+    popups.extend(
+        crate::input_method::ime_popup_elements(state, renderer, scale, output)
+            .into_iter()
+            .map(E::from),
+    );
     // The cursor, on the output containing the pointer only (P3):
     // the pointer location is global, so the output the pointer is
     // on is the one whose geometry contains it (the shared edge

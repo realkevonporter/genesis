@@ -68,6 +68,7 @@ mod grabs;
 mod icon;
 mod idle;
 mod input;
+mod input_method;
 mod logging;
 mod menu;
 mod output;
