@@ -119,7 +119,7 @@ use smithay::{
     },
     desktop::{layer_map_for_output, LayerSurface, Window, WindowSurfaceType},
     input::{
-        keyboard::FilterResult,
+        keyboard::{FilterResult, Keysym, ModifiersState},
         pointer::{AxisFrame, ButtonEvent, CursorIcon, MotionEvent, RelativeMotionEvent},
         touch::{DownEvent, MotionEvent as TouchMotion, UpEvent},
     },
@@ -597,6 +597,22 @@ fn route_pointer_motion(
     // must request a frame, or the cursor only jumps when an unrelated
     // event (a click, a surface commit) draws one.
     state.needs_redraw = true;
+    // Phase C6: while the switcher or overview is open, pointer
+    // motion moves the cursor but never reaches a client — the
+    // overlays own the pointer (the overview updates its hover and
+    // its drag; the switcher has no hover state). The hit-test and
+    // focus below are skipped, so pointer focus stays where it was
+    // when the overlay opened; the next motion after it closes
+    // re-computes it (and a press re-syncs it first — see
+    // `pointer_button`).
+    if state.switcher.is_some() || state.overview.is_some() {
+        if state.overview.is_some() {
+            let geo = state.primary_output_geo();
+            state.overview_hover(location, geo);
+            state.overview_drag_move(location);
+        }
+        return;
+    }
     let hit = hit_test(state, location);
     let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
     // The focused surface's global origin, for the pointer-constraints
@@ -700,6 +716,55 @@ fn route_pointer_motion(
 /// in the `Space`): when the layer can receive keyboard focus it
 /// takes it (see `GenesisState::set_keyboard_focus_layer`); a layer
 /// that never wants keys leaves keyboard focus where it is.
+/// Route a pointer button event to the switcher / overview (Phase
+/// C6) while either is open. Returns true when the event was
+/// consumed (the caller returns without the normal press handling
+/// or the `pointer.button` fall-through).
+///
+/// * Switcher: a press on an item commits it; a press elsewhere
+///   cancels (click-away dismiss). A release while the switcher is
+///   still open is consumed (the switcher takes no drag).
+/// * Overview: a press on a cell starts a drag; a press elsewhere
+///   dismisses the overview. A release ends the drag (a click picks
+///   the window; a release near an edge moves it to the adjacent
+///   workspace).
+///
+/// A release after an overlay-closing press is NOT consumed here
+/// (the overlay is already closed, so this returns false) — it
+/// falls through below as a lone release, which the client ignores.
+fn handle_c6_pointer_button(state: &mut GenesisState, button_state: ButtonState) -> bool {
+    if state.switcher.is_some() {
+        if button_state == ButtonState::Pressed {
+            let location = state.pointer_location;
+            match state.switcher_item_at(location) {
+                Some(id) => state.switcher_commit_id(id),
+                None => state.switcher_cancel(),
+            }
+        }
+        return true;
+    }
+    if state.overview.is_some() {
+        let geo = state.primary_output_geo();
+        if button_state == ButtonState::Pressed {
+            let location = state.pointer_location;
+            match state.overview_item_at(location, geo) {
+                Some(id) => state.overview_drag_start(id, location),
+                None => state.overview_close(),
+            }
+        } else if state
+            .overview
+            .as_ref()
+            .is_some_and(|overview| overview.drag.is_some())
+        {
+            // The outcome is markered by `overview_drag_end` /
+            // `overview_pick` themselves.
+            state.overview_drag_end(geo);
+        }
+        return true;
+    }
+    false
+}
+
 pub fn pointer_button(
     state: &mut GenesisState,
     button: u32,
@@ -714,6 +779,15 @@ pub fn pointer_button(
     // motion event.
     if button_state == ButtonState::Released && state.frame_button_pressed.take().is_some() {
         state.needs_redraw = true;
+    }
+    // Phase C6: while the switcher or overview is open, the overlays
+    // own the pointer — a press commits / cancels / starts a drag /
+    // dismisses, and the event never reaches a client (modal, like
+    // the menu grab). A release after an overlay-closing press falls
+    // through below (a lone release the client ignores) — the
+    // handler only consumes releases while an overlay is still open.
+    if handle_c6_pointer_button(state, button_state) {
+        return;
     }
     if button_state == ButtonState::Pressed {
         // A menu is open: the menu grab owns the press (pick /
@@ -950,6 +1024,12 @@ fn axis_amounts<B: InputBackend>(event: &impl PointerAxisEvent<B>) -> (f64, f64)
 /// Route a pointer axis (scroll) event to the surface under the pointer.
 pub fn pointer_axis(state: &mut GenesisState, horizontal: f64, vertical: f64, time: u32) {
     state.note_input_activity();
+    // Phase C6: while the switcher or overview is open, scroll
+    // never reaches a client (modal — the wheel would scroll the
+    // window underneath the overlay).
+    if state.switcher.is_some() || state.overview.is_some() {
+        return;
+    }
     let pointer = state.pointer.clone();
     pointer.axis(
         state,
@@ -971,6 +1051,172 @@ pub fn pointer_axis(state: &mut GenesisState, horizontal: f64, vertical: f64, ti
 /// Route a keyboard event to the keyboard-focused surface. Every key is
 /// forwarded (the filter returns `Forward`); Stage 2 defines no
 /// compositor keybindings — a global-shortcut story is a follow-up.
+/// What `keyboard_key` does with a key after the C6 interception.
+enum C6Key {
+    /// Not a C6 key: forward to the focused client as usual.
+    Forward,
+    /// Consumed by the switcher/overview: do not forward.
+    Swallowed,
+    /// The held modifier's release: it committed the switcher, and
+    /// the release itself is still forwarded to the (newly focused)
+    /// client so its modifier state stays in sync (the press went
+    /// through before the switcher opened; a swallowed release
+    /// would leave Cmd/Alt stuck down in the client).
+    CommitRelease,
+}
+
+/// Intercept a key for the switcher / overview / workspaces (Phase
+/// C6) before it reaches the focused client. The modifier state is
+/// read BEFORE `keyboard.input` runs (see `keyboard_key`): the
+/// modifiers were pressed in earlier events, so the state already
+/// holds them. Returns what `keyboard_key` should do with the key.
+///
+/// The switcher and overview are modal while open: every key goes
+/// to them, never to the client (the menu grab's rule). The
+/// workspace keys (Ctrl-Left/Right, Ctrl-Cmd-Left/Right) are the
+/// macOS convention the C6 decisions point at — flagged in the
+/// design so Kevon can change them with one word. While locked,
+/// no C6 key fires.
+fn handle_c6_key(
+    state: &mut GenesisState,
+    keysym: Keysym,
+    modifiers: &ModifiersState,
+    key_state: KeyState,
+) -> C6Key {
+    use crate::switcher::{is_held_release, switcher_trigger};
+    if state.is_locked() {
+        return C6Key::Forward;
+    }
+    // The keysym (not the raw keycode) is the match: Smithay's
+    // `Keycode::raw()` is the evdev code + 8 on both backends (Winit
+    // adds 8 to the scancode, libinput adds 8 to the evdev key — the
+    // Wayland wl_keyboard convention), so raw evdev numbers never
+    // match it. The xkb keysym is backend-independent, resolved by
+    // the `keyboard.input` filter (see `keyboard_key`) the same way
+    // the menu grab does (`handle.keysym_handle(keycode)
+    // .modified_sym()`). The modifiers arrive with it, already
+    // updated for this key.
+    let pressed = key_state == KeyState::Pressed;
+    // The switcher is open: Tab / Shift-Tab / arrows advance,
+    // Enter commits, Esc cancels, the held modifier's release
+    // commits. Every other key is swallowed (modal).
+    if let Some(switcher) = &state.switcher {
+        let mode = switcher.mode;
+        if pressed {
+            match keysym {
+                Keysym::Tab | Keysym::ISO_Left_Tab => {
+                    state.switcher_advance(!modifiers.shift);
+                    return C6Key::Swallowed;
+                }
+                Keysym::Left => {
+                    state.switcher_advance(false);
+                    return C6Key::Swallowed;
+                }
+                Keysym::Right => {
+                    state.switcher_advance(true);
+                    return C6Key::Swallowed;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    state.switcher_commit();
+                    return C6Key::Swallowed;
+                }
+                Keysym::Escape => {
+                    state.switcher_cancel();
+                    return C6Key::Swallowed;
+                }
+                _ => return C6Key::Swallowed,
+            }
+        }
+        if is_held_release(keysym, mode) {
+            state.switcher_commit();
+            return C6Key::CommitRelease;
+        }
+        return C6Key::Swallowed;
+    }
+    // The overview is open: F3 / Esc close, Enter picks the hovered
+    // cell, arrows move the hover. Every other key is swallowed.
+    if state.overview.is_some() {
+        if pressed {
+            let geo = state.primary_output_geo();
+            match keysym {
+                Keysym::F3 | Keysym::Escape => {
+                    state.overview_toggle();
+                    return C6Key::Swallowed;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    if let Some(hovered) = state.overview.as_ref().and_then(|o| o.hovered) {
+                        let items = crate::overview::overview_items(state, geo);
+                        if let Some(&id) = items.get(hovered) {
+                            state.overview_pick(id);
+                        }
+                    }
+                    return C6Key::Swallowed;
+                }
+                Keysym::Left => {
+                    state.overview_arrow(-1, 0, geo);
+                    return C6Key::Swallowed;
+                }
+                Keysym::Right => {
+                    state.overview_arrow(1, 0, geo);
+                    return C6Key::Swallowed;
+                }
+                Keysym::Up => {
+                    state.overview_arrow(0, -1, geo);
+                    return C6Key::Swallowed;
+                }
+                Keysym::Down => {
+                    state.overview_arrow(0, 1, geo);
+                    return C6Key::Swallowed;
+                }
+                _ => return C6Key::Swallowed,
+            }
+        }
+        return C6Key::Swallowed;
+    }
+    // Neither is open: the open triggers.
+    if !pressed {
+        return C6Key::Forward;
+    }
+    if keysym == Keysym::F3 {
+        state.overview_open();
+        return C6Key::Swallowed;
+    }
+    if let Some(mode) = switcher_trigger(keysym, modifiers.logo, modifiers.alt) {
+        state.switcher_open(mode);
+        return C6Key::Swallowed;
+    }
+    // Workspace keys (macOS convention): Ctrl-Left/Right switches
+    // workspaces; Ctrl-Cmd-Left/Right moves the focused window to
+    // the adjacent workspace. Consumed — the client never sees
+    // these.
+    if modifiers.ctrl && matches!(keysym, Keysym::Left | Keysym::Right) {
+        let current = state.workspaces.current;
+        if modifiers.logo {
+            let Some(focused) = state.keyboard_focus_id else {
+                return C6Key::Swallowed;
+            };
+            let target = if keysym == Keysym::Left {
+                current.checked_sub(1)
+            } else {
+                Some(current + 1)
+            };
+            if let Some(target) = target {
+                if let Err(err) = state.workspace_move_window(focused, target) {
+                    marker!("WORKSPACE MOVE FAILED id={focused} err={err}");
+                }
+            }
+        } else if keysym == Keysym::Left {
+            if current > 0 {
+                state.workspace_switch(current - 1);
+            }
+        } else {
+            state.workspace_switch(current + 1);
+        }
+        return C6Key::Swallowed;
+    }
+    C6Key::Forward
+}
+
 pub fn keyboard_key(
     state: &mut GenesisState,
     keycode: Keycode,
@@ -1000,10 +1246,32 @@ pub fn keyboard_key(
             KeyState::Released => "released",
         },
     );
+    // Phase C6: the switcher / overview / workspace keys intercept
+    // before the client sees the key, through `keyboard.input`'s
+    // filter — the filter resolves the keysym (a raw keycode is
+    // evdev + 8 here, so it is never matched directly; see
+    // `handle_c6_key`) and the C6 verdict decides whether the key
+    // is forwarded. A committing modifier release still forwards,
+    // so the client's modifier state stays in sync (see
+    // `C6Key::CommitRelease`).
     let keyboard = state.keyboard.clone();
-    keyboard.input::<(), _>(state, keycode, key_state, serial, time, |_, _, _| {
-        FilterResult::Forward
-    });
+    keyboard.input::<(), _>(
+        state,
+        keycode,
+        key_state,
+        serial,
+        time,
+        |state, modifiers, keysym| match handle_c6_key(
+            state,
+            keysym.modified_sym(),
+            modifiers,
+            key_state,
+        ) {
+            C6Key::Forward => FilterResult::Forward,
+            C6Key::Swallowed => FilterResult::Intercept(()),
+            C6Key::CommitRelease => FilterResult::Forward,
+        },
+    );
 }
 
 /// Dispatch one winit input event into the routing functions above.
@@ -1074,44 +1342,71 @@ pub fn touch_down(
         state.menu_pointer_press(location);
         return;
     }
+    // Phase C6: the switcher / overview own the touch while open —
+    // a tap on an item commits / picks it, a tap elsewhere
+    // cancels / dismisses. The touch never reaches a client.
+    if state.switcher.is_some() {
+        match state.switcher_item_at(location) {
+            Some(id) => state.switcher_commit_id(id),
+            None => state.switcher_cancel(),
+        }
+        return;
+    }
+    if state.overview.is_some() {
+        let geo = state.primary_output_geo();
+        match state.overview_item_at(location, geo) {
+            Some(id) => state.overview_pick(id),
+            None => state.overview_close(),
+        }
+        return;
+    }
+    // Phase C6: feed the three-finger swipe tracker. A down that
+    // makes 3 active slots suppresses the raise/focus below (the
+    // gesture may be a swipe, not a tap) — but the touch event is
+    // still delivered to the client, so the `TouchHandle` stays
+    // balanced. While locked the tracker never runs (no overview
+    // while locked).
+    let suppress_raise = !state.is_locked() && state.swipe_tracker.down(slot, location);
     let hit = hit_test(state, location);
-    match &hit {
-        Some(Hit::Surface(HitTarget::Window(window), _, _)) => {
-            let (raise, adopted) = focus_target(state, window);
-            state.space.raise_element(&raise, true);
-            match adopted {
-                Some(chromium) => state.focus_adopted(&raise, &chromium),
-                None => state.set_keyboard_focus(Some(&raise)),
+    if !suppress_raise {
+        match &hit {
+            Some(Hit::Surface(HitTarget::Window(window), _, _)) => {
+                let (raise, adopted) = focus_target(state, window);
+                state.space.raise_element(&raise, true);
+                match adopted {
+                    Some(chromium) => state.focus_adopted(&raise, &chromium),
+                    None => state.set_keyboard_focus(Some(&raise)),
+                }
             }
-        }
-        Some(Hit::Surface(HitTarget::Layer(layer), surface, _))
-            if layer.can_receive_keyboard_focus() =>
-        {
-            state.set_keyboard_focus_layer(Some(surface));
-        }
-        // A layer that never wants keys: the touch still goes to the
-        // layer surface, but keyboard focus stays where it is.
-        Some(Hit::Surface(HitTarget::Layer(..), _, _)) => {}
-        // A touch on the lock surface focuses it (never raises).
-        // While locked this is the only hit possible (see `hit_test`).
-        Some(Hit::Surface(HitTarget::Lock(surface), _, _)) => {
-            state.set_keyboard_focus_lock(surface);
-        }
-        // A touch on the frame raises + focuses the window but
-        // starts no grab (G1 wires pointer grabs only) and never
-        // reaches a client.
-        Some(Hit::Frame(window, _)) => {
-            let (raise, adopted) = focus_target(state, window);
-            state.space.raise_element(&raise, true);
-            match adopted {
-                Some(chromium) => state.focus_adopted(&raise, &chromium),
-                None => state.set_keyboard_focus(Some(&raise)),
+            Some(Hit::Surface(HitTarget::Layer(layer), surface, _))
+                if layer.can_receive_keyboard_focus() =>
+            {
+                state.set_keyboard_focus_layer(Some(surface));
             }
+            // A layer that never wants keys: the touch still goes to the
+            // layer surface, but keyboard focus stays where it is.
+            Some(Hit::Surface(HitTarget::Layer(..), _, _)) => {}
+            // A touch on the lock surface focuses it (never raises).
+            // While locked this is the only hit possible (see `hit_test`).
+            Some(Hit::Surface(HitTarget::Lock(surface), _, _)) => {
+                state.set_keyboard_focus_lock(surface);
+            }
+            // A touch on the frame raises + focuses the window but
+            // starts no grab (G1 wires pointer grabs only) and never
+            // reaches a client.
+            Some(Hit::Frame(window, _)) => {
+                let (raise, adopted) = focus_target(state, window);
+                state.space.raise_element(&raise, true);
+                match adopted {
+                    Some(chromium) => state.focus_adopted(&raise, &chromium),
+                    None => state.set_keyboard_focus(Some(&raise)),
+                }
+            }
+            // A menu hit never reaches the match: the guard above
+            // routes the touch to the menu machine while a menu is open.
+            Some(Hit::Menu) => {}
+            None => {}
         }
-        // A menu hit never reaches the match: the guard above
-        // routes the touch to the menu machine while a menu is open.
-        Some(Hit::Menu) => {}
-        None => {}
     }
     let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
     marker!(
@@ -1165,6 +1460,21 @@ pub fn touch_motion(
         state.menu_pointer_motion(location);
         return;
     }
+    // Phase C6: while the switcher or overview is open, touch
+    // motion never reaches a client (modal — a touch sequence that
+    // started after the overlay opened never began, and one that
+    // started before it was cancelled when the overlay opened).
+    if state.switcher.is_some() || state.overview.is_some() {
+        return;
+    }
+    // Phase C6: feed the three-finger swipe tracker. When it fires,
+    // the overview opens (which cancels the in-progress touch
+    // sequence to its client — see `overview_open`) and this motion
+    // is not delivered.
+    if !state.is_locked() && state.swipe_tracker.motion(slot, location) {
+        state.overview_open();
+        return;
+    }
     let focus = hit_test(state, location).and_then(|hit| hit.surface_focus());
     let event = TouchMotion {
         slot,
@@ -1185,6 +1495,14 @@ pub fn touch_up(state: &mut GenesisState, slot: TouchSlot, serial: Serial, time:
         state.menu_pointer_release();
         return;
     }
+    // Phase C6: the swipe tracker stays balanced even when the
+    // overview opened mid-gesture (its ups are swallowed below).
+    state.swipe_tracker.up(slot);
+    // Phase C6: while the switcher or overview is open, a touch up
+    // never reaches a client (modal — see `touch_motion`).
+    if state.switcher.is_some() || state.overview.is_some() {
+        return;
+    }
     let event = UpEvent { slot, serial, time };
     let touch = state.touch.clone();
     touch.up(state, &event);
@@ -1193,6 +1511,8 @@ pub fn touch_up(state: &mut GenesisState, slot: TouchSlot, serial: Serial, time:
 
 /// Route a touch-cancel event (the touch sequence is void).
 pub fn touch_cancel(state: &mut GenesisState) {
+    // Phase C6: the swipe tracker resets with the sequence.
+    state.swipe_tracker.cancel();
     let touch = state.touch.clone();
     touch.cancel(state);
 }

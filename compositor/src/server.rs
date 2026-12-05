@@ -511,6 +511,32 @@ pub struct GenesisState {
     /// loaded beside `frame_text` at startup.
     pub menu_text: MenuText,
 
+    // --- Phase C6: switcher + overview + workspaces (see
+    // `switcher.rs`, `overview.rs`, `workspaces.rs`).
+    /// The workspace model: dynamic Spaces, one window set per
+    /// workspace, `current` is the visible one.
+    pub workspaces: crate::workspaces::WorkspaceState,
+    /// The most-recently-focused order, most-recent first — the
+    /// switcher's source list. Updated on every keyboard-focus
+    /// change (`set_keyboard_focus` / `focus_adopted`).
+    pub mru: Vec<u64>,
+    /// The live switcher, if open.
+    pub switcher: Option<crate::switcher::SwitcherState>,
+    /// The live overview, if open.
+    pub overview: Option<crate::overview::OverviewState>,
+    /// The rasterized switcher chrome buffers, keyed by a constant
+    /// name (at most the open switcher's buffer — see
+    /// `insert_switcher_elements` in `switcher.rs`).
+    pub switcher_buffers: HashMap<String, crate::switcher::CachedSwitcherBuffer>,
+    /// The rasterized overview chrome buffers, keyed by a constant
+    /// name (at most the open overview's buffer — see
+    /// `insert_overview_elements` in `overview.rs`).
+    pub overview_buffers: HashMap<String, crate::overview::CachedOverviewBuffer>,
+    /// The three-finger swipe-up tracker (see `overview.rs`): the
+    /// input path feeds it touch events, and it reports when the
+    /// gesture fires.
+    pub swipe_tracker: crate::overview::TouchSwipeTracker,
+
     /// A pending screen capture, recorded by the bridge `capture` op
     /// and resolved by the backend after the next render (see
     /// `capture.rs`). At most one is ever pending; a second request
@@ -1156,6 +1182,13 @@ impl GenesisState {
             last_focus_event: None,
             menu_buffers: HashMap::new(),
             menu_text,
+            workspaces: crate::workspaces::WorkspaceState::new(),
+            mru: Vec::new(),
+            switcher: None,
+            overview: None,
+            switcher_buffers: HashMap::new(),
+            overview_buffers: HashMap::new(),
+            swipe_tracker: crate::overview::TouchSwipeTracker::default(),
             capture_request: None,
             capture_reply: None,
         }
@@ -1248,6 +1281,15 @@ impl GenesisState {
     /// the manager `activate` path and reconciliation take the same
     /// refusal.
     ///
+    /// The primary output's global geometry (the switcher and
+    /// overview center on it). Falls back to a (0,0) rect of
+    /// `output_size` when the space has no geometry for it yet.
+    pub fn primary_output_geo(&self) -> Rectangle<i32, Logical> {
+        self.space
+            .output_geometry(&self.output)
+            .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), self.output_size))
+    }
+
     /// Stage 4 guard: an adopted Chromium surface is never focused
     /// directly — focus routes through its Browser window (see
     /// `GenesisState::focus_adopted`), so the `Activated` state stays
@@ -1314,6 +1356,9 @@ impl GenesisState {
         // the G4 retained-state restore.
         if let Some(id) = target_id {
             self.manager_clear_urgent(id);
+            // Phase C6: the MRU list is the switcher's source — a
+            // focus change puts the window first.
+            self.note_focus(id);
         }
         self.needs_redraw = true;
     }
@@ -1470,6 +1515,10 @@ impl GenesisState {
         // and end locks whose constraint went away (cursor restore +
         // unlock warp — see `pointer_constraints.rs`).
         PointerConstraints::sync_pointer_constraints(self);
+        // Phase C6: dead windows leave the MRU list and the
+        // workspaces (see `workspaces.rs`); the switcher/overview
+        // close when their selected window is gone.
+        self.reconcile_workspaces();
     }
 
     /// Refresh a record's app id / title from the toplevel state. Emits a

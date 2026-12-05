@@ -1696,6 +1696,16 @@ fn collect_drm_elements_gles(
     // the frames. The Pixman fallback (`collect_drm_elements`)
     // never calls this — it renders square, as the frame does.
     elements = crate::menu::insert_menu_elements(state, renderer, elements, scale, output_geo);
+    // C6: the open switcher, at the front of the list (topmost),
+    // above the menu. The switcher and the overview are mutually
+    // exclusive (opening one closes the other).
+    elements =
+        crate::switcher::insert_switcher_elements(state, renderer, elements, scale, output_geo);
+    // C6: the open overview, at the very front (topmost). The
+    // popups collected below are suppressed while it is open (see
+    // `render::popup_elements`).
+    elements =
+        crate::overview::insert_overview_elements(state, renderer, elements, scale, output_geo);
     Ok(elements)
 }
 

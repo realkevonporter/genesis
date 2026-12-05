@@ -204,6 +204,17 @@ fn collect_nested_elements(
     // the frames. Popups are drawn in a separate call after the
     // elements, so they stay above the menu.
     elements = crate::menu::insert_menu_elements(state, renderer, elements, scale, output_geo);
+    // C6: the open switcher, at the front of the list (topmost),
+    // above the menu. The switcher and the overview are mutually
+    // exclusive (opening one closes the other).
+    elements =
+        crate::switcher::insert_switcher_elements(state, renderer, elements, scale, output_geo);
+    // C6: the open overview, at the very front (topmost). The
+    // popups collected below are suppressed while it is open (see
+    // `render::popup_elements`) — the overview replaces the windows,
+    // it does not float above their popups.
+    elements =
+        crate::overview::insert_overview_elements(state, renderer, elements, scale, output_geo);
     // Cloned: `popup_elements` takes `&mut state` and the output —
     // the clone keeps the two borrows disjoint.
     let output = state.output.clone();

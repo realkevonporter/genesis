@@ -92,6 +92,17 @@ smithay::backend::renderer::element::render_elements! {
     /// The open menu (M2): the rasterized menu surface, above every
     /// scene element. At most one; see `menu::insert_menu_elements`.
     Menu=MenuElement,
+    /// The open switcher (C6): the rasterized pill chrome, above the
+    /// scene. At most one; see `switcher::insert_switcher_elements`.
+    Switcher=crate::switcher::SwitcherElement,
+    /// The open overview (C6): the rasterized dim + labels chrome,
+    /// above the scene. At most one; see
+    /// `overview::insert_overview_elements`.
+    Overview=crate::overview::OverviewElement,
+    /// A live window thumbnail (C6): a window's surface tree,
+    /// constrained into its switcher cell or overview cell. See
+    /// `overview::ThumbnailElement`.
+    Thumbnail=crate::overview::ThumbnailElement,
 }
 
 // The render-element type for the nested (winit) backend: the scene's
@@ -130,6 +141,17 @@ smithay::backend::renderer::element::render_elements! {
     /// The open menu (M2): the rasterized menu surface, above every
     /// scene element. At most one; see `menu::insert_menu_elements`.
     Menu=MenuElement,
+    /// The open switcher (C6): the rasterized pill chrome, above the
+    /// scene. At most one; see `switcher::insert_switcher_elements`.
+    Switcher=crate::switcher::SwitcherElement,
+    /// The open overview (C6): the rasterized dim + labels chrome,
+    /// above the scene. At most one; see
+    /// `overview::insert_overview_elements`.
+    Overview=crate::overview::OverviewElement,
+    /// A live window thumbnail (C6): a window's surface tree,
+    /// constrained into its switcher cell or overview cell. See
+    /// `overview::ThumbnailElement`.
+    Thumbnail=crate::overview::ThumbnailElement,
 }
 
 /// The clipped render elements for every live adoption, one entry per
@@ -396,6 +418,13 @@ where
     // locked scene is the lock surfaces only (see
     // `lock_surface_elements`).
     if state.is_locked() {
+        return Vec::new();
+    }
+    // Phase C6: while the overview is open, no popup renders — the
+    // overview replaces the windows, it does not float above their
+    // popups (a popup over a thumbnail would read as a window the
+    // overview does not show).
+    if state.overview.is_some() {
         return Vec::new();
     }
     let output_geo = state

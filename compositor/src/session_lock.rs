@@ -309,6 +309,11 @@ impl SessionLockHandler for GenesisState {
         self.pointer_focus_id = None;
         self.pointer_focus_layer = None;
         self.pointer_focus_lock = false;
+        // Phase C6: a lock closes the switcher and the overview —
+        // neither may show or hold input while locked (the lock
+        // surface owns the scene from here).
+        self.switcher_cancel();
+        self.overview_close();
         self.needs_redraw = true;
         marker!("SEVYN LOCK");
     }

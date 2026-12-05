@@ -69,6 +69,7 @@ mod logging;
 mod menu;
 mod output;
 mod output_management;
+mod overview;
 mod pointer_constraints;
 mod render;
 mod rounded;
@@ -77,8 +78,10 @@ mod screencopy;
 mod server;
 mod session_lock;
 mod surface_registry;
+mod switcher;
 mod text;
 mod window_ops;
+mod workspaces;
 mod xdg_shell;
 
 use std::process::ExitCode;
