@@ -108,6 +108,20 @@ jobs:
       - name: Run the output management check
         run: compositor/tests/output-management-check.sh
 
+      # The fractional-scale check (Phase C3): boots the same nested
+      # stack and proves the wp-fractional-scale-v1 wiring — the
+      # manager advertises and a surface's fractional-scale object
+      # gets preferred_scale 120 at scale 1.0, a 1.5 apply reports
+      # 180 with the wl_output scale at 2 (the ceiling) and the
+      # xdg-output logical size at 853x533, a 1.25 apply reports
+      # 150 with logical 1024x640, a return to 1.0 reports 120
+      # with logical 1280x800, and a second surface created while
+      # the scale is 1.5 gets 180 at once. No new dependencies:
+      # the check builds its client from the installed
+      # wayland-protocols package and the vendored crate copies.
+      - name: Run the fractional scale check
+        run: compositor/tests/fractional-scale-check.sh
+
       # The session-lock check (P1): boots the same nested stack and
       # proves the ext-session-lock-v1 wiring — the lock engages only
       # after a cleared frame is presented, only the lock surface

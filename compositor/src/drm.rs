@@ -51,7 +51,7 @@
 //!   mode size when it supports it, else its native mode — the
 //!   primary's mode never changes after startup, so a hotplug never
 //!   re-modesets the internal display.
-//!   Integer scale (`--scale`, default 1) and static rotation
+//!   Fractional scale (`--scale`, default 1) and static rotation
 //!   (`--rotate`, set at startup) only.
 //! * Rendering (P2): the same scene — the primary output's scene,
 //!   layer surfaces included — is rendered through every claimed
@@ -221,7 +221,7 @@ use crate::{
 /// The standalone backend's configuration, from the CLI (see `main.rs`).
 pub struct StandaloneConfig {
     pub socket_name: String,
-    pub scale: i32,
+    pub scale: f64,
     pub rotate: Transform,
     pub no_gles: bool,
     /// The Runtime pid passed with `--runtime-pid`, if any (Stage 4:
@@ -229,13 +229,16 @@ pub struct StandaloneConfig {
     pub runtime_pid: Option<u32>,
 }
 
-/// Parse `--scale N`: an integer scale, 1 or more.
-pub fn parse_scale(text: &str) -> Result<i32, String> {
-    let scale: i32 = text
+/// Parse `--scale N`: a fractional scale, greater than 0
+/// (C3 — `1.5` is a valid scale; whole values behave exactly as
+/// the old integer scale). Rejects zero, negative, non-finite,
+/// and non-numeric values.
+pub fn parse_scale(text: &str) -> Result<f64, String> {
+    let scale: f64 = text
         .parse()
-        .map_err(|_| format!("bad --scale {text:?}, expected an integer >= 1"))?;
-    if scale < 1 {
-        return Err(format!("bad --scale {text:?}, expected an integer >= 1"));
+        .map_err(|_| format!("bad --scale {text:?}, expected a number > 0"))?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!("bad --scale {text:?}, expected a number > 0"));
     }
     Ok(scale)
 }
@@ -669,7 +672,7 @@ impl PickedConnector {
     fn output_spec<'a>(
         &'a self,
         name: &'a str,
-        scale: i32,
+        scale: f64,
         rotate: Transform,
         location: Point<i32, Logical>,
     ) -> output_mod::OutputSpec<'a> {
@@ -1519,11 +1522,14 @@ where
         + From<MemoryRenderBufferRenderElement<R>>,
 {
     // Phase C2: this output's runtime scale (the popups, cursor,
-    // and adopted elements take the scale explicitly).
-    let scale = state.output_scale_for(output) as f64;
+    // and adopted elements take the scale explicitly). C3: the
+    // scale is fractional — the space elements are scaled by the
+    // output itself, and the popups / cursor / adopted elements
+    // take the fractional scale.
+    let scale = state.output_scale_for(output);
     // `render_elements_for_output` takes the frame alpha, not the
     // scale: the space elements are scaled by the output itself.
-    // Popups and the cursor take the integer scale explicitly.
+    // Popups and the cursor take the fractional scale explicitly.
     // (Layer surfaces are included in the space elements via the
     // output's LayerMap — see `space_render_elements`.)
     // The space returns `Surface` elements for layer surfaces and
@@ -1651,7 +1657,7 @@ fn collect_drm_elements_gles(
     if let Some(program) = rounded_program {
         let roundable = roundable_windows(state);
         if !roundable.is_empty() {
-            let scale = Scale::from(state.output_scale_for(output) as f64);
+            let scale = Scale::from(state.output_scale_for(output));
             elements = elements
                 .into_iter()
                 .map(|element| {
@@ -2102,7 +2108,7 @@ fn mode_info(mode: &DrmMode) -> ModeInfo {
 fn location_for_pick(
     state: &GenesisState,
     pick: &PickedConnector,
-    scale: i32,
+    scale: f64,
     rotate: Transform,
 ) -> Point<i32, Logical> {
     let DisplayMode::Extend { side } = state.display_mode else {
@@ -2253,7 +2259,7 @@ fn claim_new_device(
     skipped_devices: &mut SkippedDevices,
     device_id: libc::dev_t,
     path: &Path,
-    scale: i32,
+    scale: f64,
     rotate: Transform,
     no_gles: bool,
     next_output_number: &mut u32,
@@ -2412,7 +2418,7 @@ fn reprobe_device(
     device_state: &mut DrmDeviceState,
     state: &mut GenesisState,
     dh: &DisplayHandle,
-    scale: i32,
+    scale: f64,
     rotate: Transform,
     primary_connector: Option<connector::Handle>,
     next_output_number: &mut u32,
@@ -2624,18 +2630,21 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
     // the primary updates the wl output state, the global scale /
     // transform (the primary IS the global default), and the
     // logical size; the secondaries' locations below follow the
-    // new primary width. A no-op when nothing changed.
+    // new primary width. A no-op when nothing changed. C3: the
+    // scale is fractional — the wl output takes the integer
+    // variant for whole values and the fractional variant
+    // otherwise (see `display::scale_for_output`).
     {
         let primary = state.output.clone();
         if let Some(runtime) = state.output_runtime.get(&primary.name()).copied() {
             // `output::Scale` (the wl-output scale enum), not
             // `utils::Scale` (the render-element scale).
-            let current_scale = primary.current_scale().integer_scale();
+            let current_scale = primary.current_scale().fractional_scale();
             if runtime.scale != current_scale || runtime.transform != primary.current_transform() {
                 primary.change_current_state(
                     None,
                     Some(runtime.transform),
-                    Some(smithay::output::Scale::Integer(runtime.scale)),
+                    Some(crate::display::scale_for_output(runtime.scale)),
                     Some(Point::from((0, 0))),
                 );
                 state.output_scale = runtime.scale;
@@ -2700,7 +2709,11 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
                 let (w, h) = output.mode.size();
                 Rectangle::new(
                     Point::from((0, 0)),
-                    Size::from(((w as i32) / scale.max(1), (h as i32) / scale.max(1))),
+                    crate::display::logical_size(
+                        Size::from((w as i32, h as i32)),
+                        scale,
+                        transform,
+                    ),
                 )
             });
             // Phase C2: a disabled output is unmapped and skipped —
@@ -2812,8 +2825,10 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
                 }),
                 // Phase C2: the runtime scale/transform are applied
                 // to the wl output here, with the mode + location.
+                // C3: the scale is fractional (see
+                // `display::scale_for_output`).
                 Some(transform),
-                Some(smithay::output::Scale::Integer(scale)),
+                Some(crate::display::scale_for_output(scale)),
                 Some(target_loc),
             );
             // Phase C2: sync the runtime record to the effective
@@ -3025,11 +3040,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
     let (mode_w, mode_h) = primary_pick.mode.size();
     let mode_refresh = primary_pick.mode.vrefresh();
     let mode_size = Size::<i32, Physical>::from((mode_w as i32, mode_h as i32));
-    let transformed = config.rotate.transform_size(mode_size);
-    let logical_size = Size::<i32, Logical>::from((
-        transformed.w / config.scale.max(1),
-        transformed.h / config.scale.max(1),
-    ));
+    let logical_size = crate::display::logical_size(mode_size, config.scale, config.rotate);
     let primary_name = connector_name(&opened[0].device, primary_pick.connector);
     diag!(
         "DRM output: {primary_name} mode {mode_w}x{mode_h}@{mode_refresh} scale={} rotate={:?}",
@@ -3640,17 +3651,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_scale_accepts_positive_integers() {
-        assert_eq!(parse_scale("1"), Ok(1));
-        assert_eq!(parse_scale("2"), Ok(2));
-        assert_eq!(parse_scale("3"), Ok(3));
+    fn parse_scale_accepts_positive_scales() {
+        assert_eq!(parse_scale("1"), Ok(1.0));
+        assert_eq!(parse_scale("2"), Ok(2.0));
+        assert_eq!(parse_scale("3"), Ok(3.0));
+        assert_eq!(parse_scale("1.5"), Ok(1.5));
+        assert_eq!(parse_scale("1.25"), Ok(1.25));
     }
 
     #[test]
     fn parse_scale_rejects_non_positive_and_non_numeric() {
         assert!(parse_scale("0").is_err());
         assert!(parse_scale("-1").is_err());
-        assert!(parse_scale("1.5").is_err());
+        assert!(parse_scale("nan").is_err());
+        assert!(parse_scale("inf").is_err());
         assert!(parse_scale("two").is_err());
         assert!(parse_scale("").is_err());
     }

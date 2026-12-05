@@ -41,8 +41,7 @@
 # display), per-output fullscreen targeting on a second output (the
 # nested backend has one output; the multi-output arrangement is
 # covered by the unit tests in output_management.rs), and fractional
-# scale (Genesis rounds to the nearest integer scale, per the
-# protocol's explicit allowance).
+# scale (covered by fractional-scale-check.sh, Phase C3).
 #
 # The parent stack is the same as screencopy-check.sh: Xvfb ->
 # headless Weston (x11 backend) -> nested compositor.

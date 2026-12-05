@@ -118,6 +118,12 @@ fn collect_nested_elements(
             .collect();
         return Ok((elements, Vec::new()));
     }
+    // C3: the nested scene renders at the output's fractional
+    // scale (the runtime record's scale), like the standalone
+    // backend — frames, menus, popups, adoptions, and the rounded
+    // corners all take it, so a fractional scale does not leave
+    // them at scale 1 while the windows scale.
+    let scale = state.output_scale_for(&state.output);
     let space_elements = state
         .space
         .render_elements_for_output(renderer, &state.output, 1.0)?;
@@ -141,7 +147,7 @@ fn collect_nested_elements(
     // identity (origin (0, 0), geometry the whole output).
     let output_geo = Rectangle::new(Point::from((0, 0)), state.output_size);
     let adopted: Vec<(smithay::desktop::Window, Vec<NestedRenderElements>)> =
-        adopted_elements(state, renderer, 1.0, output_geo)
+        adopted_elements(state, renderer, scale, output_geo)
             .into_iter()
             .map(|(window, cropped)| {
                 (
@@ -163,7 +169,7 @@ fn collect_nested_elements(
     if let Some(program) = &state.rounded_program {
         let roundable = roundable_windows(state);
         if !roundable.is_empty() {
-            let scale = Scale::from(1.0);
+            let scale = Scale::from(scale);
             elements = elements
                 .into_iter()
                 .map(|element| {
@@ -191,17 +197,17 @@ fn collect_nested_elements(
     // G2: insert each framed window's frame element immediately
     // after its root element (below the client surface, above lower
     // windows). Runs after the rounding swap so a Rounded root is
-    // matched by the same surface id. The nested backend is scale 1.
+    // matched by the same surface id.
     elements =
-        crate::frame::insert_frame_elements(state, renderer, elements, 1, Point::from((0, 0)));
+        crate::frame::insert_frame_elements(state, renderer, elements, scale, Point::from((0, 0)));
     // M2: the open menu, at the front of the list (topmost), above
     // the frames. Popups are drawn in a separate call after the
     // elements, so they stay above the menu.
-    elements = crate::menu::insert_menu_elements(state, renderer, elements, 1, output_geo);
+    elements = crate::menu::insert_menu_elements(state, renderer, elements, scale, output_geo);
     // Cloned: `popup_elements` takes `&mut state` and the output —
     // the clone keeps the two borrows disjoint.
     let output = state.output.clone();
-    let popups = popup_elements(state, renderer, 1.0, &output);
+    let popups = popup_elements(state, renderer, scale, &output);
     Ok((elements, popups))
 }
 
@@ -388,7 +394,7 @@ fn apply_output_runtime_nested(state: &mut GenesisState) {
     let output = state.output.clone();
     let name = output.name();
     if let Some(runtime) = state.output_runtime.get(&name).copied() {
-        let current_scale = output.current_scale().integer_scale();
+        let current_scale = output.current_scale().fractional_scale();
         // The runtime record is the mode in effect: a client
         // `set_custom_mode` (or a `set_mode` to a reported mode)
         // changes it, and the wl output follows — the same way a
@@ -415,8 +421,10 @@ fn apply_output_runtime_nested(state: &mut GenesisState) {
                 Some(target_mode),
                 Some(runtime.transform),
                 // `output::Scale` (the wl-output scale enum), not
-                // `utils::Scale` (the render-element scale).
-                Some(smithay::output::Scale::Integer(runtime.scale)),
+                // `utils::Scale` (the render-element scale). C3:
+                // the scale is fractional (see
+                // `display::scale_for_output`).
+                Some(crate::display::scale_for_output(runtime.scale)),
                 Some(Point::from((0, 0))),
             );
             state.output_scale = runtime.scale;
@@ -500,7 +508,7 @@ pub fn run(
                     .output_runtime
                     .get(&name)
                     .map(|runtime| (runtime.scale, runtime.transform))
-                    .unwrap_or((1, Transform::Normal));
+                    .unwrap_or((1.0, Transform::Normal));
                 state.output_size = crate::display::logical_size(physical, scale, transform);
                 state.output_physical_size = physical;
                 // Phase C2: the mode IS the window size — the

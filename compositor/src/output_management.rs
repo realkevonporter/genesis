@@ -39,7 +39,7 @@
 //!
 //! ## What Genesis supports
 //!
-//! * Per-output integer scale and rotation, runtime mode
+//! * Per-output fractional scale and rotation, runtime mode
 //!   switching, and arrangement (mirror / extend left / right)
 //!   derived from the heads' positions — the same two layouts the
 //!   bridge ops support (see `display.rs`,
@@ -47,10 +47,11 @@
 //!   cannot express (primary off the origin, a head at a non-zero
 //!   y, a head not abutting the primary, a mix of mirror and
 //!   extend) fails the configuration.
-//! * Scale is integer-only until C3 (fractional scaling): a
-//!   fractional `set_scale` rounds to the nearest integer,
-//!   minimum 1, and the rounded value is advertised back — the
-//!   protocol explicitly allows this.
+//! * Scale is fractional (C3): a `set_scale` stores the factor as
+//!   given and the head advertises it back; the wl-output scale
+//!   event carries its ceiling, and clients that understand
+//!   `wp-fractional-scale` get the fraction as their preferred
+//!   scale (see `fractional_scale.rs`).
 //! * Disabling a head powers it off (DPMS) and unmaps it from the
 //!   space; the primary can never be disabled. The record stays,
 //!   so re-enabling restores the mode, scale, and transform.
@@ -101,8 +102,8 @@ use wayland_protocols_wlr::output_management::v1::server::{
 
 use crate::{
     display::{
-        arrangement_for_positions, custom_mode, logical_size, round_scale, DisplayMode, ModeInfo,
-        OutputPosition, OutputRuntime,
+        arrangement_for_positions, custom_mode, logical_size, validate_scale, DisplayMode,
+        ModeInfo, OutputPosition, OutputRuntime,
     },
     marker,
     server::GenesisState,
@@ -138,7 +139,7 @@ pub struct HeadConfig {
     pub mode: Option<ModeChoice>,
     pub position: Option<Point<i32, Logical>>,
     pub transform: Option<Transform>,
-    pub scale: Option<i32>,
+    pub scale: Option<f64>,
     pub adaptive_sync: Option<bool>,
     mode_set: bool,
     position_set: bool,
@@ -202,18 +203,20 @@ struct AdvertisedMode {
 /// arrangement the positions imply. Produced by the pure
 /// `resolve_configuration` (unit-tested); the request handler
 /// applies it to the runtime records.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedConfiguration {
     pub heads: Vec<(String, ResolvedHead)>,
     pub arrangement: DisplayMode,
 }
 
 /// One head's resolved state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `PartialEq` but not `Eq` — the fractional scale is an `f64`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedHead {
     pub mode: (u16, u16),
     pub refresh: u32,
-    pub scale: i32,
+    pub scale: f64,
     pub transform: Transform,
     pub position: Point<i32, Logical>,
     pub enabled: bool,
@@ -448,7 +451,7 @@ fn output_triples(state: &GenesisState) -> Vec<(String, Vec<ModeInfo>, OutputRun
                 OutputRuntime::new(
                     mode,
                     0,
-                    1,
+                    1.0,
                     output.current_transform(),
                     output.current_location(),
                 )
@@ -584,7 +587,7 @@ impl OutputManagementState {
         }
         head.position(runtime.location.x, runtime.location.y);
         head.transform(wl_output_transform(runtime.transform));
-        head.scale(f64::from(runtime.scale));
+        head.scale(runtime.scale);
     }
 
     /// Send one head's full description to a manager that has not
@@ -1268,10 +1271,10 @@ impl Dispatch<ZwlrOutputConfigurationHeadV1, (u64, String), GenesisState>
                 head_config.transform = Some(transform);
             }
             zwlr_output_configuration_head_v1::Request::SetScale { scale } => {
-                let Some(scale) = round_scale(scale) else {
+                let Some(scale) = validate_scale(scale) else {
                     resource.post_error(
                         zwlr_output_configuration_head_v1::Error::InvalidScale,
-                        "scale negative or zero",
+                        "scale negative, zero, or non-finite",
                     );
                     return;
                 };
@@ -1357,7 +1360,7 @@ mod tests {
         }
     }
 
-    fn runtime(mode: (u16, u16), scale: i32, location: (i32, i32)) -> OutputRuntime {
+    fn runtime(mode: (u16, u16), scale: f64, location: (i32, i32)) -> OutputRuntime {
         OutputRuntime::new(
             mode,
             60_000,
@@ -1392,7 +1395,7 @@ mod tests {
         let outs = outputs(&[(
             "SEVYN-1",
             vec![mode_info(1920, 1080, 60_000, true)],
-            runtime((1920, 1080), 1, (0, 0)),
+            runtime((1920, 1080), 1.0, (0, 0)),
         )]);
         let resolved = resolve_configuration(
             &outs,
@@ -1406,7 +1409,7 @@ mod tests {
         assert_eq!(resolved.heads.len(), 1);
         let (_, head) = &resolved.heads[0];
         assert_eq!(head.mode, (1920, 1080));
-        assert_eq!(head.scale, 1);
+        assert_eq!(head.scale, 1.0);
         assert!(head.enabled);
     }
 
@@ -1415,10 +1418,10 @@ mod tests {
         let outs = outputs(&[(
             "SEVYN-1",
             vec![mode_info(1920, 1080, 60_000, true)],
-            runtime((1920, 1080), 1, (0, 0)),
+            runtime((1920, 1080), 1.0, (0, 0)),
         )]);
         let mut config = head();
-        config.scale = Some(2);
+        config.scale = Some(2.0);
         let resolved = resolve_configuration(
             &outs,
             "SEVYN-1",
@@ -1427,7 +1430,32 @@ mod tests {
             &[],
         )
         .expect("a scale change resolves");
-        assert_eq!(resolved.heads[0].1.scale, 2);
+        assert_eq!(resolved.heads[0].1.scale, 2.0);
+        assert_eq!(resolved.arrangement, DisplayMode::Mirror);
+    }
+
+    #[test]
+    fn resolve_fractional_scale_change_keeps_the_fraction() {
+        // C3: a fractional `set_scale` is stored as given — no
+        // rounding to the nearest integer — and the arrangement
+        // still resolves (the positions use the fractional logical
+        // size: 1280x800 at 1.5 is 853x533, still mirror at (0,0)).
+        let outs = outputs(&[(
+            "SEVYN-1",
+            vec![mode_info(1280, 800, 60_000, true)],
+            runtime((1280, 800), 1.0, (0, 0)),
+        )]);
+        let mut config = head();
+        config.scale = Some(1.5);
+        let resolved = resolve_configuration(
+            &outs,
+            "SEVYN-1",
+            false,
+            &configured(&[("SEVYN-1", config)]),
+            &[],
+        )
+        .expect("a fractional scale change resolves");
+        assert_eq!(resolved.heads[0].1.scale, 1.5);
         assert_eq!(resolved.arrangement, DisplayMode::Mirror);
     }
 
@@ -1437,12 +1465,12 @@ mod tests {
             (
                 "SEVYN-1",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
             (
                 "SEVYN-2",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
         ]);
         let mut secondary = head();
@@ -1491,17 +1519,17 @@ mod tests {
             (
                 "SEVYN-1",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
             (
                 "SEVYN-2",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
             (
                 "SEVYN-3",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
         ]);
         assert_eq!(
@@ -1522,12 +1550,12 @@ mod tests {
             (
                 "SEVYN-1",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
             (
                 "SEVYN-2",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
         ]);
         assert_eq!(
@@ -1548,12 +1576,12 @@ mod tests {
             (
                 "SEVYN-1",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
             (
                 "SEVYN-2",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (1920, 0)),
+                runtime((1920, 1080), 1.0, (1920, 0)),
             ),
         ]);
         let resolved = resolve_configuration(
@@ -1574,7 +1602,7 @@ mod tests {
         let outs = outputs(&[(
             "SEVYN-1",
             vec![mode_info(1920, 1080, 60_000, true)],
-            runtime((1920, 1080), 1, (0, 0)),
+            runtime((1920, 1080), 1.0, (0, 0)),
         )]);
         let mut sync = head();
         sync.adaptive_sync = Some(true);
@@ -1623,7 +1651,7 @@ mod tests {
             (
                 "SEVYN-1",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
             (
                 "SEVYN-2",
@@ -1631,7 +1659,7 @@ mod tests {
                     mode_info(1920, 1080, 60_000, true),
                     mode_info(1280, 720, 60_000, false),
                 ],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
         ]);
         let mut config = head();
@@ -1655,7 +1683,7 @@ mod tests {
         )
         .expect("an empty head config resolves");
         assert_eq!(resolved.heads[1].1.mode, (1920, 1080));
-        assert_eq!(resolved.heads[1].1.scale, 1);
+        assert_eq!(resolved.heads[1].1.scale, 1.0);
     }
 
     #[test]
@@ -1671,7 +1699,7 @@ mod tests {
                 mode_info(1920, 1080, 60_000, true),
                 mode_info(1280, 720, 60_000, false),
             ],
-            runtime((1920, 1080), 1, (0, 0)),
+            runtime((1920, 1080), 1.0, (0, 0)),
         )]);
         let mut config = head();
         config.mode = Some(ModeChoice::Mode(mode_info(1280, 720, 60_000, false)));
@@ -1697,7 +1725,7 @@ mod tests {
             "the nested primary's mode may change"
         );
         let mut config = head();
-        config.scale = Some(2);
+        config.scale = Some(2.0);
         assert!(
             resolve_configuration(
                 &outs,
@@ -1717,12 +1745,12 @@ mod tests {
             (
                 "SEVYN-1",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
             (
                 "SEVYN-2",
                 vec![mode_info(1920, 1080, 60_000, true)],
-                runtime((1920, 1080), 1, (0, 0)),
+                runtime((1920, 1080), 1.0, (0, 0)),
             ),
         ]);
         // SEVYN-2 is in neither heads nor disabled.

@@ -151,7 +151,7 @@ pub struct OutputDisplay {
 
 /// Per-output runtime configuration (C2): what the
 /// `wlr-output-management` protocol can change at runtime — the
-/// mode size (and refresh), the integer scale, the transform, and
+/// mode size (and refresh), the fractional scale, the transform, and
 /// whether the output is enabled — plus the space location the
 /// output currently sits at. One record per wl output, keyed by
 /// output name (`GenesisState::output_runtime`, like
@@ -161,16 +161,22 @@ pub struct OutputDisplay {
 /// `output_management.rs`) and the bridge ops mutate it, and the
 /// backend applies it (see `drm.rs`). A disabled output keeps its
 /// record so re-enabling restores the mode, scale, and transform.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// C3: the scale is fractional. `PartialEq` (but not `Eq` — an
+/// `f64` scale has no total equality) is what the tests and the
+/// resolve path compare on.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputRuntime {
     /// The mode size in effect (physical pixels).
     pub mode: (u16, u16),
     /// The refresh rate in effect, in millihertz (the protocol's
     /// unit). 0 when unknown.
     pub refresh: u32,
-    /// The integer scale (1 = no scaling). Fractional protocol
-    /// scales round to the nearest integer (see `round_scale`).
-    pub scale: i32,
+    /// The fractional scale (1.0 = no scaling). Clients that
+    /// understand `wp-fractional-scale` render at this factor;
+    /// the wl-output scale event advertises its ceiling (see
+    /// `scale_for_output`).
+    pub scale: f64,
     /// The output transform. Flipped transforms are refused by
     /// the protocol layer, so this is always one of the four
     /// rotations in practice.
@@ -186,18 +192,25 @@ pub struct OutputRuntime {
 
 impl OutputRuntime {
     /// A fresh record: the claimed mode at the global startup
-    /// scale/transform, enabled, at `location`.
+    /// scale/transform, enabled, at `location`. A non-finite or
+    /// non-positive scale is clamped to 1.0 — the protocol layer
+    /// validates before a record is ever written, so this only
+    /// guards a bad constructor call.
     pub fn new(
         mode: (u16, u16),
         refresh: u32,
-        scale: i32,
+        scale: f64,
         transform: Transform,
         location: Point<i32, Logical>,
     ) -> Self {
         Self {
             mode,
             refresh,
-            scale: scale.max(1),
+            scale: if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            },
             transform,
             enabled: true,
             location,
@@ -240,31 +253,73 @@ pub fn mode_at_size(modes: &[ModeInfo], w: u16, h: u16) -> Option<ModeInfo> {
 }
 
 /// The logical size of a mode: the mode's physical size through the
-/// output transform, divided by the integer scale — the same
-/// derivation `run_standalone` uses for the primary output.
+/// output transform, divided by the fractional scale (C3) — the same
+/// derivation `run_standalone` uses for the primary output. The
+/// division rounds to the nearest logical pixel, minimum 1; a
+/// non-finite or non-positive scale is treated as 1.0 (the protocol
+/// layer validates before a record is ever written, so this only
+/// guards a bad caller). Integer scales divide exactly, so the
+/// pre-C3 results are unchanged.
 pub fn logical_size(
     physical: Size<i32, Physical>,
-    scale: i32,
+    scale: f64,
     rotate: Transform,
 ) -> Size<i32, Logical> {
     let transformed = rotate.transform_size(physical);
-    Size::from((transformed.w / scale.max(1), transformed.h / scale.max(1)))
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    Size::from((
+        ((transformed.w as f64 / scale).round() as i32).max(1),
+        ((transformed.h as f64 / scale).round() as i32).max(1),
+    ))
 }
 
-/// Round a fractional protocol scale to the integer Genesis
-/// supports (C2): the protocol scale is a fixed-point value
-/// (`set_scale` carries an `f64`), and Genesis is integer-only
-/// until C3 (fractional scaling), so the scale rounds to the
-/// nearest integer, minimum 1 — the protocol explicitly allows a
-/// compositor to round when it doesn't support fractional scaling,
-/// and the rounded value is advertised back to the client.
-/// `None` for a non-positive scale (or NaN) — the caller
-/// protocol-errors with `InvalidScale`.
-pub fn round_scale(scale: f64) -> Option<i32> {
-    if scale.is_nan() || scale <= 0.0 {
-        return None;
+/// Validate a fractional protocol scale (C3): `set_scale` carries
+/// an `f64`, and Genesis renders at the factor as given — no
+/// rounding (C2 rounded to the nearest integer because the
+/// compositor was integer-only). `Some(scale)` for a finite,
+/// positive scale; `None` for a non-positive scale, NaN, or
+/// infinity — the caller protocol-errors with `InvalidScale`.
+pub fn validate_scale(scale: f64) -> Option<f64> {
+    if scale.is_finite() && scale > 0.0 {
+        Some(scale)
+    } else {
+        None
     }
-    Some(((scale + 0.5).floor() as i32).max(1))
+}
+
+/// The Smithay output scale for a fractional Genesis scale: a whole
+/// value stays the integer variant (the exact pre-C3 behaviour —
+/// the wl-output scale event and the render path see an integer
+/// scale), anything else becomes the fractional variant (the
+/// wl-output scale event advertises its ceiling — Smithay's
+/// `Scale::fractional_scale().ceil()` — while the render path uses
+/// the fraction). Used wherever a runtime scale is applied to a wl
+/// output (see `drm.rs`, `backend.rs`, `output.rs`).
+pub fn scale_for_output(scale: f64) -> smithay::output::Scale {
+    if scale.fract() == 0.0 {
+        smithay::output::Scale::Integer(scale as i32)
+    } else {
+        smithay::output::Scale::Fractional(scale)
+    }
+}
+
+/// The integer buffer scale a rasterized element (a compositor-drawn
+/// frame, shadow, or menu) is drawn at for a fractional output
+/// scale: the ceiling, minimum 1. The buffer is rasterized at that
+/// integer factor and the renderer downsamples it to the fractional
+/// output scale — the same shape as a Wayland client that renders
+/// at `ceil(preferred_scale)` under `wp-fractional-scale`. A
+/// non-finite or non-positive scale rasterizes at 1.
+pub fn raster_scale(scale: f64) -> i32 {
+    if scale.is_finite() && scale > 0.0 {
+        (scale.ceil() as i32).max(1)
+    } else {
+        1
+    }
 }
 
 /// Validate a custom mode (C2): a `set_custom_mode` asks for a
@@ -571,12 +626,12 @@ mod tests {
     fn logical_size_divides_by_scale_after_transform() {
         // 1920x1080 at scale 2, no rotation: 960x540 logical.
         assert_eq!(
-            logical_size(Size::from((1920, 1080)), 2, Transform::Normal),
+            logical_size(Size::from((1920, 1080)), 2.0, Transform::Normal),
             size(960, 540)
         );
         // A 90-degree rotation swaps the axes first.
         assert_eq!(
-            logical_size(Size::from((1920, 1080)), 1, Transform::_90),
+            logical_size(Size::from((1920, 1080)), 1.0, Transform::_90),
             size(1080, 1920)
         );
     }
@@ -700,29 +755,88 @@ mod tests {
         // derivation clamps to 1, so the logical size is the
         // physical size.
         assert_eq!(
-            logical_size(Size::from((1920, 1080)), 0, Transform::Normal),
+            logical_size(Size::from((1920, 1080)), 0.0, Transform::Normal),
             size(1920, 1080)
         );
         assert_eq!(
-            logical_size(Size::from((1920, 1080)), -2, Transform::Normal),
+            logical_size(Size::from((1920, 1080)), -2.0, Transform::Normal),
             size(1920, 1080)
         );
     }
 
     #[test]
-    fn round_scale_rounds_to_the_nearest_integer() {
-        assert_eq!(round_scale(1.0), Some(1));
-        assert_eq!(round_scale(1.49), Some(1));
-        assert_eq!(round_scale(1.5), Some(2));
-        assert_eq!(round_scale(2.0), Some(2));
-        assert_eq!(round_scale(0.4), Some(1));
+    fn logical_size_divides_by_a_fractional_scale() {
+        // 1280x800 at 1.5 is 853x533 (rounded to the nearest
+        // logical pixel); at 1.25 it is 1024x640; integer scales
+        // divide exactly, as before.
+        assert_eq!(
+            logical_size(Size::from((1280, 800)), 1.5, Transform::Normal),
+            size(853, 533)
+        );
+        assert_eq!(
+            logical_size(Size::from((1280, 800)), 1.25, Transform::Normal),
+            size(1024, 640)
+        );
+        assert_eq!(
+            logical_size(Size::from((1920, 1080)), 2.0, Transform::Normal),
+            size(960, 540)
+        );
     }
 
     #[test]
-    fn round_scale_rejects_non_positive_and_nan() {
-        assert_eq!(round_scale(0.0), None);
-        assert_eq!(round_scale(-1.0), None);
-        assert_eq!(round_scale(f64::NAN), None);
+    fn validate_scale_accepts_any_finite_positive_scale() {
+        assert_eq!(validate_scale(1.0), Some(1.0));
+        assert_eq!(validate_scale(1.5), Some(1.5));
+        assert_eq!(validate_scale(1.25), Some(1.25));
+        assert_eq!(validate_scale(0.5), Some(0.5));
+        assert_eq!(validate_scale(2.0), Some(2.0));
+    }
+
+    #[test]
+    fn validate_scale_rejects_non_positive_non_finite() {
+        assert_eq!(validate_scale(0.0), None);
+        assert_eq!(validate_scale(-1.0), None);
+        assert_eq!(validate_scale(f64::NAN), None);
+        assert_eq!(validate_scale(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn scale_for_output_keeps_whole_scales_integer() {
+        // Whole scales stay the integer variant (the exact pre-C3
+        // behaviour); fractional scales become the fractional
+        // variant, whose wl-output scale event is the ceiling.
+        // (`Scale` has no `PartialEq`, so the assertions read
+        // through its accessors.)
+        assert!(matches!(
+            scale_for_output(1.0),
+            smithay::output::Scale::Integer(1)
+        ));
+        assert!(matches!(
+            scale_for_output(2.0),
+            smithay::output::Scale::Integer(2)
+        ));
+        assert!(matches!(
+            scale_for_output(1.5),
+            smithay::output::Scale::Fractional(_)
+        ));
+        assert_eq!(scale_for_output(1.0).fractional_scale(), 1.0);
+        assert_eq!(scale_for_output(2.0).fractional_scale(), 2.0);
+        assert_eq!(scale_for_output(1.5).fractional_scale(), 1.5);
+        assert_eq!(
+            scale_for_output(1.5).integer_scale(),
+            2,
+            "the wl-output scale event for 1.5 is 2"
+        );
+        assert_eq!(scale_for_output(1.25).fractional_scale(), 1.25);
+    }
+
+    #[test]
+    fn raster_scale_is_the_ceiling() {
+        assert_eq!(raster_scale(1.0), 1);
+        assert_eq!(raster_scale(1.25), 2);
+        assert_eq!(raster_scale(1.5), 2);
+        assert_eq!(raster_scale(2.0), 2);
+        assert_eq!(raster_scale(0.0), 1);
     }
 
     fn mode_info(w: u16, h: u16, refresh: u32, preferred: bool) -> ModeInfo {

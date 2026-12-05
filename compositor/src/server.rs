@@ -24,10 +24,10 @@ use calloop::EventLoop;
 use smithay::{
     backend::renderer::{element::memory::MemoryRenderBuffer, gles::GlesTexProgram},
     delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
-    delegate_foreign_toplevel_list, delegate_idle_inhibit, delegate_idle_notify,
-    delegate_layer_shell, delegate_output, delegate_presentation, delegate_seat,
-    delegate_session_lock, delegate_shm, delegate_single_pixel_buffer, delegate_viewporter,
-    delegate_xdg_activation, delegate_xdg_shell,
+    delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
+    delegate_idle_notify, delegate_layer_shell, delegate_output, delegate_presentation,
+    delegate_seat, delegate_session_lock, delegate_shm, delegate_single_pixel_buffer,
+    delegate_viewporter, delegate_xdg_activation, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface, PopupManager, Space, Window, WindowSurfaceType},
     input::{
         pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
@@ -215,6 +215,12 @@ pub struct GenesisState {
     /// managers, live configurations, and advertised heads/modes.
     /// Created at startup; retained so the global stays advertised.
     pub output_management_state: crate::output_management::OutputManagementState,
+    /// Fractional scaling (`wp-fractional-scale-v1`, Phase C3 —
+    /// see `fractional_scale.rs`): the manager global + the
+    /// surfaces that bound a fractional-scale object, for the
+    /// per-loop preferred-scale sync. Created at startup;
+    /// retained so the global stays advertised.
+    pub fractional_scale_state: crate::fractional_scale::FractionalScaleState,
     /// Clipboard (`wl_data_device`, see `clipboard.rs`): the
     /// `wl_data_device_manager` global + per-seat selection state.
     /// Created at startup; retained so the global stays advertised.
@@ -294,9 +300,10 @@ pub struct GenesisState {
     pub output_runtime: HashMap<String, OutputRuntime>,
     /// The output size in logical pixels (== physical at scale 1).
     pub output_size: Size<i32, Logical>,
-    /// The integer output scale (1 in nested mode; `--scale` standalone).
-    /// Logical size = transformed physical size / scale.
-    pub output_scale: i32,
+    /// The fractional output scale (1.0 in nested mode; `--scale`
+    /// standalone). Logical size = transformed physical size /
+    /// scale.
+    pub output_scale: f64,
     /// The output transform in effect (Normal in nested mode; the
     /// `--rotate` value in standalone mode). Absolute input coordinates
     /// are mapped through this (see `input.rs`).
@@ -509,7 +516,7 @@ impl GenesisState {
             dh,
             output,
             output_size,
-            1,
+            1.0,
             Transform::Normal,
             Size::from((output_size.w, output_size.h)),
         )
@@ -522,7 +529,7 @@ impl GenesisState {
         dh: DisplayHandle,
         logical_size: Size<i32, Logical>,
         physical_size: Size<i32, Physical>,
-        scale: i32,
+        scale: f64,
         transform: Transform,
         physical_mm: Option<(u32, u32)>,
         refresh: i32,
@@ -588,11 +595,13 @@ impl GenesisState {
         self.outputs.push(output);
     }
 
-    /// The integer scale in effect for an output (C2): its runtime
+    /// The fractional scale in effect for an output (C3): its runtime
     /// record's scale, falling back to the global startup scale
     /// when the output has no record yet. The render path reads
-    /// through here (see `drm.rs`, `collect_drm_elements_gles`).
-    pub fn output_scale_for(&self, output: &smithay::output::Output) -> i32 {
+    /// through here (see `drm.rs`, `collect_drm_elements_gles`),
+    /// and the fractional-scale sync reads it for the preferred
+    /// scale (see `fractional_scale.rs`).
+    pub fn output_scale_for(&self, output: &smithay::output::Output) -> f64 {
         self.output_runtime
             .get(&output.name())
             .map(|runtime| runtime.scale)
@@ -901,7 +910,7 @@ impl GenesisState {
         dh: DisplayHandle,
         output: smithay::output::Output,
         output_size: Size<i32, Logical>,
-        output_scale: i32,
+        output_scale: f64,
         output_transform: Transform,
         output_physical_size: Size<i32, Physical>,
     ) -> Self {
@@ -938,6 +947,9 @@ impl GenesisState {
         // Phase C2: the output-management global
         // (`wlr-output-management`).
         let output_management_state = crate::output_management::OutputManagementState::new(&dh);
+        // Phase C3: the fractional-scale global
+        // (`wp-fractional-scale-v1`).
+        let fractional_scale_state = crate::fractional_scale::FractionalScaleState::new(&dh);
         // Clipboard: the `wl_data_device_manager` global (see
         // `clipboard.rs`). Data-control (`zwlr_`/`ext-`) is
         // deliberately not advertised: no clipboard-manager client
@@ -1062,6 +1074,7 @@ impl GenesisState {
             foreign_toplevel_manager_state,
             screencopy_state,
             output_management_state,
+            fractional_scale_state,
             data_device_state,
             session_lock_state,
             session_lock: SessionLock::default(),
@@ -1418,6 +1431,10 @@ impl GenesisState {
         // / `position` / `hotspot` events for this loop's pointer
         // location (see `screencopy.rs`).
         crate::screencopy::ScreencopyState::sync_cursor_sessions(self);
+        // Phase C3: re-resolve every fractional-scale surface's
+        // preferred scale from its current output (see
+        // `fractional_scale.rs`).
+        crate::fractional_scale::FractionalScaleState::sync_preferred_scales(self);
     }
 
     /// Refresh a record's app id / title from the toplevel state. Emits a
@@ -2026,6 +2043,7 @@ delegate_dispatch!(GenesisState: [ZwlrOutputHeadV1: String] => OutputManagementS
 delegate_dispatch!(GenesisState: [ZwlrOutputModeV1: ModeKey] => OutputManagementState);
 delegate_dispatch!(GenesisState: [ZwlrOutputConfigurationV1: u64] => OutputManagementState);
 delegate_dispatch!(GenesisState: [ZwlrOutputConfigurationHeadV1: (u64, String)] => OutputManagementState);
+delegate_fractional_scale!(GenesisState);
 
 delegate_compositor!(GenesisState);
 delegate_shm!(GenesisState);
@@ -2204,7 +2222,7 @@ mod tests {
             &display.handle(),
             crate::output::OutputSpec {
                 physical_size: Size::from((1920, 1080)),
-                scale: 1,
+                scale: 1.0,
                 transform: Transform::Normal,
                 physical_mm: None,
                 refresh: 60000,
