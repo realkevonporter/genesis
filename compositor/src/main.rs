@@ -36,7 +36,8 @@
 //!   winit backend. Needs a DRM device and a libseat session (a VT
 //!   session under logind/seatd); without one it fails cleanly with a
 //!   named error, exit 1.
-//! * `--scale N` — standalone only: integer output scale (default 1).
+//! * `--scale N` — standalone only: fractional output scale (default 1; C3 —
+//!   `1.5` is a valid scale).
 //! * `--rotate DEG` — standalone only: static output rotation,
 //!   0/90/180/270 (default 0).
 //! * `--no-gles` — standalone only: skip the GLES renderer and use the
@@ -58,6 +59,7 @@ mod cursor;
 mod display;
 mod drm;
 mod foreign_toplevel;
+mod fractional_scale;
 mod frame;
 mod grabs;
 mod icon;
@@ -109,7 +111,7 @@ fn main() -> ExitCode {
     let mut socket_name = "sevyn-compositor".to_string();
     let mut output_size = Size::from((1280, 800));
     let mut standalone = false;
-    let mut scale = 1;
+    let mut scale = 1.0;
     let mut rotate = smithay::utils::Transform::Normal;
     let mut no_gles = false;
     let mut size_given = false;

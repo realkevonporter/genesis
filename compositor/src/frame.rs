@@ -594,26 +594,30 @@ fn shadow_element(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
     spec: &FrameSpec,
-    scale: i32,
+    scale: f64,
 ) -> Option<ShadowElement> {
     if spec.maximized {
         return None;
     }
+    // C3: the buffer is rasterized at the ceiling of the
+    // fractional scale (the cache key names that raster scale);
+    // the element is placed at the fractional factor below.
+    let raster = crate::display::raster_scale(scale);
     let key = ShadowKey {
         size: (spec.rect.size.w, spec.rect.size.h),
-        scale,
+        scale: raster,
         active: spec.active,
     };
     let rect = shadow_rect(spec.rect);
     let buffer = match state.shadow_buffers.get(&spec.record_id) {
         Some(cached) if cached.key == key => cached.buffer.clone(),
         _ => {
-            let pixels = rasterize_shadow(spec.rect.size, scale, spec.active);
+            let pixels = rasterize_shadow(spec.rect.size, raster, spec.active);
             let buffer = MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Argb8888,
-                Size::from((rect.size.w * scale, rect.size.h * scale)),
-                scale,
+                Size::from((rect.size.w * raster, rect.size.h * raster)),
+                raster,
                 Transform::Normal,
                 None,
             );
@@ -627,10 +631,8 @@ fn shadow_element(
             buffer
         }
     };
-    let location = Point::<f64, Physical>::from((
-        rect.loc.x as f64 * scale as f64,
-        rect.loc.y as f64 * scale as f64,
-    ));
+    let location =
+        Point::<f64, Physical>::from((rect.loc.x as f64 * scale, rect.loc.y as f64 * scale));
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,
         location,
@@ -1174,7 +1176,7 @@ fn frame_element(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
     spec: &FrameSpec,
-    scale: i32,
+    scale: f64,
 ) -> Option<FrameElement> {
     // The icon is resolved per app id (cached on the state) and
     // cloned — 1600 bytes — so no borrow of the state is held across
@@ -1182,9 +1184,13 @@ fn frame_element(
     let icon = state
         .icon_cache
         .icon_for(&spec.app_id, &spec.title, &state.frame_text);
+    // C3: the buffer is rasterized at the ceiling of the
+    // fractional scale (the cache key names that raster scale);
+    // the element is placed at the fractional factor below.
+    let raster = crate::display::raster_scale(scale);
     let key = FrameKey {
         size: (spec.rect.size.w, spec.rect.size.h),
-        scale,
+        scale: raster,
         color: spec.color,
         active: spec.active,
         hover: spec.hover,
@@ -1218,14 +1224,14 @@ fn frame_element(
                     source
                 );
             }
-            let pixels = rasterize_frame(spec, scale, &state.frame_text, &icon);
+            let pixels = rasterize_frame(spec, raster, &state.frame_text, &icon);
             let buffer = MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Argb8888,
-                Size::from((spec.rect.size.w * scale, spec.rect.size.h * scale)),
-                scale,
+                Size::from((spec.rect.size.w * raster, spec.rect.size.h * raster)),
+                raster,
                 Transform::Normal,
-                Some(opaque_regions(spec.rect.size, scale)),
+                Some(opaque_regions(spec.rect.size, raster)),
             );
             state.frame_buffers.insert(
                 spec.record_id,
@@ -1238,8 +1244,8 @@ fn frame_element(
         }
     };
     let location = Point::<f64, Physical>::from((
-        spec.rect.loc.x as f64 * scale as f64,
-        spec.rect.loc.y as f64 * scale as f64,
+        spec.rect.loc.x as f64 * scale,
+        spec.rect.loc.y as f64 * scale,
     ));
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,
@@ -1264,7 +1270,10 @@ fn frame_element(
 /// `collect_nested_elements` and `collect_drm_elements_gles`, and
 /// the Pixman path never calls it (renders square and shadowless, as
 /// today).
-/// `scale` is the backend's integer output scale (1 nested).
+/// `scale` is the output's fractional scale (C3): the buffers
+/// are rasterized at its ceiling (see `display::raster_scale`)
+/// and placed at the fractional factor, so a frame at 1.5x is
+/// crisp, not a blurry upscale.
 /// `origin` is the target output's origin in the space (P3 — (0, 0)
 /// for the nested backend and for the primary output): the frame is
 /// built from the window's spec (global space coords), translated
@@ -1276,7 +1285,7 @@ pub fn insert_frame_elements<E>(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
     elements: Vec<E>,
-    scale: i32,
+    scale: f64,
     origin: Point<i32, Logical>,
 ) -> Vec<E>
 where

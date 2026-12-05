@@ -1911,7 +1911,7 @@ fn menu_element(
     renderer: &mut GlesRenderer,
     level: &MenuLevel,
     menu_id: &str,
-    scale: i32,
+    scale: f64,
 ) -> Option<MenuElement> {
     let cache_key = level.cache_key.as_str();
     let items = level.items.as_slice();
@@ -1919,12 +1919,16 @@ fn menu_element(
     let hover = level.hover;
     let pressed = level.pressed;
     let scroll_offset = level.scroll_offset;
+    // C3: the buffer is rasterized at the ceiling of the
+    // fractional scale (the cache key names that raster scale);
+    // the element is placed at the fractional factor below.
+    let raster = crate::display::raster_scale(scale);
     let key = MenuKey {
         menu_id: menu_id.to_string(),
         items: items.to_vec(),
         width: rect.size.w,
         height: rect.size.h,
-        scale,
+        scale: raster,
         hover,
         pressed,
         scroll_offset,
@@ -1935,7 +1939,7 @@ fn menu_element(
             let pixels = rasterize_menu(
                 items,
                 rect.size,
-                scale,
+                raster,
                 &state.menu_text,
                 hover,
                 pressed,
@@ -1944,10 +1948,10 @@ fn menu_element(
             let buffer = MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Argb8888,
-                Size::from((rect.size.w * scale, rect.size.h * scale)),
-                scale,
+                Size::from((rect.size.w * raster, rect.size.h * raster)),
+                raster,
                 Transform::Normal,
-                Some(menu_opaque_regions(rect.size, scale)),
+                Some(menu_opaque_regions(rect.size, raster)),
             );
             state.menu_buffers.insert(
                 cache_key.to_string(),
@@ -1959,10 +1963,8 @@ fn menu_element(
             buffer
         }
     };
-    let location = Point::<f64, Physical>::from((
-        rect.loc.x as f64 * scale as f64,
-        rect.loc.y as f64 * scale as f64,
-    ));
+    let location =
+        Point::<f64, Physical>::from((rect.loc.x as f64 * scale, rect.loc.y as f64 * scale));
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,
         location,
@@ -1992,7 +1994,7 @@ pub fn insert_menu_elements<E>(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
     elements: Vec<E>,
-    scale: i32,
+    scale: f64,
     output_geo: Rectangle<i32, Logical>,
 ) -> Vec<E>
 where

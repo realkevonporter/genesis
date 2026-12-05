@@ -157,10 +157,13 @@ pub(crate) fn physical_to_logical(
     point: Point<f64, Physical>,
     physical_size: Size<i32, Physical>,
     transform: Transform,
-    scale: i32,
+    scale: f64,
 ) -> Point<f64, Logical> {
+    // C3: the scale is fractional — an absolute device reports in
+    // physical pixels, and the logical point is the physical point
+    // through the transform, divided by the fractional scale.
     let transformed = transform.transform_point_in(point, &physical_size.to_f64());
-    Point::from((transformed.x / scale as f64, transformed.y / scale as f64))
+    Point::from((transformed.x / scale, transformed.y / scale))
 }
 
 /// Clamp a logical pointer location inside the union of the mapped
@@ -1208,15 +1211,26 @@ mod tests {
     #[test]
     fn physical_to_logical_normal_scale_1() {
         let size = Size::from((1920, 1080));
-        let point = physical_to_logical(Point::from((960.0, 540.0)), size, Transform::Normal, 1);
+        let point = physical_to_logical(Point::from((960.0, 540.0)), size, Transform::Normal, 1.0);
         assert_eq!((point.x as i32, point.y as i32), (960, 540));
     }
 
     #[test]
     fn physical_to_logical_scale_2() {
         let size = Size::from((1920, 1080));
-        let point = physical_to_logical(Point::from((960.0, 540.0)), size, Transform::Normal, 2);
+        let point = physical_to_logical(Point::from((960.0, 540.0)), size, Transform::Normal, 2.0);
         assert_eq!((point.x as i32, point.y as i32), (480, 270));
+    }
+
+    #[test]
+    fn physical_to_logical_fractional_scale() {
+        // C3: 1920x1080 at 1.5 — the center maps to (640, 360)
+        // logical, and a quarter-point maps to (320, 180).
+        let size = Size::from((1920, 1080));
+        let point = physical_to_logical(Point::from((960.0, 540.0)), size, Transform::Normal, 1.5);
+        assert_eq!((point.x as i32, point.y as i32), (640, 360));
+        let point = physical_to_logical(Point::from((480.0, 270.0)), size, Transform::Normal, 1.5);
+        assert_eq!((point.x as i32, point.y as i32), (320, 180));
     }
 
     #[test]
@@ -1224,16 +1238,16 @@ mod tests {
         // 1920x1080 panel rotated 90°: logical space is 1080x1920.
         // The physical top-left corner maps to the logical top-right.
         let size = Size::from((1920, 1080));
-        let point = physical_to_logical(Point::from((0.0, 0.0)), size, Transform::_90, 1);
+        let point = physical_to_logical(Point::from((0.0, 0.0)), size, Transform::_90, 1.0);
         assert_eq!((point.x as i32, point.y as i32), (1080, 0));
-        let point = physical_to_logical(Point::from((1920.0, 1080.0)), size, Transform::_90, 1);
+        let point = physical_to_logical(Point::from((1920.0, 1080.0)), size, Transform::_90, 1.0);
         assert_eq!((point.x as i32, point.y as i32), (0, 1920));
     }
 
     #[test]
     fn physical_to_logical_rotated_180() {
         let size = Size::from((1920, 1080));
-        let point = physical_to_logical(Point::from((0.0, 0.0)), size, Transform::_180, 1);
+        let point = physical_to_logical(Point::from((0.0, 0.0)), size, Transform::_180, 1.0);
         assert_eq!((point.x as i32, point.y as i32), (1920, 1080));
     }
 

@@ -262,8 +262,9 @@ struct DisplayStatusOutput {
     mode_h: u16,
     /// The mode refresh rate in effect (Hz).
     refresh: u32,
-    /// The integer output scale in effect (read-only in P5).
-    scale: i32,
+    /// The fractional output scale in effect (read-only in P5;
+    /// fractional since C3 — a JSON number, 1.5 for a 1.5x scale).
+    scale: f64,
     /// Whether the output is enabled (Phase C2 — a disabled
     /// output is powered off and unmapped; its geometry below is
     /// its stored location + logical size, not a live mapping).
@@ -1380,7 +1381,7 @@ mod tests {
             &display.handle(),
             crate::output::OutputSpec {
                 physical_size: Size::from((1920, 1080)),
-                scale: 1,
+                scale: 1.0,
                 transform: Transform::Normal,
                 physical_mm: None,
                 refresh: 60000,
@@ -1708,7 +1709,7 @@ mod tests {
         assert_eq!(outputs[0].mode_h, 800);
         assert_eq!(outputs[0].refresh, 60);
         assert!(outputs[0].modes.is_empty());
-        assert_eq!(outputs[0].scale, 1);
+        assert_eq!(outputs[0].scale, 1.0);
         assert!(outputs[0].enabled);
     }
 

@@ -7,12 +7,12 @@
 //! via [`OutputManagerState::new_with_xdg_output`]) so clients can learn
 //! the size they are rendering into. The standalone backend (Stage 3)
 //! uses [`create_output_with`]: the same one output, but at the panel's
-//! native mode with an integer scale and a static rotation set at
+//! native mode with a fractional scale and a static rotation set at
 //! startup. Additional outputs (HDMI, P1) use it too, with their own
 //! name (`SEVYN-2`, …) and logical location.
 
 use smithay::{
-    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::wayland_server::DisplayHandle,
     utils::{Logical, Physical, Point, Size, Transform},
 };
@@ -25,7 +25,7 @@ pub fn create_output(dh: &DisplayHandle, size: Size<i32, Logical>) -> Output {
         dh,
         OutputSpec {
             physical_size: Size::from((size.w, size.h)),
-            scale: 1,
+            scale: 1.0,
             transform: Transform::Normal,
             physical_mm: None,
             refresh: 60000,
@@ -41,7 +41,9 @@ pub fn create_output(dh: &DisplayHandle, size: Size<i32, Logical>) -> Output {
 /// argument limit (and so callers pass one coherent description).
 ///
 /// * `physical_size` — the mode size in physical pixels (the native mode).
-/// * `scale` — integer output scale (Stage 3: integer only).
+/// * `scale` — fractional output scale (C3: 1.0 is no scaling;
+///   whole values stay the integer Smithay variant — see
+///   `display::scale_for_output`).
 /// * `transform` — static output rotation (Stage 3: set at startup).
 /// * `physical_mm` — the panel's physical size in millimetres, when the
 ///   connector reports one; `None` falls back to the ~96 dpi estimate.
@@ -53,7 +55,7 @@ pub fn create_output(dh: &DisplayHandle, size: Size<i32, Logical>) -> Output {
 ///   (0, 0) for every output; P3 extend will place them side by side).
 pub struct OutputSpec<'a> {
     pub physical_size: Size<i32, Physical>,
-    pub scale: i32,
+    pub scale: f64,
     pub transform: Transform,
     pub physical_mm: Option<(u32, u32)>,
     pub refresh: i32,
@@ -62,7 +64,7 @@ pub struct OutputSpec<'a> {
     pub location: Point<i32, Logical>,
 }
 
-/// Create an output with an explicit physical mode size, integer
+/// Create an output with an explicit physical mode size, fractional
 /// scale, and static transform — the standalone backend's output. The
 /// logical size clients see is the physical mode size, transformed by
 /// `transform`, divided by `scale` (derived by the output itself from
@@ -86,7 +88,7 @@ pub fn create_output_with(dh: &DisplayHandle, spec: OutputSpec<'_>) -> Output {
     output.change_current_state(
         Some(mode),
         Some(spec.transform),
-        Some(Scale::Integer(spec.scale)),
+        Some(crate::display::scale_for_output(spec.scale)),
         Some(spec.location),
     );
     output.create_global::<GenesisState>(dh);
