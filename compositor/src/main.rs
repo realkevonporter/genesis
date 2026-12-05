@@ -79,6 +79,7 @@ mod runtime_bridge;
 mod screencopy;
 mod server;
 mod session_lock;
+mod shortcuts;
 mod surface_registry;
 mod switcher;
 mod text;
