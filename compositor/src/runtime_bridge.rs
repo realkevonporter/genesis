@@ -229,10 +229,18 @@ struct BridgeRequest {
     menu: Option<serde_json::Value>,
     /// Inline items (`menu-open` for an ad-hoc popup).
     items: Option<Vec<crate::menu::MenuItem>>,
-    /// The anchor (`menu-open` only).
+    /// The anchor (`menu-open` only) / the frame origin
+    /// (`window-move` only).
     x: Option<i32>,
-    /// The anchor (`menu-open` only).
+    /// The anchor (`menu-open` only) / the frame origin
+    /// (`window-move` only).
     y: Option<i32>,
+    /// The surface id, for the `window-*` ops only: the exact window
+    /// to act on. When absent the op resolves by `session` instead
+    /// (see `window_ops.rs`).
+    surface_id: Option<u64>,
+    /// Fullscreen on / off, for `window-fullscreen` only.
+    fullscreen: Option<bool>,
     /// The display mode, for `display-mode` only (`"mirror"` /
     /// `"extend"`).
     mode: Option<String>,
@@ -241,9 +249,11 @@ struct BridgeRequest {
     side: Option<String>,
     /// The output name, for `display-output` only (`"SEVYN-2"`).
     output: Option<String>,
-    /// The mode width, for `display-output` only.
+    /// The mode width, for `display-output` only / the content width,
+    /// for `window-resize` only.
     w: Option<u16>,
-    /// The mode height, for `display-output` only.
+    /// The mode height, for `display-output` only / the content
+    /// height, for `window-resize` only.
     h: Option<u16>,
 }
 
@@ -317,6 +327,15 @@ struct BridgeResponse {
     /// geometry, and which is primary.
     #[serde(skip_serializing_if = "Option::is_none")]
     outputs: Option<Vec<DisplayStatusOutput>>,
+    /// The window's state, for the `window-*` ops only (see
+    /// `window_ops::WindowStatus`): the resulting state after the
+    /// op, or the observed state for `window-status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<crate::window_ops::WindowStatus>,
+    /// The client pid, for `force-kill` only: the pid the supervisor
+    /// should SIGKILL. Absent when the session id carries no pid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
 }
 
 impl BridgeResponse {
@@ -334,6 +353,8 @@ impl BridgeResponse {
             mode: None,
             side: None,
             outputs: None,
+            window: None,
+            pid: None,
         }
     }
 
@@ -351,6 +372,8 @@ impl BridgeResponse {
             mode: None,
             side: None,
             outputs: None,
+            window: None,
+            pid: None,
         }
     }
 
@@ -368,6 +391,8 @@ impl BridgeResponse {
             mode: None,
             side: None,
             outputs: None,
+            window: None,
+            pid: None,
         }
     }
 
@@ -385,6 +410,8 @@ impl BridgeResponse {
             mode: None,
             side: None,
             outputs: None,
+            window: None,
+            pid: None,
         }
     }
 
@@ -413,6 +440,54 @@ impl BridgeResponse {
             mode: Some(mode.to_string()),
             side: side.map(|s| s.to_string()),
             outputs,
+            window: None,
+            pid: None,
+        }
+    }
+
+    /// The `window-*` reply: the window's resulting (or observed)
+    /// state (see `window_ops::WindowStatus`).
+    fn window_ok(
+        op: &str,
+        session: Option<String>,
+        status: crate::window_ops::WindowStatus,
+    ) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: Some(status),
+            pid: None,
+        }
+    }
+
+    /// The `force-kill` reply: the session and the client pid the
+    /// supervisor should SIGKILL.
+    fn force_kill_ok(session: String, pid: Option<u32>) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: "force-kill".to_string(),
+            session: Some(session),
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            pid,
         }
     }
 }
@@ -795,7 +870,11 @@ impl BridgeServer {
 /// only when `peer_pid` is the Runtime pid the compositor was launched
 /// with (`runtime_pid`); without a runtime pid there is no supervisor
 /// identity and the op is refused outright, and any other peer is
-/// refused too (fail-closed). Stage 4 adds `adopt` / `move` / `resize` /
+/// refused too (fail-closed). Phase C5 adds the programmatic window
+/// ops `window-move` / `window-resize` / `window-minimize` /
+/// `window-maximize` / `window-restore` / `window-fullscreen` /
+/// `window-status` (see `window_ops.rs`) and the supervisor-only
+/// `force-kill`, gated exactly like `supervisor-unlock`. Stage 4 adds `adopt` / `move` / `resize` /
 /// `release` (see `adoption.rs` for the semantics and the exact error
 /// strings). Screen capture adds `capture` (see `capture.rs`): it
 /// records the request in `state.capture_request` and returns `None`
@@ -1108,6 +1187,159 @@ fn handle_bridge_request(
             state.needs_redraw = true;
             Some(BridgeResponse::ok("close", Some(session)))
         }
+        // Programmatic window ops (Phase C5, see `window_ops.rs`):
+        // `window-move` / `window-resize` / `window-minimize` /
+        // `window-maximize` / `window-restore` / `window-fullscreen`
+        // / `window-status`. A window is named by `surface_id` when
+        // given, else by `session` (the bridge convention). The reply
+        // carries the window's resulting (or, for `window-status`,
+        // observed) state, so the caller needs no second roundtrip.
+        // `close` already exists — it is not duplicated here.
+        "window-move" => {
+            let (Some(x), Some(y)) = (request.x, request.y) else {
+                return Some(BridgeResponse::err("window-move", "malformed request"));
+            };
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-move", error)),
+                };
+            match state.window_move(surface_id, x, y) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-move",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-move", error)),
+            }
+        }
+        "window-resize" => {
+            let (Some(w), Some(h)) = (request.w, request.h) else {
+                return Some(BridgeResponse::err("window-resize", "malformed request"));
+            };
+            if w == 0 || h == 0 {
+                return Some(BridgeResponse::err("window-resize", "malformed request"));
+            }
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-resize", error)),
+                };
+            match state.window_resize(surface_id, w as i32, h as i32) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-resize",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-resize", error)),
+            }
+        }
+        "window-minimize" => {
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-minimize", error)),
+                };
+            match state.window_minimize(surface_id) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-minimize",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-minimize", error)),
+            }
+        }
+        "window-maximize" => {
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-maximize", error)),
+                };
+            match state.window_maximize(surface_id) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-maximize",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-maximize", error)),
+            }
+        }
+        "window-restore" => {
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-restore", error)),
+                };
+            match state.window_restore(surface_id) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-restore",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-restore", error)),
+            }
+        }
+        "window-fullscreen" => {
+            let Some(fullscreen) = request.fullscreen else {
+                return Some(BridgeResponse::err(
+                    "window-fullscreen",
+                    "malformed request",
+                ));
+            };
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-fullscreen", error)),
+                };
+            match state.window_fullscreen(surface_id, fullscreen) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-fullscreen",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-fullscreen", error)),
+            }
+        }
+        "window-status" => {
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-status", error)),
+                };
+            match state.window_status(surface_id) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-status",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-status", error)),
+            }
+        }
+        // Force-kill (Phase C5, see `window_ops.rs`): the
+        // supervisor's escalation for a client ignoring `close`.
+        // Supervisor-only, exactly like `supervisor-unlock` below:
+        // honored only when `peer_pid` is the Runtime pid the
+        // compositor was launched with; without a runtime pid there
+        // is no supervisor identity and the op is refused outright,
+        // and any other peer is refused too (fail-closed).
+        "force-kill" => {
+            match runtime_pid {
+                Some(pid) if pid == peer_pid => {}
+                _ => {
+                    return Some(BridgeResponse::err(
+                        "force-kill",
+                        "refused: not the supervisor",
+                    ));
+                }
+            }
+            let Some(session) = request.session else {
+                return Some(BridgeResponse::err("force-kill", "malformed request"));
+            };
+            match state.force_kill_session(&SessionId(session.clone())) {
+                Ok(pid) => Some(BridgeResponse::force_kill_ok(session, pid)),
+                Err(error) => Some(BridgeResponse::err("force-kill", error)),
+            }
+        }
         "adopt" => {
             let (Some(session), Some(chromium_pid), Some(rect)) =
                 (request.session, request.chromium_pid, request.rect)
@@ -1332,6 +1564,31 @@ mod tests {
     }
 
     #[test]
+    fn window_ops_parse() {
+        let request = parse(r#"{"v":1,"op":"window-move","surface_id":7,"x":200,"y":150}"#);
+        assert_eq!(request.op, "window-move");
+        assert_eq!(request.surface_id, Some(7));
+        assert_eq!(request.x, Some(200));
+        assert_eq!(request.y, Some(150));
+        let request =
+            parse(r#"{"v":1,"op":"window-resize","session":"runtime:123","w":800,"h":600}"#);
+        assert_eq!(request.op, "window-resize");
+        assert_eq!(request.session.as_deref(), Some("runtime:123"));
+        assert_eq!(request.w, Some(800));
+        assert_eq!(request.h, Some(600));
+        let request =
+            parse(r#"{"v":1,"op":"window-fullscreen","session":"runtime:123","fullscreen":true}"#);
+        assert_eq!(request.op, "window-fullscreen");
+        assert_eq!(request.fullscreen, Some(true));
+        let request = parse(r#"{"v":1,"op":"window-status","surface_id":7}"#);
+        assert_eq!(request.op, "window-status");
+        assert_eq!(request.surface_id, Some(7));
+        let request = parse(r#"{"v":1,"op":"force-kill","session":"runtime:123"}"#);
+        assert_eq!(request.op, "force-kill");
+        assert_eq!(request.session.as_deref(), Some("runtime:123"));
+    }
+
+    #[test]
     fn display_output_parses_output_and_size() {
         let request =
             parse(r#"{"v":1,"op":"display-output","output":"SEVYN-2","w":1920,"h":1080}"#);
@@ -1425,6 +1682,126 @@ mod tests {
     /// pid / runtime pid are inert here.
     fn bridge(state: &mut GenesisState, line: &str) -> BridgeResponse {
         handle_bridge_request(state, line.as_bytes(), 0, None).expect("bridge reply")
+    }
+
+    /// Run one bridge line as a peer pid against a runtime pid
+    /// (for the supervisor-gated ops).
+    fn bridge_as(
+        state: &mut GenesisState,
+        line: &str,
+        peer_pid: u32,
+        runtime_pid: Option<u32>,
+    ) -> BridgeResponse {
+        handle_bridge_request(state, line.as_bytes(), peer_pid, runtime_pid).expect("bridge reply")
+    }
+
+    #[test]
+    fn window_move_unknown_surface_id() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"window-move","surface_id":7,"x":200,"y":150}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("unknown window"));
+    }
+
+    #[test]
+    fn window_status_unknown_session() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"window-status","session":"runtime:123"}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("unknown window"));
+    }
+
+    #[test]
+    fn window_move_malformed_without_xy() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"window-move","session":"runtime:123"}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("malformed request"));
+    }
+
+    #[test]
+    fn window_resize_malformed_without_size_or_with_zero_size() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"window-resize","session":"runtime:123","w":800}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("malformed request"));
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"window-resize","session":"runtime:123","w":0,"h":600}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("malformed request"));
+    }
+
+    #[test]
+    fn window_fullscreen_malformed_without_flag() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"window-fullscreen","session":"runtime:123"}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("malformed request"));
+    }
+
+    #[test]
+    fn force_kill_refused_without_runtime_pid() {
+        // No runtime pid: there is no supervisor identity, so the op
+        // is refused outright — fail-closed, like supervisor-unlock.
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"force-kill","session":"runtime:123"}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(
+            response.error.as_deref(),
+            Some("refused: not the supervisor")
+        );
+    }
+
+    #[test]
+    fn force_kill_refused_for_wrong_peer() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge_as(
+            &mut state,
+            r#"{"v":1,"op":"force-kill","session":"runtime:123"}"#,
+            123,
+            Some(999),
+        );
+        assert!(!response.ok);
+        assert_eq!(
+            response.error.as_deref(),
+            Some("refused: not the supervisor")
+        );
+    }
+
+    #[test]
+    fn force_kill_unknown_session_for_supervisor() {
+        // The gate passes (peer is the runtime pid) and the op then
+        // fails on the session — the supervisor gets a real error,
+        // not a refusal.
+        let (_display, mut state) = two_output_state();
+        let response = bridge_as(
+            &mut state,
+            r#"{"v":1,"op":"force-kill","session":"runtime:123"}"#,
+            999,
+            Some(999),
+        );
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("unknown session"));
     }
 
     #[test]

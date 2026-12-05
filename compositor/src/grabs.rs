@@ -52,8 +52,11 @@ const BTN_LEFT: u32 = 272;
 /// applies its own minimum on configure (`wayland.cc` clamps to
 /// `kMinWidth`/`kMinHeight`); this floor only stops a wild drag
 /// from producing a degenerate configure.
-const MIN_RESIZE_W: i32 = 320;
-const MIN_RESIZE_H: i32 = 200;
+/// The smallest content size a resize (pointer grab or programmatic,
+/// see `window_ops.rs`) may produce. Shared so the two paths can never
+/// drift apart.
+pub(crate) const MIN_RESIZE_W: i32 = 320;
+pub(crate) const MIN_RESIZE_H: i32 = 200;
 
 /// A grab that is no longer over a live window ends itself instead
 /// of moving a dead one.
