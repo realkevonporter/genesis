@@ -1706,6 +1706,10 @@ fn collect_drm_elements_gles(
     // `render::popup_elements`).
     elements =
         crate::overview::insert_overview_elements(state, renderer, elements, scale, output_geo);
+    // C7: the snap preview, at the very front (topmost) — it shows
+    // where the dragged window will land.
+    elements =
+        crate::tiling::insert_snap_preview_elements(state, renderer, elements, scale, output_geo);
     Ok(elements)
 }
 

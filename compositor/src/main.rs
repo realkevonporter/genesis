@@ -80,6 +80,7 @@ mod session_lock;
 mod surface_registry;
 mod switcher;
 mod text;
+mod tiling;
 mod window_ops;
 mod workspaces;
 mod xdg_shell;

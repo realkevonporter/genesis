@@ -99,6 +99,10 @@ smithay::backend::renderer::element::render_elements! {
     /// above the scene. At most one; see
     /// `overview::insert_overview_elements`.
     Overview=crate::overview::OverviewElement,
+    /// The snap preview (C7): the translucent target rect shown
+    /// while a window is dragged into a snap zone. At most one; see
+    /// `tiling::insert_snap_preview_elements`.
+    SnapPreview=crate::tiling::SnapPreviewElement,
     /// A live window thumbnail (C6): a window's surface tree,
     /// constrained into its switcher cell or overview cell. See
     /// `overview::ThumbnailElement`.
@@ -148,6 +152,10 @@ smithay::backend::renderer::element::render_elements! {
     /// above the scene. At most one; see
     /// `overview::insert_overview_elements`.
     Overview=crate::overview::OverviewElement,
+    /// The snap preview (C7): the translucent target rect shown
+    /// while a window is dragged into a snap zone. At most one; see
+    /// `tiling::insert_snap_preview_elements`.
+    SnapPreview=crate::tiling::SnapPreviewElement,
     /// A live window thumbnail (C6): a window's surface tree,
     /// constrained into its switcher cell or overview cell. See
     /// `overview::ThumbnailElement`.

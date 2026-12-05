@@ -188,6 +188,11 @@ pub struct WindowStatus {
     pub fullscreen: bool,
     pub activated: bool,
     pub urgent: bool,
+    /// The snap zone the window is snapped to, if any (Phase C7) —
+    /// absent when the window is floating (or maximized, which is
+    /// reported as `maximized` instead).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snap: Option<String>,
 }
 
 impl GenesisState {
@@ -220,7 +225,10 @@ impl GenesisState {
     /// The live window for a state op: the record must exist, and the
     /// surface must not be adopted (adopted surfaces are placed by
     /// the adoption track — see the module docs).
-    fn op_window(&self, surface_id: u64) -> Result<smithay::desktop::Window, &'static str> {
+    pub(crate) fn op_window(
+        &self,
+        surface_id: u64,
+    ) -> Result<smithay::desktop::Window, &'static str> {
         let Some(record) = self.registry.get(surface_id) else {
             return Err("unknown window");
         };
@@ -251,6 +259,10 @@ impl GenesisState {
         if self.manager_is_minimized(surface_id) {
             self.manager_set_minimized(surface_id, false);
         }
+        // C7: a move leaves the snap rect — the snap record goes
+        // (the window keeps its new geometry; it is no longer
+        // snapped).
+        self.clear_snap(surface_id);
         let size = window.geometry().size;
         let location = clamp_window_move(Point::from((x, y)), size, self.union_rect());
         self.space.map_element(window, location, false);
@@ -284,6 +296,9 @@ impl GenesisState {
         if self.manager_is_minimized(surface_id) {
             self.manager_set_minimized(surface_id, false);
         }
+        // C7: a resize leaves the snap rect — the snap record goes
+        // (see `window_move`).
+        self.clear_snap(surface_id);
         let Some(toplevel) = self
             .registry
             .get(surface_id)
@@ -386,6 +401,11 @@ impl GenesisState {
             fullscreen,
             activated,
             urgent: self.manager_is_urgent(surface_id),
+            snap: self
+                .tiling
+                .snaps
+                .get(&surface_id)
+                .map(|record| record.zone.as_str().to_string()),
         })
     }
 

@@ -537,6 +537,11 @@ pub struct GenesisState {
     /// gesture fires.
     pub swipe_tracker: crate::overview::TouchSwipeTracker,
 
+    // --- Phase C7: tiling / snap (see `tiling.rs`).
+    /// The snap records, the live drag preview, and the preview
+    /// buffer cache.
+    pub tiling: crate::tiling::TilingState,
+
     /// A pending screen capture, recorded by the bridge `capture` op
     /// and resolved by the backend after the next render (see
     /// `capture.rs`). At most one is ever pending; a second request
@@ -1189,6 +1194,7 @@ impl GenesisState {
             switcher_buffers: HashMap::new(),
             overview_buffers: HashMap::new(),
             swipe_tracker: crate::overview::TouchSwipeTracker::default(),
+            tiling: crate::tiling::TilingState::default(),
             capture_request: None,
             capture_reply: None,
         }
@@ -1519,6 +1525,9 @@ impl GenesisState {
         // workspaces (see `workspaces.rs`); the switcher/overview
         // close when their selected window is gone.
         self.reconcile_workspaces();
+        // Phase C7: dead windows leave the snap records (see
+        // `tiling.rs`).
+        self.reconcile_tiling();
     }
 
     /// Refresh a record's app id / title from the toplevel state. Emits a
