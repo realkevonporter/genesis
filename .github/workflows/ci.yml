@@ -319,7 +319,7 @@ jobs:
 
       # The suspend check (C15): boots the same nested stack and
       # proves the suspend / lid wiring — the power-state bridge op
-      # (defaults: lid open, policy sleep, phase awake), a simulated
+      # (defaults: lid open, policy clamshell, phase awake), a simulated
       # lid close suspending after the 1 s lock grace (dry run in
       # nested mode: the phase machine runs, the executor writes
       # nothing), a lid open waking, the clamshell policy holding

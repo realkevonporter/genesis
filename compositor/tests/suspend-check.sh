@@ -18,21 +18,27 @@
 # GF65.
 #
 #   1. power-state-default  power-state replies ok: lid open,
-#                         policy sleep, phase awake, 0 suspends,
+#                         policy clamshell, phase awake, 0 suspends,
 #                         0 resumes, DPMS on.
-#   2. lid-close-sleeps   lid-simulate closed=true: lid closed,
-#                         phase pre-suspend; after the 1 s lock
-#                         grace the dry-run suspend + resume
-#                         completes (phase awake, 1 suspend, 1
-#                         resume) and the log carries SUSPENDING
-#                         reason=lid-closed + RESUMED.
+#   2. lid-close-no-external-sleeps
+#                         lid-simulate closed=true with no external
+#                         display: the default clamshell policy
+#                         falls back to Sleep — lid closed, phase
+#                         pre-suspend; after the 1 s lock grace the
+#                         dry-run suspend + resume completes (phase
+#                         awake, 1 suspend, 1 resume) and the log
+#                         carries SUSPENDING reason=lid-closed +
+#                         RESUMED.
 #   3. lid-open-wakes     lid-simulate closed=false: lid open,
 #                         phase awake, log carries "lid opened".
-#   4. policy-clamshell   power-lid-policy clamshell, then a lid
-#                         close with external=true: no suspend
-#                         (still 1 suspend), internal panel off,
-#                         DPMS re-apply logged; lid open clears the
-#                         panel hold; policy back to sleep.
+#   4. lid-close-clamshell-default
+#                         no policy is set — the default is
+#                         clamshell. A lid close with external=true:
+#                         no suspend (still 1 suspend), internal
+#                         panel off, DPMS re-apply logged; lid open
+#                         clears the panel hold; then the policy is
+#                         set to sleep and back to clamshell, proving
+#                         the op still works both ways.
 #   5. power-suspend-menu power-suspend reason=menu: after the
 #                         grace, 2 suspends / 2 resumes, log
 #                         carries SUSPENDING reason=menu.
@@ -309,28 +315,30 @@ reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state br
 check_eq "$(jget "$reply" ok)" "true" "power-state-default" "power-state ok"
 check_eq "$(jget "$reply" op)" "power-state" "power-state-default" "power-state op"
 check_eq "$(jget "$reply" power lid_closed)" "false" "power-state-default" "lid open at boot"
-check_eq "$(jget "$reply" power lid_policy)" "sleep" "power-state-default" "default policy is sleep"
+check_eq "$(jget "$reply" power lid_policy)" "clamshell" "power-state-default" "default policy is clamshell"
 check_eq "$(jget "$reply" power phase)" "awake" "power-state-default" "phase awake at boot"
 check_eq "$(jget "$reply" power suspend_count)" "0" "power-state-default" "no suspends yet"
 check_eq "$(jget "$reply" power resume_count)" "0" "power-state-default" "no resumes yet"
 check_eq "$(jget "$reply" power dpms_on)" "true" "power-state-default" "DPMS on at boot"
 end_case "power-state-default"
 
-# --- 2. lid-close-sleeps ----------------------------------------------------
+# --- 2. lid-close-no-external-sleeps --------------------------------------
+# The default is clamshell, but nested has no external display, so
+# the clamshell lid close falls back to Sleep and suspends.
 begin_case
 reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": true}")" || fail "lid-simulate bridge failed"
-check_eq "$(jget "$reply" ok)" "true" "lid-close-sleeps" "lid-simulate ok"
-check_eq "$(jget "$reply" power lid_closed)" "true" "lid-close-sleeps" "lid closed after simulate"
-check_eq "$(jget "$reply" power phase)" "pre-suspend" "lid-close-sleeps" "phase pre-suspend during the lock grace"
+check_eq "$(jget "$reply" ok)" "true" "lid-close-no-external-sleeps" "lid-simulate ok"
+check_eq "$(jget "$reply" power lid_closed)" "true" "lid-close-no-external-sleeps" "lid closed after simulate"
+check_eq "$(jget "$reply" power phase)" "pre-suspend" "lid-close-no-external-sleeps" "phase pre-suspend during the lock grace"
 # Past the 1 s lock grace: the dry-run suspend + resume completes.
 sleep 3
 reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
-check_eq "$(jget "$reply" power phase)" "awake" "lid-close-sleeps" "phase awake after the suspend cycle"
-check_eq "$(jget "$reply" power suspend_count)" "1" "lid-close-sleeps" "one suspend after the lid close"
-check_eq "$(jget "$reply" power resume_count)" "1" "lid-close-sleeps" "one resume after the lid close"
-check_contains "$COMPOSITOR_LOG1" "SUSPENDING reason=lid-closed" "lid-close-sleeps" "SUSPENDING marker with the lid reason"
-check_contains "$COMPOSITOR_LOG1" "RESUMED after 1 suspend" "lid-close-sleeps" "RESUMED marker after the first suspend"
-end_case "lid-close-sleeps"
+check_eq "$(jget "$reply" power phase)" "awake" "lid-close-no-external-sleeps" "phase awake after the suspend cycle"
+check_eq "$(jget "$reply" power suspend_count)" "1" "lid-close-no-external-sleeps" "one suspend after the lid close"
+check_eq "$(jget "$reply" power resume_count)" "1" "lid-close-no-external-sleeps" "one resume after the lid close"
+check_contains "$COMPOSITOR_LOG1" "SUSPENDING reason=lid-closed" "lid-close-no-external-sleeps" "SUSPENDING marker with the lid reason"
+check_contains "$COMPOSITOR_LOG1" "RESUMED after 1 suspend" "lid-close-no-external-sleeps" "RESUMED marker after the first suspend"
+end_case "lid-close-no-external-sleeps"
 
 # --- 3. lid-open-wakes ------------------------------------------------------
 begin_case
@@ -341,28 +349,32 @@ check_eq "$(jget "$reply" power phase)" "awake" "lid-open-wakes" "phase awake af
 check_contains "$COMPOSITOR_LOG1" "LID OPENED" "lid-open-wakes" "LID OPENED marker in the log"
 end_case "lid-open-wakes"
 
-# --- 4. policy-clamshell ----------------------------------------------------
+# --- 4. lid-close-clamshell-default ---------------------------------------
+# No policy is set: the default is clamshell, so the lid close
+# with an external display must stay awake without any op.
 begin_case
-reply="$(bridge1 "{\"v\": 1, \"op\": \"power-lid-policy\", \"policy\": \"clamshell\"}")" || fail "power-lid-policy bridge failed"
-check_eq "$(jget "$reply" ok)" "true" "policy-clamshell" "power-lid-policy ok"
-check_eq "$(jget "$reply" power lid_policy)" "clamshell" "policy-clamshell" "policy is clamshell"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" power lid_policy)" "clamshell" "lid-close-clamshell-default" "policy is clamshell by default, unset"
 # Lid close with an external display: no suspend, internal panel off.
 reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": true, \"external\": true}")" || fail "lid-simulate bridge failed"
-check_eq "$(jget "$reply" ok)" "true" "policy-clamshell" "lid-simulate ok"
-check_eq "$(jget "$reply" power lid_closed)" "true" "policy-clamshell" "lid closed after simulate"
-check_eq "$(jget "$reply" power internal_panel_off)" "true" "policy-clamshell" "internal panel held off in clamshell"
-check_eq "$(jget "$reply" power phase)" "awake" "policy-clamshell" "no suspend in clamshell"
+check_eq "$(jget "$reply" ok)" "true" "lid-close-clamshell-default" "lid-simulate ok"
+check_eq "$(jget "$reply" power lid_closed)" "true" "lid-close-clamshell-default" "lid closed after simulate"
+check_eq "$(jget "$reply" power internal_panel_off)" "true" "lid-close-clamshell-default" "internal panel held off in clamshell"
+check_eq "$(jget "$reply" power phase)" "awake" "lid-close-clamshell-default" "no suspend in clamshell"
 sleep 2
 reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
-check_eq "$(jget "$reply" power suspend_count)" "1" "policy-clamshell" "still one suspend — clamshell did not suspend"
-check_eq "$(jget "$reply" power internal_panel_off)" "true" "policy-clamshell" "internal panel still held off"
-check_contains "$COMPOSITOR_ERR1" "internal panel DPMS apply" "policy-clamshell" "DPMS re-apply logged on the clamshell transition"
-# Lid open clears the panel hold; policy back to sleep.
+check_eq "$(jget "$reply" power suspend_count)" "1" "lid-close-clamshell-default" "still one suspend — clamshell did not suspend"
+check_eq "$(jget "$reply" power internal_panel_off)" "true" "lid-close-clamshell-default" "internal panel still held off"
+check_contains "$COMPOSITOR_ERR1" "internal panel DPMS apply" "lid-close-clamshell-default" "DPMS re-apply logged on the clamshell transition"
+# Lid open clears the panel hold.
 reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": false}")" || fail "lid-simulate bridge failed"
-check_eq "$(jget "$reply" power internal_panel_off)" "false" "policy-clamshell" "internal panel back on after the lid opens"
+check_eq "$(jget "$reply" power internal_panel_off)" "false" "lid-close-clamshell-default" "internal panel back on after the lid opens"
+# The policy op still works both ways; leave the default in place.
 reply="$(bridge1 "{\"v\": 1, \"op\": \"power-lid-policy\", \"policy\": \"sleep\"}")" || fail "power-lid-policy bridge failed"
-check_eq "$(jget "$reply" power lid_policy)" "sleep" "policy-clamshell" "policy back to sleep"
-end_case "policy-clamshell"
+check_eq "$(jget "$reply" power lid_policy)" "sleep" "lid-close-clamshell-default" "policy set to sleep"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-lid-policy\", \"policy\": \"clamshell\"}")" || fail "power-lid-policy bridge failed"
+check_eq "$(jget "$reply" power lid_policy)" "clamshell" "lid-close-clamshell-default" "policy back to clamshell (the default)"
+end_case "lid-close-clamshell-default"
 
 # --- 5. power-suspend-menu --------------------------------------------------
 begin_case
@@ -412,4 +424,4 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "suspend-check: FAIL — $FAIL_COUNT case(s) failed" >&2
     exit 1
 fi
-echo "suspend-check: PASS — suspend + lid proven (power-state + lid-close-sleeps + lid-open-wakes + clamshell + menu suspend + malformed policy + gated simulate)"
+echo "suspend-check: PASS — suspend + lid proven (power-state + lid-close-no-external-sleeps + lid-open-wakes + clamshell-default + menu suspend + malformed policy + gated simulate)"

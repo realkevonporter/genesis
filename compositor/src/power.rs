@@ -3,12 +3,12 @@
 //!
 //! The lid switch arrives from libinput (`InputEvent::SwitchToggle`,
 //! see `input.rs`): `Lid` + `On` is closed, `Lid` + `Off` is opened.
-//! The default lid policy is **sleep on lid close**; the clamshell
-//! policy (stay awake on an external display, internal panel off) is
-//! the other value of the same single decision point, settable via
-//! the `power-lid-policy` bridge op (see DESIGN.md — the choice is
-//! Kevon's open decision, and flipping it later is a one-field
-//! change, no rework).
+//! The default lid policy is **clamshell** — stay awake on an
+//! external display, internal panel off (Kevon's decision,
+//! 2026-12-05: clamshell when an external display is connected,
+//! sleep otherwise). `Sleep` is the other value of the same single
+//! decision point, settable via the `power-lid-policy` bridge op
+//! (see DESIGN.md).
 //!
 //! Suspend itself is the **direct kernel path**: the backend writes
 //! `"mem"` to `/sys/power/state`. The write blocks until resume, so
@@ -64,7 +64,7 @@ pub const SUSPEND_STATE_PATH_ENV: &str = "SEVYN_SUSPEND_STATE_PATH";
 pub const LID_SIMULATE_ENV: &str = "SEVYN_TEST_LID";
 
 /// The lid policy — the single decision point (see DESIGN.md).
-/// `Sleep` is the default; `Clamshell` stays awake on an external
+/// `Clamshell` is the default; it stays awake on an external
 /// display with the internal panel off, and falls back to `Sleep`
 /// when no external display is connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -159,7 +159,7 @@ pub struct PowerState {
     /// the first toggle syncs it (a boot with the lid shut is a
     /// known gap — see DESIGN.md).
     pub lid_closed: bool,
-    /// The lid policy (default `Sleep`).
+    /// The lid policy (default `Clamshell`).
     pub lid_policy: LidPolicy,
     /// The suspend phase.
     pub phase: SuspendPhase,
@@ -182,7 +182,7 @@ impl Default for PowerState {
     fn default() -> Self {
         Self {
             lid_closed: false,
-            lid_policy: LidPolicy::Sleep,
+            lid_policy: LidPolicy::Clamshell,
             phase: SuspendPhase::Awake,
             suspend_count: 0,
             resume_count: 0,
@@ -547,6 +547,16 @@ mod tests {
 
     fn past_deadline() -> Instant {
         Instant::now() - Duration::from_secs(10)
+    }
+
+    #[test]
+    fn default_policy_is_clamshell() {
+        // Kevon's decision (2026-12-05): clamshell is the shipped
+        // default — stay awake on an external display, sleep
+        // otherwise. Sleep is still selectable via the bridge op,
+        // and is still what a clamshell lid close falls back to
+        // with no external display (see the decision table).
+        assert_eq!(PowerState::default().lid_policy, LidPolicy::Clamshell);
     }
 
     #[test]
