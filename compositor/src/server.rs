@@ -105,6 +105,10 @@ use wayland_protocols_wlr::{
         zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
         zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
     },
+    virtual_pointer::v1::server::{
+        zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+        zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+    },
 };
 
 use crate::{
@@ -121,6 +125,7 @@ use crate::{
     output as output_mod,
     output_management::{ModeKey, OutputManagementState},
     pointer_constraints::PointerConstraints,
+    remote::{RemoteState, VirtualPointerState},
     runtime_bridge::{self, SessionId},
     screencopy::ScreencopyState,
     session_lock::SessionLock,
@@ -278,6 +283,11 @@ pub struct GenesisState {
     // high contrast, the magnifier, and the screen-reader bridge
     // channel (see `accessibility.rs`). All off by default.
     pub accessibility: crate::accessibility::AccessibilityState,
+
+    // Phase C16: remote desktop — the virtual pointer manager
+    // state + the remote sessions (see `remote.rs`).
+    pub virtual_pointer_state: VirtualPointerState,
+    pub remote: RemoteState,
 
     pub seat: Seat<Self>,
     /// The seat's keyboard handle (created once; Stage 2 has one seat).
@@ -1055,6 +1065,9 @@ impl GenesisState {
         // Phase C1: the screencopy globals (`wlr-screencopy` +
         // `ext-image-copy-capture` + the output source manager).
         let screencopy_state = crate::screencopy::ScreencopyState::new(&dh);
+        // Phase C16: the virtual-pointer global
+        // (`zwlr_virtual_pointer_manager_v1`, see `remote.rs`).
+        let virtual_pointer_state = crate::remote::VirtualPointerState::new(&dh);
         // Phase C2: the output-management global
         // (`wlr-output-management`).
         let output_management_state = crate::output_management::OutputManagementState::new(&dh);
@@ -1213,6 +1226,8 @@ impl GenesisState {
             tablet_manager_state,
             tablet: TabletState::default(),
             accessibility: crate::accessibility::AccessibilityState::default(),
+            virtual_pointer_state,
+            remote: RemoteState::new(),
             seat,
             keyboard,
             pointer,
@@ -2283,6 +2298,12 @@ delegate_dispatch!(GenesisState: [ExtImageCopyCaptureCursorSessionV1: u64] => Sc
 delegate_global_dispatch!(GenesisState: [ExtOutputImageCaptureSourceManagerV1: ()] => ScreencopyState);
 delegate_dispatch!(GenesisState: [ExtOutputImageCaptureSourceManagerV1: ()] => ScreencopyState);
 delegate_dispatch!(GenesisState: [ExtImageCaptureSourceV1: Output] => ScreencopyState);
+// Phase C16: remote desktop — the virtual pointer manager. The
+// manager's data is `()`; each pointer's data is `()` (looked up
+// by resource id).
+delegate_global_dispatch!(GenesisState: [ZwlrVirtualPointerManagerV1: ()] => VirtualPointerState);
+delegate_dispatch!(GenesisState: [ZwlrVirtualPointerManagerV1: ()] => VirtualPointerState);
+delegate_dispatch!(GenesisState: [ZwlrVirtualPointerV1: ()] => VirtualPointerState);
 // Phase C2: output management (`wlr-output-management`). The
 // head's data is the output name it describes; the mode's data is
 // the (output, mode) it advertises; the configuration's data is
