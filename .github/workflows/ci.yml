@@ -210,6 +210,23 @@ jobs:
       - name: Run the always-on-top check
         run: compositor/tests/always-on-top-check.sh
 
+      # The overlay-layer check (P9a): boots the same nested stack
+      # and proves the layer-shell Overlay contract the SevynOS AI
+      # overlay relies on, with a real toplevel + a real Overlay
+      # layer surface (namespace sevyn-ai-overlay, 360x768, TOP|RIGHT,
+      # 32px top margin, exclusive zone 0, keyboard EXCLUSIVE, input
+      # region = top half only) — the layer renders above the
+      # toplevel at the overlap probe, the toplevel is never resized
+      # (exclusive zone 0), the margin strip stays uncovered, a click
+      # on the layer focuses it and keys reach it, a click inside the
+      # layer's rect but outside its input region falls through to
+      # the toplevel below, and destroying the layer restores the
+      # toplevel. No new dependencies: the check builds its client
+      # from the installed wayland-protocols package and the vendored
+      # crate copies, and drives the pointer with xdotool.
+      - name: Run the overlay-layer check
+        run: compositor/tests/overlay-layer-check.sh
+
       # The animation check (Phase C9): boots the same nested stack
       # and proves the window transitions with a real Wayland client
       # (window-ops-client.c, `holder-close` mode) — the
