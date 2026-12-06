@@ -77,9 +77,9 @@ use crate::{
     diag, input, marker,
     power::{execute_suspend, suspend_target, PowerAction},
     render::{
-        adopted_elements, lock_surface_elements, popup_elements, re_render_animated_windows,
-        send_frames, send_presentation_feedback, splice_adopted, wrap_animated_elements,
-        NestedRenderElements,
+        adopted_elements, discard_hidden_presentation_feedback, lock_surface_elements,
+        popup_elements, re_render_animated_windows, send_frames, send_presentation_feedback,
+        splice_adopted, wrap_animated_elements, NestedRenderElements,
     },
     rounded::{
         ensure_rounded_program, roundable_windows, rounded_color_element_for, rounded_element_for,
@@ -488,9 +488,12 @@ fn render(
 /// renders only those rects, and only those rects are submitted.
 /// An unchanged scene reports no damage — the frame is skipped
 /// entirely (no submit, no frame callbacks, `DAMAGE SKIP`), so a
-/// still desktop costs the parent compositor nothing. A tracker
-/// error (the output has no mode yet) falls back to full-window
-/// damage, never to a skipped frame.
+/// still desktop costs the parent compositor nothing — except that
+/// a surface that committed while locked is still discarded (see
+/// `render::discard_hidden_presentation_feedback`): its pixels
+/// never reached the screen, so its feedback must not hang. A
+/// tracker error (the output has no mode yet) falls back to
+/// full-window damage, never to a skipped frame.
 fn render_frame(
     state: &mut GenesisState,
     backend: &mut WinitGraphicsBackend<GlesRenderer>,
@@ -547,6 +550,14 @@ fn render_frame(
             if !DAMAGE_SKIP_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 marker!("DAMAGE SKIP");
             }
+            // A surface that committed while locked is hidden
+            // behind the lock surface, so the scene is unchanged
+            // — but its presentation feedback is still pending,
+            // and it must be resolved as discarded, or the client
+            // waits forever and the session-lock check's L2 render
+            // proof (the discard count) never moves. Nothing is
+            // presented on a skipped frame.
+            discard_hidden_presentation_feedback(state);
             state.needs_redraw = false;
             return Ok(());
         };

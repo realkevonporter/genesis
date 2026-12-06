@@ -1820,16 +1820,7 @@ pub fn send_presentation_feedback(state: &GenesisState) {
     let seq = state.frames_presented;
     let output = &state.output;
 
-    let mut surfaces: Vec<WlSurface> = state
-        .xdg_shell_state
-        .toplevel_surfaces()
-        .iter()
-        .map(|toplevel| toplevel.wl_surface().clone())
-        .collect();
-    {
-        let layer_map = layer_map_for_output(&state.output);
-        surfaces.extend(layer_map.layers().map(|layer| layer.wl_surface().clone()));
-    }
+    let surfaces = feedback_surfaces(state);
 
     if state.is_locked() {
         for surface in state.lock_surfaces() {
@@ -1844,6 +1835,52 @@ pub fn send_presentation_feedback(state: &GenesisState) {
     for surface in surfaces {
         send_presentation_for_surface(&surface, true, output, time, refresh, seq);
     }
+}
+
+/// Discard presentation-time feedback for surfaces that cannot be
+/// presented, without presenting anything. Used when the nested
+/// backend skips a frame as empty (C18 damage tracking): a toplevel
+/// that committed while the session is locked is hidden behind the
+/// lock surface, so the rendered scene is unchanged and the tracker
+/// reports no damage — but the client's feedback callback is still
+/// pending, and it must be resolved as discarded, or the client
+/// waits forever and the session-lock check's L2 render proof (the
+/// discard count) never moves. Only the non-lock surfaces are
+/// discarded; the lock surface's content is on screen, so its
+/// feedback is left for the next submitted frame (it is resolved as
+/// presented there). A no-op while unlocked: there every surface's
+/// content is on screen, so nothing is discarded on a skipped
+/// frame.
+pub fn discard_hidden_presentation_feedback(state: &GenesisState) {
+    if !state.is_locked() {
+        return;
+    }
+    let time = monotonic_now();
+    let refresh = output_refresh(state);
+    let seq = state.frames_presented;
+    let output = &state.output;
+    for surface in feedback_surfaces(state) {
+        send_presentation_for_surface(&surface, false, output, time, refresh, seq);
+    }
+}
+
+/// The toplevel + layer surfaces whose presentation feedback a
+/// frame resolves: popups are part of their parent's tree walk.
+/// Shared by `send_presentation_feedback` and
+/// `discard_hidden_presentation_feedback` so the two agree on
+/// which surfaces exist.
+fn feedback_surfaces(state: &GenesisState) -> Vec<WlSurface> {
+    let mut surfaces: Vec<WlSurface> = state
+        .xdg_shell_state
+        .toplevel_surfaces()
+        .iter()
+        .map(|toplevel| toplevel.wl_surface().clone())
+        .collect();
+    {
+        let layer_map = layer_map_for_output(&state.output);
+        surfaces.extend(layer_map.layers().map(|layer| layer.wl_surface().clone()));
+    }
+    surfaces
 }
 
 #[cfg(test)]
