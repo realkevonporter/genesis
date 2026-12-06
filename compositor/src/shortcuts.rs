@@ -72,6 +72,43 @@ pub fn lock_key_label(keysym: Keysym, modifiers: &ModifiersState) -> Option<&'st
     }
 }
 
+/// The launcher key, when the pressed key is one (C10 follow-up,
+/// Kevon's decision 2026-12-06): Cmd+Space (Super+Space) opens the
+/// shell's Spotlight / Launcher. Returns the marker label. Exact
+/// modifiers, like the lock key — Cmd+Shift+Space is not the launcher
+/// key, and neither is Ctrl+Super+Space. The keysym is the
+/// `modified_sym()` the filter resolves, so `space` is the space key
+/// (it has no shifted variant).
+pub fn launcher_key_label(keysym: Keysym, modifiers: &ModifiersState) -> Option<&'static str> {
+    if keysym == Keysym::space
+        && (ShortcutMods {
+            logo: true,
+            ..Default::default()
+        })
+        .exact(modifiers)
+    {
+        Some("super+space")
+    } else {
+        None
+    }
+}
+
+/// The user pressed the launcher key (C10 follow-up). Sent to every
+/// connected bridge client (the Shell acts on it — it opens
+/// Spotlight). No session field: the launcher is session-wide, not
+/// per-window. Rides the unsolicited-event pattern
+/// (`pending_bridge_events`, drained by `BridgeServer::poll`), the
+/// same shape as `lock-requested` in `session_lock.rs`. The launcher
+/// has no state module of its own, so its event lives here, in the
+/// C10 shortcuts module.
+pub fn launcher_requested_event() -> String {
+    serde_json::json!({
+        "v": 1,
+        "event": "launcher-requested",
+    })
+    .to_string()
+}
+
 /// The C7 snap zone a Ctrl+arrow key targets (Kevon, decision 2).
 /// Up is the Top zone, which maximizes through the manager (the C7
 /// rule) — there is no top-half snap.
@@ -220,6 +257,18 @@ fn item_matches(item: &crate::menu::MenuItem, keysym: Keysym, modifiers: &Modifi
     false
 }
 
+impl GenesisState {
+    /// Queue a `launcher-requested` bridge event (C10 follow-up): the
+    /// user pressed Cmd+Space. Genesis cannot open Spotlight itself
+    /// — the launcher UI lives in the shell — so the event is the
+    /// mechanism: the Shell acts on it (it opens Spotlight). No
+    /// dedupe: a Cmd+Space press is an explicit user action, and
+    /// every press is a fresh request.
+    pub fn queue_launcher_requested_event(&mut self) {
+        self.pending_bridge_events.push(launcher_requested_event());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +320,40 @@ mod tests {
         // The uppercase keysym (Shift held) is not the lock key.
         assert_eq!(
             lock_key_label(Keysym::Q, &mods(true, false, false, true)),
+            None
+        );
+    }
+
+    #[test]
+    fn launcher_key_is_exact() {
+        assert_eq!(
+            launcher_key_label(Keysym::space, &mods(false, false, false, true)),
+            Some("super+space")
+        );
+        // Shift added, a modifier missing, or the wrong key: not the
+        // launcher key.
+        assert_eq!(
+            launcher_key_label(Keysym::space, &mods(false, false, true, true)),
+            None
+        );
+        assert_eq!(
+            launcher_key_label(Keysym::space, &mods(true, false, false, true)),
+            None
+        );
+        assert_eq!(
+            launcher_key_label(Keysym::space, &mods(false, false, false, false)),
+            None
+        );
+        assert_eq!(
+            launcher_key_label(Keysym::space, &mods(false, true, false, true)),
+            None
+        );
+        assert_eq!(
+            launcher_key_label(Keysym::q, &mods(false, false, false, true)),
+            None
+        );
+        assert_eq!(
+            launcher_key_label(Keysym::Return, &mods(false, false, false, true)),
             None
         );
     }

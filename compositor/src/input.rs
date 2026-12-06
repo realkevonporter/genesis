@@ -1358,8 +1358,10 @@ enum GlobalKey {
 /// while locked, nothing fires; the lock keys fire next, before the
 /// modal branches, so the user can always lock; the switcher and
 /// overview are modal while open (every key goes to them, never to
-/// the client); then a global trigger consults the conflict rule
-/// (app wins when focused) before dispatching.
+/// the client); then the launcher key (Cmd+Space) fires — a lock-style
+/// bypass, before the conflict rule, so no app can swallow it; then a
+/// global trigger consults the conflict rule (app wins when focused)
+/// before dispatching.
 ///
 /// The switcher and overview are modal while open: every key goes
 /// to them, never to the client (the menu grab's rule). The
@@ -1481,6 +1483,22 @@ fn handle_global_key(
     // releases forward (the client's modifier state stays in sync).
     if !pressed {
         return GlobalKey::Forward;
+    }
+    // C10 follow-up (Kevon, 2026-12-06): the launcher key
+    // (Cmd+Space) opens the shell's Spotlight. It is a lock-style
+    // bypass, not an app-wins chord: it fires before the conflict
+    // rule below, so no app — neither an inhibitor nor a registered
+    // menu shortcut — can swallow it. The shell owns the launcher
+    // UI, so this is a bridge event (like `lock-requested`): the
+    // Shell acts on it. It sits after the modal branches above, so
+    // an open switcher / overview still owns its keys (Cmd+Space
+    // does nothing while either is open — the user Esc's out, then
+    // it works). The release forwarded above, so the client's
+    // modifier state stays in sync.
+    if let Some(label) = crate::shortcuts::launcher_key_label(keysym, modifiers) {
+        state.queue_launcher_requested_event();
+        marker!("LAUNCHER REQUESTED key={label}");
+        return GlobalKey::Swallowed;
     }
     // Phase C10: is this key a global trigger at all? Only a
     // trigger consults the conflict rule — ordinary keys forward

@@ -41,6 +41,15 @@
 #                      back to 0 (Left at workspace 0 is a guarded
 #                      no-op). Also proves Ctrl+Left no longer
 #                      switches (case 1 snapped instead).
+#  11. launcher-super-space
+#                      Super+Space: the persistent bridge listener
+#                      sees {"event":"launcher-requested"} and the
+#                      log has "LAUNCHER REQUESTED key=super+space".
+#  12. launcher-bypass-inhibitor
+#                      Focus A (its inhibitor is active): Super+Space
+#                      still emits "launcher-requested" — the
+#                      launcher key bypasses the conflict rule, like
+#                      the lock key (case 9).
 #
 # Coordinates: A is the first window, its client at (1,41); B cascades
 # by 48, its client at (49,89). Both are 640x480, so (25,281) is A-only
@@ -63,9 +72,10 @@
 #
 # What this check does NOT prove: the Shell acting on
 # "lock-requested" (a SevynOS-side follow-up — the lock client must
-# listen for the event); the lock key on a real keyboard / GF65 (the
-# nested xdotool path proves the keysym + modifier match, not the
-# physical key).
+# listen for the event) or on "launcher-requested" (the same shape —
+# the Shell must listen for the event and open Spotlight); the lock
+# key or Cmd+Space on a real keyboard / GF65 (the nested xdotool path
+# proves the keysym + modifier match, not the physical key).
 #
 # The parent stack is the same as window-ops-check.sh: Xvfb ->
 # headless Weston (x11 backend) -> nested compositor.
@@ -616,6 +626,35 @@ sleep 1
 REPLY="$(bridge1 "{\"v\": 1, \"op\": \"workspace-list\"}")"
 check_eq "$(jget "$REPLY" current)" "0" "workspace-chord" "Ctrl+Cmd+Left switched back to workspace 0"
 end_case "workspace-chord"
+
+# --- 11. launcher-super-space ---------------------------------------------
+# B is focused (from case 10). Super+Space opens the launcher: the
+# persistent bridge listener sees {"event":"launcher-requested"} and
+# the log has "LAUNCHER REQUESTED key=super+space". The launcher key
+# bypasses the conflict rule, so no inhibitor / menu setup is needed
+# — B has neither.
+begin_case
+BEFORE_EVENT="$(count_matches "$EVENTS_LOG" "launcher-requested")"
+BEFORE_MARKER="$(count_matches "$COMPOSITOR_LOG1" "LAUNCHER REQUESTED")"
+xdotool key super+space
+wait_for_new "$EVENTS_LOG" "launcher-requested" "$BEFORE_EVENT" "launcher-requested event for Super+Space"
+wait_for_new "$COMPOSITOR_LOG1" "LAUNCHER REQUESTED" "$BEFORE_MARKER" "LAUNCHER REQUESTED marker for Super+Space"
+check_contains "$COMPOSITOR_LOG1" "LAUNCHER REQUESTED key=super+space" "launcher-super-space" "marker names the chord"
+end_case "launcher-super-space"
+
+# --- 12. launcher-bypass-inhibitor -----------------------------------------
+# B is in the bottom half (from case 9's un-snap) and A is at (1,41),
+# so (25,281) is A-only: clicking it focuses A and activates its
+# inhibitor. Super+Space still emits "launcher-requested" — the
+# launcher key bypasses the conflict rule, like the lock key (case 9).
+begin_case
+click_at 25 281
+sleep 0.5
+BEFORE_EVENT="$(count_matches "$EVENTS_LOG" "launcher-requested")"
+xdotool key super+space
+wait_for_new "$EVENTS_LOG" "launcher-requested" "$BEFORE_EVENT" "launcher-requested event with A's inhibitor active"
+check_contains "$COMPOSITOR_LOG1" "LAUNCHER REQUESTED key=super+space" "launcher-bypass-inhibitor" "launcher marker present"
+end_case "launcher-bypass-inhibitor"
 
 # --- Shutdown ------------------------------------------------------------------
 kill "$A_PID" "$B_PID" "$EVENTS_PID" 2>/dev/null || true
