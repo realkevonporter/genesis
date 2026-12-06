@@ -284,10 +284,11 @@ impl AccessibilityState {
 
     /// Whether the keysym is a key whose press/release changes the
     /// xkb modifier state — the `mods_changed` value a slow-keys
-    /// deferral records for its later `input_forward`. Exact for the
-    /// single-layout us keymap Genesis uses: only modifier keys
-    /// change state components (a layout-switch key would be the
-    /// exception, and none exists in the keymap).
+    /// deferral records for its later `input_forward`. Exact for
+    /// the keymaps Genesis uses (the default us layout, or any
+    /// layout selected through C18's `xkb-layout`): only modifier
+    /// keys change state components (a layout-switch key would be
+    /// the exception, and none exists in the keymaps).
     pub fn keysym_is_modifier(keysym: Keysym) -> bool {
         Self::modifier_for_keysym(keysym).is_some()
             || matches!(

@@ -76,6 +76,7 @@ mod menu;
 mod output;
 mod output_management;
 mod overview;
+mod pixman_round;
 mod pointer_constraints;
 mod power;
 mod remote;
@@ -94,6 +95,7 @@ mod tiling;
 mod window_ops;
 mod workspaces;
 mod xdg_shell;
+mod xkb;
 
 use std::process::ExitCode;
 

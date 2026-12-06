@@ -117,7 +117,9 @@ impl FractionalScaleState {
 /// surface that is not placed anywhere yet (created but never
 /// mapped) — the caller leaves its preferred scale unset and the
 /// per-loop sync fills it in once it maps.
-fn output_for_surface(
+/// The output a surface is on (C18: also used by `input.rs` to
+/// attribute keyboard activity to the focused surface's output).
+pub(crate) fn output_for_surface(
     state: &GenesisState,
     surface: &WlSurface,
 ) -> Option<smithay::output::Output> {

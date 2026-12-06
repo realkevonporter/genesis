@@ -53,8 +53,9 @@
 //! rounded corners show the frame's fill behind them (the title bar
 //! wraps the content's rounded top corners; the bottom gap reads as
 //! frame). Retiring it would leave square client pixels sticking out
-//! past the frame's rounded outline. The Pixman fallback never sees
-//! a frame element and renders square, as today (see `rounded.rs`).
+//! past the frame's rounded outline. The Pixman fallback renders
+//! frames too since C18 (the generic `FrameElement`, see
+//! `pixman_round.rs` for its rounding).
 //!
 //! Per-app color (D2(a)). The color channel is an app-id → color map
 //! in Genesis, keyed by the client's `xdg_toplevel` app id — the
@@ -100,7 +101,7 @@ use smithay::{
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
                 Element, Id, Kind, RenderElement,
             },
-            gles::{GlesError, GlesFrame, GlesRenderer},
+            ImportMem, Renderer,
         },
     },
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as ToplevelState,
@@ -512,21 +513,21 @@ fn rasterize_shadow(frame_size: Size<i32, Logical>, scale: i32, active: bool) ->
 }
 
 /// A window's shadow element: a [`MemoryRenderBufferRenderElement`]
-/// wrapper, GLES-only like [`FrameElement`] (the Pixman path never
-/// constructs one — it renders square and shadowless, as it renders
-/// frameless). The wrapper exists so the shadow has its own variant
-/// in the GLES element enums.
-pub struct ShadowElement {
-    inner: MemoryRenderBufferRenderElement<GlesRenderer>,
+/// wrapper, generic over the renderer (C18 — the Pixman path
+/// constructs one too now, so the Pixman fallback renders shadows).
+/// The wrapper exists so the shadow has its own variant in the
+/// element enums.
+pub struct ShadowElement<R: Renderer> {
+    inner: MemoryRenderBufferRenderElement<R>,
 }
 
-impl ShadowElement {
-    fn new(inner: MemoryRenderBufferRenderElement<GlesRenderer>) -> Self {
+impl<R: Renderer> ShadowElement<R> {
+    fn new(inner: MemoryRenderBufferRenderElement<R>) -> Self {
         Self { inner }
     }
 }
 
-impl Element for ShadowElement {
+impl<R: Renderer> Element for ShadowElement<R> {
     fn id(&self) -> &Id {
         self.inner.id()
     }
@@ -577,15 +578,18 @@ impl Element for ShadowElement {
     }
 }
 
-impl RenderElement<GlesRenderer> for ShadowElement {
+impl<R: Renderer + ImportMem> RenderElement<R> for ShadowElement<R>
+where
+    R::TextureId: 'static,
+{
     fn draw(
         &self,
-        frame: &mut GlesFrame<'_, '_>,
+        frame: &mut R::Frame<'_, '_>,
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
-    ) -> Result<(), GlesError> {
+    ) -> Result<(), R::Error> {
         self.inner.draw(frame, src, dst, damage, opaque_regions)
     }
 }
@@ -594,12 +598,16 @@ impl RenderElement<GlesRenderer> for ShadowElement {
 /// `None` when the window is maximized (no shadow — it touches the
 /// screen edges) or the buffer import fails. The caller keeps
 /// rendering without the shadow that frame and retries next frame.
-fn shadow_element(
+fn shadow_element<R>(
     state: &mut GenesisState,
-    renderer: &mut GlesRenderer,
+    renderer: &mut R,
     spec: &FrameSpec,
     scale: f64,
-) -> Option<ShadowElement> {
+) -> Option<ShadowElement<R>>
+where
+    R: Renderer + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
     if spec.maximized {
         return None;
     }
@@ -1138,22 +1146,20 @@ fn blit_icon(pixels: &mut [u8], buf_w: i32, buf_h: i32, icon: &Icon, scale: i32)
 }
 
 /// A window's frame element: a [`MemoryRenderBufferRenderElement`]
-/// wrapper, GLES-only like [`crate::rounded::RoundedCornersElement`]
-/// (the Pixman path never constructs one). The wrapper exists so the
-/// frame has its own variant in the GLES element enums — the generic
-/// enums cannot hold the memory-backed element alongside the
-/// rounded variant.
-pub struct FrameElement {
-    inner: MemoryRenderBufferRenderElement<GlesRenderer>,
+/// wrapper, generic over the renderer (C18 — the Pixman path
+/// constructs one too now). The wrapper exists so the frame has
+/// its own variant in the element enums.
+pub struct FrameElement<R: Renderer> {
+    inner: MemoryRenderBufferRenderElement<R>,
 }
 
-impl FrameElement {
-    fn new(inner: MemoryRenderBufferRenderElement<GlesRenderer>) -> Self {
+impl<R: Renderer> FrameElement<R> {
+    fn new(inner: MemoryRenderBufferRenderElement<R>) -> Self {
         Self { inner }
     }
 }
 
-impl Element for FrameElement {
+impl<R: Renderer> Element for FrameElement<R> {
     fn id(&self) -> &Id {
         self.inner.id()
     }
@@ -1202,15 +1208,18 @@ impl Element for FrameElement {
     }
 }
 
-impl RenderElement<GlesRenderer> for FrameElement {
+impl<R: Renderer + ImportMem> RenderElement<R> for FrameElement<R>
+where
+    R::TextureId: 'static,
+{
     fn draw(
         &self,
-        frame: &mut GlesFrame<'_, '_>,
+        frame: &mut R::Frame<'_, '_>,
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
-    ) -> Result<(), GlesError> {
+    ) -> Result<(), R::Error> {
         self.inner.draw(frame, src, dst, damage, opaque_regions)
     }
 }
@@ -1218,12 +1227,16 @@ impl RenderElement<GlesRenderer> for FrameElement {
 /// Build (or reuse from the cache) one window's frame element, or
 /// `None` when the buffer import fails — the caller keeps rendering
 /// without the frame that frame and retries next frame.
-fn frame_element(
+fn frame_element<R>(
     state: &mut GenesisState,
-    renderer: &mut GlesRenderer,
+    renderer: &mut R,
     spec: &FrameSpec,
     scale: f64,
-) -> Option<FrameElement> {
+) -> Option<FrameElement<R>>
+where
+    R: Renderer + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+{
     // The icon is resolved per app id (cached on the state) and
     // cloned — 1600 bytes — so no borrow of the state is held across
     // the frame-buffer insert below.
@@ -1315,9 +1328,9 @@ fn frame_element(
 /// immediately after the frame (below the frame, above everything
 /// below the window). Follows the
 /// `RoundedCornersElement` insertion pattern: the same pass runs in
-/// `collect_nested_elements` and `collect_drm_elements_gles`, and
-/// the Pixman path never calls it (renders square and shadowless, as
-/// today).
+/// `collect_nested_elements`, `collect_drm_elements_gles`, and —
+/// since C18, when the renderer is generic — `collect_drm_elements`
+/// (the Pixman path renders frames and shadows too now).
 /// `scale` is the output's fractional scale (C3): the buffers
 /// are rasterized at its ceiling (see `display::raster_scale`)
 /// and placed at the fractional factor, so a frame at 1.5x is
@@ -1329,15 +1342,17 @@ fn frame_element(
 /// this output's scene never matches an element id, so it is built
 /// but never inserted — the buffer cache still benefits the output
 /// the window is on.
-pub fn insert_frame_elements<E>(
+pub fn insert_frame_elements<R, E>(
     state: &mut GenesisState,
-    renderer: &mut GlesRenderer,
+    renderer: &mut R,
     elements: Vec<E>,
     scale: f64,
     origin: Point<i32, Logical>,
 ) -> Vec<E>
 where
-    E: Element + From<FrameElement> + From<ShadowElement>,
+    R: Renderer + ImportMem,
+    R::TextureId: Send + Clone + 'static,
+    E: Element + From<FrameElement<R>> + From<ShadowElement<R>>,
 {
     let specs = frame_specs(state);
     if specs.is_empty() {
@@ -1350,8 +1365,8 @@ where
     state
         .shadow_buffers
         .retain(|id, _| specs.iter().any(|spec| spec.record_id == *id));
-    let mut by_id: HashMap<Id, FrameElement> = HashMap::new();
-    let mut shadows: HashMap<Id, ShadowElement> = HashMap::new();
+    let mut by_id: HashMap<Id, FrameElement<R>> = HashMap::new();
+    let mut shadows: HashMap<Id, ShadowElement<R>> = HashMap::new();
     for spec in &specs {
         // P3: the frame rect is global; the element is positioned in
         // the output's local space. The cache keys (size, color,

@@ -412,14 +412,26 @@ impl GenesisState {
     }
 
     /// Whether the given output's panel should be on: false while
-    /// the global DPMS-off (idle / suspend) is set, and false for
-    /// the internal panel while a clamshell lid-close holds it off.
-    /// The backends' DPMS apply loops consult this per output, so
-    /// an idle wake or a resume never re-powers a closed panel, and
-    /// a protocol-disabled output stays off (the existing
+    /// the global DPMS-off (suspend) is set, false while this
+    /// output's own idle-off / explicit off policy holds it off
+    /// (C18 — see `idle.rs`), and false for the internal panel
+    /// while a clamshell lid-close holds it off. The backends'
+    /// DPMS apply loops consult this per output, so an idle wake
+    /// or a resume never re-powers a closed panel, and a
+    /// protocol-disabled output stays off (the existing
     /// `output_enabled` filter is unchanged).
     pub fn dpms_on_for(&self, output: &Output) -> bool {
         if self.dpms_off {
+            return false;
+        }
+        // C18: this output's own idle-off (or an explicit
+        // `dpms-set` off) holds only this output off.
+        if self
+            .output_idle
+            .get(&output.name())
+            .map(|state| state.off)
+            .unwrap_or(false)
+        {
             return false;
         }
         let internal = self
@@ -466,7 +478,9 @@ impl GenesisState {
             self.power.internal_panel_off = false;
             self.power.dpms_dirty = true;
         }
-        self.note_input_activity();
+        // C18: a lid open is a system wake — every output powers
+        // on, not just the one under the pointer.
+        self.note_input_activity_all();
     }
 
     /// Request a suspend (bridge `power-suspend` op, or a lid
@@ -487,7 +501,7 @@ impl GenesisState {
     }
 
     /// The per-round power poll, for the backends' run callbacks
-    /// (same position as `poll_idle` / `poll_slow_keys`).
+    /// (same position as `poll_idle_outputs` / `poll_slow_keys`).
     pub fn poll_power(&mut self) -> PowerAction {
         self.power.poll(self.is_locked(), Instant::now())
     }
@@ -514,7 +528,8 @@ impl GenesisState {
         self.power.finish_resume();
         self.dpms_off = false;
         self.wants_dpms = Some(true);
-        self.note_input_activity();
+        // C18: a resume is a system wake — every output powers on.
+        self.note_input_activity_all();
         marker!(
             "RESUMED after {} suspend{}",
             self.power.suspend_count,
