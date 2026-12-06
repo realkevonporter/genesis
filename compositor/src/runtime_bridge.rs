@@ -292,6 +292,8 @@ struct BridgeRequest {
     reason: Option<String>,
     /// The remote session id, for `remote-revoke` only.
     remote_session: Option<u64>,
+    /// HDR signalling on / off, for `color-set` only.
+    hdr: Option<bool>,
 }
 
 /// One output in a `display-status` reply.
@@ -328,6 +330,25 @@ struct DisplayStatusMode {
     h: u16,
     refresh: u32,
     preferred: bool,
+}
+
+/// One output's color state in a `color-state` / `color-set` reply
+/// (C17): the target the compositor converts surfaces to on that
+/// output, plus whether the display can do HDR at all (from its
+/// EDID — an SDR display refuses `color-set` with `hdr: true`).
+#[derive(Debug, Serialize)]
+struct ColorStateJson {
+    name: String,
+    /// Whether the output is HDR-signalled (PQ/BT.2020 target).
+    hdr: bool,
+    /// Whether the display reports HDR capability (EDID).
+    hdr_capable: bool,
+    /// The target primaries (`"bt2020"` / `"srgb"`).
+    primaries: String,
+    /// The target EOTF (`"pq"` / `"srgb"`).
+    eotf: String,
+    /// The target peak luminance in cd/m².
+    peak_luminance: u16,
 }
 
 /// One bridge response (one JSON object per line).
@@ -414,6 +435,10 @@ struct BridgeResponse {
     /// with their kinds + counts.
     #[serde(skip_serializing_if = "Option::is_none")]
     remote: Option<crate::remote::RemoteStateJson>,
+    /// The color states, for the `color-state` / `color-set` ops
+    /// only (Phase C17): one entry per output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color: Option<Vec<ColorStateJson>>,
 }
 
 /// The animation config, for `animation-config` replies (C9): the
@@ -453,6 +478,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -481,6 +507,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -509,6 +536,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -537,6 +565,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -576,6 +605,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -610,6 +640,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -640,6 +671,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -670,6 +702,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -700,6 +733,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -737,6 +771,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -765,6 +800,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -793,6 +829,7 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -821,6 +858,7 @@ impl BridgeResponse {
             accessibility: Some(state),
             power: None,
             remote: None,
+            color: None,
         }
     }
 
@@ -849,6 +887,7 @@ impl BridgeResponse {
             accessibility: None,
             power: Some(state),
             remote: None,
+            color: None,
         }
     }
 
@@ -877,6 +916,38 @@ impl BridgeResponse {
             accessibility: None,
             power: None,
             remote: Some(state),
+            color: None,
+        }
+    }
+
+    /// The `color-state` / `color-set` reply: one color state per
+    /// output (C17).
+    fn color_ok(op: &str, color: Vec<ColorStateJson>) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: None,
+            workspaces: None,
+            current: None,
+            pid: None,
+            animation: None,
+            summoned: None,
+            tablets: None,
+            accessibility: None,
+            power: None,
+            remote: None,
+            color: Some(color),
         }
     }
 }
@@ -1278,6 +1349,52 @@ impl BridgeServer {
 /// capture at once (`"refused: sensitive surface"`); the backend
 /// re-checks at capture time, so a surface that appears between the
 /// request and the render is still caught.
+/// One `ColorStateJson` per output, in output order (C17): the target
+/// the compositor converts surfaces to, plus whether the display can
+/// do HDR at all (from its EDID — an SDR display refuses `color-set`
+/// with `hdr: true`).
+fn color_states_json(state: &GenesisState) -> Vec<ColorStateJson> {
+    use crate::color::pipeline::EotfCode;
+    state
+        .outputs
+        .iter()
+        .map(|output| {
+            let name = output.name();
+            let color = state.color_states.get(&name);
+            let (primaries, eotf, peak, hdr) = match color {
+                Some(color) => (
+                    if color.primaries
+                        == crate::color::management::Chromaticities::from_named(
+                            crate::color::management::Primaries::Bt2020,
+                        )
+                    {
+                        "bt2020"
+                    } else {
+                        "srgb"
+                    },
+                    match color.eotf {
+                        EotfCode::Pq => "pq",
+                        EotfCode::Hlg => "hlg",
+                        EotfCode::Linear => "linear",
+                        EotfCode::Srgb => "srgb",
+                    },
+                    color.peak_luminance,
+                    color.hdr_signalled,
+                ),
+                None => ("srgb", "srgb", 100, false),
+            };
+            ColorStateJson {
+                name,
+                hdr,
+                hdr_capable: color.map(|c| c.hdr_caps.is_some()).unwrap_or(false),
+                primaries: primaries.to_string(),
+                eotf: eotf.to_string(),
+                peak_luminance: peak,
+            }
+        })
+        .collect()
+}
+
 fn handle_bridge_request(
     state: &mut GenesisState,
     line: &[u8],
@@ -1574,6 +1691,43 @@ fn handle_bridge_request(
                 state.display_mode.as_str(),
                 side,
                 Some(outputs),
+            ))
+        }
+        // C17: the color state query — one entry per output (the
+        // target the compositor converts surfaces to + HDR capability).
+        "color-state" => Some(BridgeResponse::color_ok(
+            "color-state",
+            color_states_json(state),
+        )),
+        // C17: set an output's HDR signalling (`{"v":1,"op":"color-set",
+        // "output":"SEVYN-2","hdr":true}`). Refused when the output is
+        // unknown, when `hdr` is missing, and when `hdr: true` is asked
+        // of a display whose EDID reports no HDR capability. The state
+        // change is picked up by the DRM render path, which re-applies
+        // the connector color state on its next frame (see
+        // `drm.rs::apply_pending_color_states`); the shader target
+        // follows immediately via `color_states`.
+        "color-set" => {
+            let Some(output_name) = request.output.as_deref() else {
+                return Some(BridgeResponse::err("color-set", "malformed request"));
+            };
+            let Some(hdr) = request.hdr else {
+                return Some(BridgeResponse::err("color-set", "malformed request"));
+            };
+            let Some(color) = state.color_states.get_mut(output_name) else {
+                return Some(BridgeResponse::err("color-set", "unknown output"));
+            };
+            if hdr && color.hdr_caps.is_none() {
+                return Some(BridgeResponse::err(
+                    "color-set",
+                    "output is not HDR-capable",
+                ));
+            }
+            color.set_hdr_signalled(hdr);
+            state.needs_redraw = true;
+            Some(BridgeResponse::color_ok(
+                "color-set",
+                color_states_json(state),
             ))
         }
         // Supervisor unlock (A3, see `session_lock.rs`): recover a

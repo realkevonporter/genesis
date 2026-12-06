@@ -91,6 +91,7 @@ use wayland_protocols::ext::{
         ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
     },
 };
+use wayland_protocols::wp::color_management::v1::server::wp_image_description_info_v1::WpImageDescriptionInfoV1;
 use wayland_protocols_wlr::{
     foreign_toplevel::v1::server::{
         zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
@@ -114,6 +115,14 @@ use wayland_protocols_wlr::{
 
 use crate::{
     adoption::Adoption,
+    color::{
+        management::{
+            ColorManagementHandler, ColorManagementState, Feature, ImageDescription, Primaries,
+            PrimariesOption, RenderIntent, TransferFunction,
+        },
+        pipeline::OutputColorState,
+        representation::{ColorRepresentationHandler, ColorRepresentationState},
+    },
     cursor::{build_default_cursor_buffer, effective_shape, CursorTheme},
     diag,
     display::{DisplayMode, DisplaySide, OutputDisplay, OutputRuntime, RememberedDisplay},
@@ -274,6 +283,26 @@ pub struct GenesisState {
     /// startup; retained so the global stays advertised.
     #[allow(dead_code)]
     pub tablet_manager_state: TabletManagerState,
+    /// Color management + representation (Phase C17 — see `color/`):
+    /// the `wp_color_manager_v1` + `wp_color_representation_manager_v1`
+    /// globals. Created at startup; retained so the globals stay advertised.
+    #[allow(dead_code)]
+    pub color_management_state: ColorManagementState,
+    #[allow(dead_code)]
+    pub color_representation_state: ColorRepresentationState,
+    /// Per-output color state (C17 — see `color/pipeline.rs`), keyed by
+    /// output name: the target every surface on that output is converted
+    /// to (primaries + EOTF + peak, from the EDID). Initialized to the SDR
+    /// default in `add_output`; the DRM claim path replaces it from the
+    /// connector's EDID. The render path reads it per frame.
+    pub color_states: HashMap<String, OutputColorState>,
+    /// Deferred `wp_image_description_info_v1` sends (C17): the
+    /// `schedule_image_description_info` handler queues here, and
+    /// `drain_client_events` sends them after the current dispatch
+    /// returns — the `done` event destroys the object, so sending it
+    /// inside the creating callback would corrupt wayland-backend's
+    /// bookkeeping (see `management.rs`).
+    pub pending_image_description_info: Vec<(WpImageDescriptionInfoV1, ImageDescription)>,
 
     // Phase C13: tablet state — the registered tablets + tools
     // (Smithay handles), the tool cursor images clients set (recorded,
@@ -427,6 +456,21 @@ pub struct GenesisState {
     /// Set when the rounded-corner program failed to compile: the
     /// compositor keeps rendering square and never retries.
     pub rounded_program_failed: bool,
+    /// The color-conversion texture program (C17, see `color/pipeline.rs`),
+    /// compiled lazily on the first GLES frame and shared by the nested and
+    /// DRM backends. `None` until compiled (or when compilation failed —
+    /// see `color_program_failed`); the Pixman fallback never uses it.
+    pub color_program: Option<GlesTexProgram>,
+    /// Set when the color program failed to compile: the compositor keeps
+    /// rendering unconverted and never retries.
+    pub color_program_failed: bool,
+    /// The rounded+color texture program (C17): the rounded-corner shader
+    /// with the color conversion injected, for HDR toplevels that keep both
+    /// their corners and their tone mapping. Same lazy-compile story as
+    /// `color_program`.
+    pub rounded_color_program: Option<GlesTexProgram>,
+    /// Set when the rounded+color program failed to compile.
+    pub rounded_color_program_failed: bool,
     /// The rasterized frame buffers (see `frame.rs`), one per framed
     /// window, keyed by registry id. Rebuilt only when the frame's
     /// key (size / color / active / hover / pressed / scale) changes;
@@ -714,6 +758,10 @@ impl GenesisState {
                 location,
             ),
         );
+        // C17: the output starts in SDR mode; the DRM claim path replaces
+        // this from the connector's EDID.
+        self.color_states
+            .insert(output.name(), OutputColorState::default());
         self.outputs.push(output);
     }
 
@@ -776,6 +824,7 @@ impl GenesisState {
         // dead output.
         let removed_name = removed.name();
         self.output_runtime.remove(&removed_name);
+        self.color_states.remove(&removed_name);
         crate::output_management::OutputManagementState::head_removed(self, &removed_name);
         if let Some(removed_geo) = removed_geo {
             self.migrate_windows_from_output(removed_geo);
@@ -1082,6 +1131,71 @@ impl GenesisState {
         // Phase C13: the tablet-manager global
         // (`zwp_tablet_manager_v2`).
         let tablet_manager_state = TabletManagerState::new::<Self>(&dh);
+        // Phase C17: the color-management + color-representation globals
+        // (`wp_color_manager_v1` v3 + `wp_color_representation_manager_v1`).
+        // v1 advertises the parametric transfer functions the shader can
+        // convert (PQ + BT.2020 are the HDR pair) and the parametric
+        // features; ICC-file descriptions are rejected with
+        // `unsupported_feature` (see `management.rs`). Every client may
+        // bind them — the color clients are same-uid platform processes,
+        // like every other client here; the filter is the open one, not a
+        // restriction.
+        let color_management_state = ColorManagementState::new::<Self, _>(
+            &dh,
+            [
+                TransferFunction::Srgb,
+                TransferFunction::ExtSrgb,
+                TransferFunction::ExtLinear,
+                TransferFunction::St2084Pq,
+                TransferFunction::Hlg,
+                TransferFunction::Bt1886,
+                TransferFunction::Gamma22,
+                TransferFunction::Gamma28,
+                TransferFunction::St240,
+                TransferFunction::CompoundPower24,
+            ],
+            [
+                Primaries::Srgb,
+                Primaries::PalM,
+                Primaries::Pal,
+                Primaries::Ntsc,
+                Primaries::GenericFilm,
+                Primaries::Bt2020,
+                Primaries::Cie1931Xyz,
+                Primaries::DciP3,
+                Primaries::DisplayP3,
+                Primaries::AdobeRgb,
+            ],
+            [
+                Feature::Parametric,
+                Feature::SetPrimaries,
+                Feature::SetTfPower,
+                Feature::SetLuminances,
+                Feature::SetMasteringDisplayPrimaries,
+                Feature::ExtendedTargetVolume,
+                Feature::WindowsScrgb,
+                Feature::WindowsBt2100,
+            ],
+            [
+                RenderIntent::Perceptual,
+                RenderIntent::Relative,
+                RenderIntent::Saturation,
+                RenderIntent::Absolute,
+                RenderIntent::RelativeBpc,
+                RenderIntent::AbsoluteNoAdaptation,
+            ],
+            |_| true,
+        );
+        // H.273 coefficients (identity, BT.709, FCC, BT.601, SMPTE 240,
+        // BT.2020, BT.2020 constant-luminance, ICtCp) and chroma locations
+        // (type 0–5). The values are recorded per surface (see
+        // `representation.rs`); the v1 shader does not consume them — the
+        // dmabuf import path owns the YCbCr→RGB conversion.
+        let color_representation_state = ColorRepresentationState::new::<Self>(
+            &dh,
+            [1, 2, 3, 4, 5, 6, 7, 8].into_iter(),
+            [1, 2, 3, 4, 5, 6].into_iter(),
+        );
         // Clipboard: the `wl_data_device_manager` global (see
         // `clipboard.rs`). Data-control (`zwlr_`/`ext-`) is
         // deliberately not advertised: no clipboard-manager client
@@ -1197,6 +1311,15 @@ impl GenesisState {
             ),
         );
 
+        // C17: the primary starts in SDR mode, like every output
+        // `add_output` registers; the DRM claim path replaces it
+        // from the connector's EDID.
+        let mut color_states = HashMap::new();
+        color_states.insert(
+            output.name(),
+            crate::color::pipeline::OutputColorState::default(),
+        );
+
         Self {
             dh: dh.clone(),
             compositor_state,
@@ -1226,6 +1349,10 @@ impl GenesisState {
             virtual_keyboard_state,
             ime: ImeState::default(),
             tablet_manager_state,
+            color_management_state,
+            color_representation_state,
+            color_states,
+            pending_image_description_info: Vec::new(),
             tablet: TabletState::default(),
             accessibility: crate::accessibility::AccessibilityState::default(),
             virtual_pointer_state,
@@ -1258,6 +1385,10 @@ impl GenesisState {
             default_cursor,
             rounded_program: None,
             rounded_program_failed: false,
+            color_program: None,
+            color_program_failed: false,
+            rounded_color_program: None,
+            rounded_color_program_failed: false,
             frame_buffers: HashMap::new(),
             shadow_buffers: HashMap::new(),
             frame_button_pressed: None,
@@ -1339,6 +1470,12 @@ impl GenesisState {
                     );
                 }
             }
+        }
+        // C17: send the deferred image-description infos (queued by
+        // `schedule_image_description_info` during dispatch) now that the
+        // dispatch has returned.
+        for (info, desc) in std::mem::take(&mut self.pending_image_description_info) {
+            crate::color::management::send_image_description_info(&info, &desc);
         }
     }
 
@@ -1909,6 +2046,75 @@ impl DmabufHandler for GenesisState {
     }
 }
 
+impl ColorManagementHandler for GenesisState {
+    fn color_management_state(&mut self) -> &mut ColorManagementState {
+        &mut self.color_management_state
+    }
+
+    fn image_description_changed(&mut self, _surface: &WlSurface) {
+        // The surface's committed description changed: the next frame's
+        // element collection re-decides the transform, and the output's
+        // HDR signalling is re-evaluated. Mark the frame dirty.
+        self.needs_redraw = true;
+    }
+
+    fn description_for_output(&mut self, output: &smithay::output::Output) -> ImageDescription {
+        // The output's signalled description: PQ/BT.2020 while HDR is
+        // signalled, sRGB otherwise.
+        match self.color_states.get(&output.name()) {
+            Some(state) if state.hdr_signalled => ImageDescription {
+                transfer: TransferFunction::St2084Pq,
+                primaries: PrimariesOption {
+                    named: Some(Primaries::Bt2020),
+                    values: None,
+                },
+                max_cll: None,
+                max_fall: None,
+                mastering_luminance: None,
+                mastering_primaries: None,
+                luminances: Some((0, u32::from(state.peak_luminance), 100)),
+                windows_scrgb: false,
+                windows_bt2100: false,
+            },
+            _ => ImageDescription::SRGB,
+        }
+    }
+
+    fn preferred_description_for_surface(&mut self, surface: &WlSurface) -> ImageDescription {
+        // The description of the output the surface is on: find its window
+        // in the space; a surface that is not a toplevel (layer, popup)
+        // falls back to the primary output's description.
+        let output = self
+            .space
+            .elements()
+            .find(|window| {
+                window
+                    .toplevel()
+                    .is_some_and(|toplevel| toplevel.wl_surface() == surface)
+            })
+            .map(|window| self.output_for_window(window))
+            .unwrap_or_else(|| self.output.clone());
+        self.description_for_output(&output)
+    }
+
+    fn schedule_image_description_info(
+        &mut self,
+        info: WpImageDescriptionInfoV1,
+        desc: ImageDescription,
+    ) {
+        // Queued, not sent: `done` destroys the object, and sending it
+        // inside the creating callback would corrupt wayland-backend's
+        // bookkeeping. `drain_client_events` sends it after the dispatch.
+        self.pending_image_description_info.push((info, desc));
+    }
+}
+
+impl ColorRepresentationHandler for GenesisState {
+    fn color_representation_state(&mut self) -> &mut ColorRepresentationState {
+        &mut self.color_representation_state
+    }
+}
+
 delegate_dmabuf!(GenesisState);
 delegate_tablet_manager!(GenesisState);
 
@@ -2349,6 +2555,13 @@ delegate_xdg_activation!(GenesisState);
 delegate_idle_inhibit!(GenesisState);
 delegate_idle_notify!(GenesisState);
 delegate_cursor_shape!(GenesisState);
+
+// Phase C17: the color protocols dispatch through the vendored `Dispatch2`
+// bridge (see `color/dispatch2.rs`) — the forwarding `Dispatch` /
+// `GlobalDispatch` impls live in `color/delegates.rs`. The blanket
+// `delegate_dispatch2!` macro is NOT used: its blanket impl conflicts
+// with Genesis's per-interface `delegate_*` impls (E0119) — unlike the
+// fork's anvil, which dispatches everything through `Dispatch2`.
 
 #[cfg(test)]
 mod tests {

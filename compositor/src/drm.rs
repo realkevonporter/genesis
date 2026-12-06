@@ -205,6 +205,14 @@ use smithay::{
 };
 
 use crate::{
+    color::{
+        drm_color::ConnectorColorState,
+        pipeline::{
+            apply_connector_color_state, color_element_for, compile_color_program,
+            compile_rounded_color_program, ensure_color_programs, query_connector_color_caps,
+            reevaluate_hdr_signalling, transform_for_surface, ConnectorColorCaps, OutputColorState,
+        },
+    },
     diag,
     display::{dedup_modes, DisplayMode, DisplaySide, ModeInfo, OutputDisplay},
     input as input_mod, marker, output as output_mod,
@@ -215,7 +223,10 @@ use crate::{
         send_presentation_feedback, splice_adopted, wrap_animated_elements, DrmGlesRenderElements,
         DrmRenderElements, RelocateLayer,
     },
-    rounded::{ensure_rounded_program, roundable_windows, rounded_element_for},
+    rounded::{
+        ensure_rounded_program, roundable_windows, rounded_color_element_for, rounded_element_for,
+        toplevel_surface_map,
+    },
     runtime_bridge::BridgeServer,
     server::{ClientEvent, ClientState, GenesisState},
 };
@@ -391,6 +402,18 @@ struct DrmDeviceState {
     /// Whether this device's rounded-corner program failed to
     /// compile: the device renders square and never retries.
     rounded_program_failed: bool,
+    /// The color-conversion program compiled on this device's renderer
+    /// (C17 — same per-renderer rule as the rounded program). `None`
+    /// on the primary device: its program lives in
+    /// `GenesisState.color_program`.
+    color_program: Option<GlesTexProgram>,
+    /// The combined rounded+color program on this device's renderer
+    /// (C17). `None` on the primary device: its program lives in
+    /// `GenesisState.rounded_color_program`.
+    rounded_color_program: Option<GlesTexProgram>,
+    /// Whether this device's color programs failed to compile: the
+    /// device renders unconverted and never retries.
+    color_program_failed: bool,
     /// Outputs claimed on this device, primary first within the device.
     outputs: Vec<DrmOutput>,
     /// The DRM notifier for this device, until its calloop source is
@@ -491,6 +514,15 @@ pub struct DrmOutput {
     compositor: GenesisDrmCompositor,
     /// Whether DPMS currently has the panel on.
     dpms_on: bool,
+    /// The connector's color capabilities, queried once at claim (C17):
+    /// Colorspace enum, HDR metadata handle, max-bpc range, and the
+    /// parsed EDID. `None` fields mean "leave that aspect alone".
+    color_caps: ConnectorColorCaps,
+    /// The connector color state last applied to this output (C17):
+    /// the render path re-applies when `color_states` moves (the
+    /// `color-set` bridge op), so the connector property tracks the
+    /// shader target.
+    applied_color_state: Option<ConnectorColorState>,
 }
 
 impl DrmOutput {
@@ -1046,6 +1078,11 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
         crate::screencopy::fail_pending_screencopy(state);
         return Ok(false);
     };
+    // C17: re-evaluate HDR signalling for the round (a description
+    // change, map/unmap, or destroy is picked up on the next frame),
+    // then apply any color state that moved since the last frame.
+    reevaluate_hdr_signalling(state);
+    apply_pending_color_states(state, &primary_device.device, &mut primary_device.outputs);
     let Some((primary_output, extra_outputs)) = primary_device.outputs.split_first_mut() else {
         crate::capture::fail_pending_capture(state, "no output");
         crate::screencopy::fail_pending_screencopy(state);
@@ -1079,6 +1116,11 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
             // the first frame (lazy — the renderer is created above).
             ensure_rounded_program(state, &mut renderer);
             let program = state.rounded_program.clone();
+            // C17: compile the color programs on the first frame too
+            // (same lazy rule — the renderer is created above).
+            ensure_color_programs(state, &mut renderer);
+            let color_program = state.color_program.clone();
+            let rounded_color_program = state.rounded_color_program.clone();
             // The frame and the capture collect independently, as
             // before: a frame collect failure propagates as the render
             // error, while a capture collect failure becomes the
@@ -1103,6 +1145,8 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                         state,
                         &mut renderer,
                         program.as_ref(),
+                        color_program.as_ref(),
+                        rounded_color_program.as_ref(),
                         &wl,
                         true,
                     ) {
@@ -1144,6 +1188,8 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     state,
                     &mut renderer,
                     program.as_ref(),
+                    color_program.as_ref(),
+                    rounded_color_program.as_ref(),
                     &primary_wl,
                     true,
                 ) {
@@ -1181,6 +1227,8 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     state,
                     &mut renderer,
                     program.as_ref(),
+                    color_program.as_ref(),
+                    rounded_color_program.as_ref(),
                     &primary_wl,
                     true,
                 ) {
@@ -1203,7 +1251,15 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                 state,
                 &mut renderer,
                 |state, renderer, output| {
-                    collect_drm_elements_gles(state, renderer, program.as_ref(), output, false)
+                    collect_drm_elements_gles(
+                        state,
+                        renderer,
+                        program.as_ref(),
+                        color_program.as_ref(),
+                        rounded_color_program.as_ref(),
+                        output,
+                        false,
+                    )
                 },
             );
             state.drm_renderer = Some(DrmRenderer::Gles(renderer));
@@ -1387,6 +1443,45 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
     Ok(presented_any)
 }
 
+/// Re-apply any output color state that moved since the last apply
+/// (C17): the `color-set` bridge op changes `state.color_states`, and
+/// the connector property must track the shader target or the display
+/// shows the wrong mode (PQ pixels on an SDR-signalled panel, or the
+/// reverse). A no-op when nothing moved. Some drivers treat a
+/// `Colorspace` change as a full modeset — the set is best-effort here
+/// and any failure is logged, never fatal (see
+/// `apply_connector_color_state`).
+fn apply_pending_color_states(state: &GenesisState, device: &DrmDevice, outputs: &mut [DrmOutput]) {
+    for output in outputs.iter_mut() {
+        let Some(want) = state
+            .color_states
+            .get(&output.output.name())
+            .map(OutputColorState::connector_state)
+        else {
+            continue;
+        };
+        if output.applied_color_state == Some(want) {
+            continue;
+        }
+        match apply_connector_color_state(device, output.connector, &output.color_caps, &want) {
+            Ok(_) => {
+                output.applied_color_state = Some(want);
+                marker!(
+                    "COLOR applied connector state for {} (hdr={})",
+                    output.output.name(),
+                    want.hdr_metadata.is_some()
+                );
+            }
+            Err(err) => {
+                diag!(
+                    "COLOR: cannot apply connector color state for {}: {err}",
+                    output.output.name()
+                );
+            }
+        }
+    }
+}
+
 /// Render the primary's scene on every output of one secondary
 /// device through that device's GLES renderer; returns whether any
 /// output presented a frame. The scene is collected once (for the
@@ -1401,6 +1496,8 @@ fn render_device_gles(
     device: &mut DrmDeviceState,
     renderer: &mut GlesRenderer,
 ) -> bool {
+    // C17: apply any color state that moved since the last frame.
+    apply_pending_color_states(state, &device.device, &mut device.outputs);
     if device.rounded_program.is_none() && !device.rounded_program_failed {
         match crate::rounded::compile_rounded_program(renderer) {
             Some(program) => device.rounded_program = Some(program),
@@ -1408,6 +1505,22 @@ fn render_device_gles(
         }
     }
     let program = device.rounded_program.clone();
+    // C17: per-device color programs (same lazy rule as the rounded
+    // program — a GL program lives in its renderer's context).
+    if device.color_program.is_none() && !device.color_program_failed {
+        match compile_color_program(renderer) {
+            Some(program) => device.color_program = Some(program),
+            None => device.color_program_failed = true,
+        }
+    }
+    if device.rounded_color_program.is_none() && !device.color_program_failed {
+        match compile_rounded_color_program(renderer) {
+            Some(program) => device.rounded_color_program = Some(program),
+            None => device.color_program_failed = true,
+        }
+    }
+    let color_program = device.color_program.clone();
+    let rounded_color_program = device.rounded_color_program.clone();
     if state.display_mode.is_extend() {
         let mut presented = false;
         for output in device.outputs.iter_mut() {
@@ -1417,7 +1530,15 @@ fn render_device_gles(
             if !state.output_enabled(&wl) {
                 continue;
             }
-            match collect_drm_elements_gles(state, renderer, program.as_ref(), &wl, true) {
+            match collect_drm_elements_gles(
+                state,
+                renderer,
+                program.as_ref(),
+                color_program.as_ref(),
+                rounded_color_program.as_ref(),
+                &wl,
+                true,
+            ) {
                 Ok(elements) => match render_with(&mut output.compositor, renderer, &elements) {
                     Ok(true) => presented = true,
                     Ok(false) => {}
@@ -1436,17 +1557,24 @@ fn render_device_gles(
         return presented;
     }
     let primary_wl = state.output.clone();
-    let elements =
-        match collect_drm_elements_gles(state, renderer, program.as_ref(), &primary_wl, true) {
-            Ok(elements) => elements,
-            Err(err) => {
-                diag!(
-                    "cannot collect scene for DRM device {}: {err}",
-                    device.dev_id
-                );
-                return false;
-            }
-        };
+    let elements = match collect_drm_elements_gles(
+        state,
+        renderer,
+        program.as_ref(),
+        color_program.as_ref(),
+        rounded_color_program.as_ref(),
+        &primary_wl,
+        true,
+    ) {
+        Ok(elements) => elements,
+        Err(err) => {
+            diag!(
+                "cannot collect scene for DRM device {}: {err}",
+                device.dev_id
+            );
+            return false;
+        }
+    };
     let mut presented = false;
     for output in device.outputs.iter_mut() {
         // Phase C2: a disabled output is powered off — nothing is
@@ -1777,6 +1905,8 @@ fn collect_drm_elements_gles(
     state: &mut GenesisState,
     renderer: &mut GlesRenderer,
     rounded_program: Option<&GlesTexProgram>,
+    color_program: Option<&GlesTexProgram>,
+    rounded_color_program: Option<&GlesTexProgram>,
     output: &smithay::output::Output,
     magnify: bool,
 ) -> Result<Vec<DrmGlesRenderElements>, Box<dyn std::error::Error>> {
@@ -1805,6 +1935,82 @@ fn collect_drm_elements_gles(
                         return element;
                     };
                     DrmGlesRenderElements::Rounded(rounded)
+                })
+                .collect();
+        }
+    }
+    // C17: swap color-converting surfaces in, after the rounding
+    // swap (a roundable+HDR window's Rounded element is rebuilt
+    // through the combined rounded+color program). Only toplevel
+    // roots convert: layer surfaces are Shell UI (sRGB, no
+    // description) and adopted (Cropped) elements cannot be rebuilt
+    // — their crop rect is private to `CropRenderElement` — so
+    // Chromium HDR is a follow-up, not this piece.
+    if let Some(color_program) = color_program {
+        if let Some(output_state) = state.color_states.get(&output.name()).cloned() {
+            let surfaces = toplevel_surface_map(state);
+            let scale = Scale::from(state.output_scale_for(output));
+            elements = elements
+                .into_iter()
+                .map(|element| match &element {
+                    DrmGlesRenderElements::Wrapped(wrapped) => {
+                        let Some(surface) = surfaces.get(wrapped.id()) else {
+                            return element;
+                        };
+                        let Some(color) = color_element_for(
+                            renderer,
+                            color_program,
+                            surface,
+                            &output_state,
+                            wrapped.location(scale),
+                            wrapped.alpha(),
+                            wrapped.kind(),
+                        ) else {
+                            return element;
+                        };
+                        DrmGlesRenderElements::ColorSurface(color)
+                    }
+                    DrmGlesRenderElements::Surface(surface_element) => {
+                        let Some(surface) = surfaces.get(surface_element.id()) else {
+                            return element;
+                        };
+                        let Some(color) = color_element_for(
+                            renderer,
+                            color_program,
+                            surface,
+                            &output_state,
+                            surface_element.location(scale),
+                            surface_element.alpha(),
+                            surface_element.kind(),
+                        ) else {
+                            return element;
+                        };
+                        DrmGlesRenderElements::ColorSurface(color)
+                    }
+                    DrmGlesRenderElements::Rounded(rounded) => {
+                        let Some(surface) = surfaces.get(rounded.id()) else {
+                            return element;
+                        };
+                        let Some(combined) = rounded_color_program else {
+                            return element;
+                        };
+                        let Some(transform) = transform_for_surface(surface, &output_state) else {
+                            return element;
+                        };
+                        let Some(color) = rounded_color_element_for(
+                            renderer,
+                            combined,
+                            surface,
+                            rounded.location(scale),
+                            rounded.alpha(),
+                            rounded.kind(),
+                            transform,
+                        ) else {
+                            return element;
+                        };
+                        DrmGlesRenderElements::Rounded(color)
+                    }
+                    _ => element,
                 })
                 .collect();
         }
@@ -1855,7 +2061,17 @@ fn collect_drm_elements_gles(
             elements,
             output,
             scale,
-            |state| collect_drm_elements_gles(state, renderer, rounded_program, output, false),
+            |state| {
+                collect_drm_elements_gles(
+                    state,
+                    renderer,
+                    rounded_program,
+                    color_program,
+                    rounded_color_program,
+                    output,
+                    false,
+                )
+            },
         );
     }
     Ok(elements)
@@ -2352,6 +2568,41 @@ impl DrmDeviceState {
         // the mode list (above) both exist, so the head's modes
         // are the full reported list.
         crate::output_management::OutputManagementState::head_added(state, dh, name);
+        // C17: query the connector's color capabilities (Colorspace
+        // enum, HDR metadata handle, max-bpc range, EDID) and derive
+        // the output's color state from its EDID — an HDR-capable
+        // display starts HDR-signalled, an SDR one starts SDR (see
+        // `OutputColorState::from_edid`). The connector state is
+        // applied now, before the first modeset.
+        let color_caps = query_connector_color_caps(&self.device, pick.connector);
+        if let Some(edid) = &color_caps.edid {
+            let output_state = OutputColorState::from_edid(edid);
+            // The output starts SDR; HDR is signalled later, once HDR
+            // content is present (see `reevaluate_hdr_signalling`).
+            if output_state.hdr_caps.is_some() {
+                marker!(
+                    "COLOR HDR-capable output {}: EDID reports HDR ({}), starts SDR",
+                    name,
+                    edid.manufacturer
+                );
+            }
+            state.color_states.insert(name.to_string(), output_state);
+        }
+        let connector_state = state
+            .color_states
+            .get(name)
+            .map(OutputColorState::connector_state);
+        if let Some(connector_state) = connector_state {
+            match apply_connector_color_state(
+                &self.device,
+                pick.connector,
+                &color_caps,
+                &connector_state,
+            ) {
+                Ok(_) => {}
+                Err(err) => diag!("COLOR: cannot apply connector color state for {name}: {err}"),
+            }
+        }
         Ok(DrmOutput {
             connector: pick.connector,
             crtc: pick.crtc,
@@ -2361,6 +2612,8 @@ impl DrmDeviceState {
             output: wl_output,
             compositor,
             dpms_on: true,
+            color_caps,
+            applied_color_state: connector_state,
         })
     }
 }
@@ -2660,6 +2913,9 @@ fn claim_new_device(
         renderer: Some(renderer),
         rounded_program: None,
         rounded_program_failed: false,
+        color_program: None,
+        rounded_color_program: None,
+        color_program_failed: false,
         outputs: Vec::new(),
         notifier: Some(notifier),
         notifier_token: None,
@@ -3404,6 +3660,9 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
             renderer: None,
             rounded_program: None,
             rounded_program_failed: false,
+            color_program: None,
+            rounded_color_program: None,
+            color_program_failed: false,
             outputs: Vec::new(),
             notifier: Some(notifier),
             notifier_token: None,
@@ -3445,6 +3704,41 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
             // into the primary plane via GL (see `render_with`).
             marker!("CURSOR PLANE mode=gl");
             state.drm_renderer = Some(renderer);
+            // C17: the primary output's color caps + EDID (the same
+            // query `claim_output` runs for later outputs). The output
+            // name is `state.output`'s name (SEVYN-1 at startup).
+            let primary_name = state.output.name();
+            let primary_color_caps =
+                query_connector_color_caps(&device_state.device, primary_connector);
+            if let Some(edid) = &primary_color_caps.edid {
+                let output_state = OutputColorState::from_edid(edid);
+                // The output starts SDR; HDR is signalled later, once
+                // HDR content is present (see `reevaluate_hdr_signalling`).
+                if output_state.hdr_caps.is_some() {
+                    marker!(
+                        "COLOR HDR-capable output {}: EDID reports HDR ({}), starts SDR",
+                        primary_name,
+                        edid.manufacturer
+                    );
+                }
+                state
+                    .color_states
+                    .insert(primary_name.clone(), output_state);
+            }
+            if let Some(connector_state) = state
+                .color_states
+                .get(&primary_name)
+                .map(OutputColorState::connector_state)
+            {
+                if let Err(err) = apply_connector_color_state(
+                    &device_state.device,
+                    primary_connector,
+                    &primary_color_caps,
+                    &connector_state,
+                ) {
+                    diag!("COLOR: cannot apply connector color state for {primary_name}: {err}");
+                }
+            }
             device_state.outputs.push(DrmOutput {
                 connector: primary_connector,
                 crtc: primary_crtc,
@@ -3457,6 +3751,11 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                 output: state.output.clone(),
                 compositor,
                 dpms_on: true,
+                color_caps: primary_color_caps,
+                applied_color_state: state
+                    .color_states
+                    .get(&primary_name)
+                    .map(OutputColorState::connector_state),
             });
             // Additional connectors on the primary device.
             for pick in picks.iter().skip(1) {

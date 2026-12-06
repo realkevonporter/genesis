@@ -57,7 +57,7 @@ use smithay::{
     wayland::compositor::with_states,
 };
 
-use crate::{diag, marker, server::GenesisState};
+use crate::{color::pipeline::ColorTransform, diag, marker, server::GenesisState};
 
 /// Corner radius in logical pixels (manifest §3: 10).
 pub const CORNER_RADIUS_LOGICAL: f32 = 10.0;
@@ -178,6 +178,24 @@ pub fn ensure_rounded_program(state: &mut GenesisState, renderer: &mut GlesRende
     }
 }
 
+/// id → root surface for every toplevel window (C17): the color swap's
+/// lookup — the same shape as `roundable_windows`, but all windows, not
+/// just roundable ones. Layer surfaces and subsurfaces are not in it, so
+/// they keep their plain draw.
+pub fn toplevel_surface_map(state: &GenesisState) -> HashMap<Id, WlSurface> {
+    state
+        .registry
+        .records()
+        .iter()
+        .map(|record| {
+            (
+                Id::from_wayland_resource(record.wl_surface()),
+                record.wl_surface().clone(),
+            )
+        })
+        .collect()
+}
+
 /// The toplevel root surfaces that get rounded this frame: id → surface,
 /// for every registry record whose pending state is not fullscreen
 /// (normal and maximized both round — see `is_roundable`). The pending state is what the compositor
@@ -240,6 +258,39 @@ pub fn rounded_element_for(
     }
 }
 
+/// Build the rounded element for one toplevel root surface WITH a
+/// color transform (C17): the combined rounded+color program draws the
+/// window's corners and its color conversion in one pass. `None` when
+/// the surface has no buffer yet, is a solid color, or the import
+/// fails — the caller then keeps the plain element and retries next
+/// frame.
+pub fn rounded_color_element_for(
+    renderer: &mut GlesRenderer,
+    program: &GlesTexProgram,
+    surface: &WlSurface,
+    location: Point<i32, Physical>,
+    alpha: f32,
+    kind: Kind,
+    transform: ColorTransform,
+) -> Option<RoundedCornersElement> {
+    let inner = with_states(surface, |states| {
+        WaylandSurfaceRenderElement::from_surface(
+            renderer,
+            surface,
+            states,
+            location.to_f64(),
+            alpha,
+            kind,
+        )
+    });
+    match inner {
+        Ok(Some(element)) => {
+            RoundedCornersElement::from_root_element_with_color(element, program.clone(), transform)
+        }
+        _ => None,
+    }
+}
+
 /// A toplevel window's root surface, drawn with the rounded-corner
 /// shader. GLES-only: the Pixman path never constructs one.
 pub struct RoundedCornersElement {
@@ -249,6 +300,12 @@ pub struct RoundedCornersElement {
     size: Size<i32, Buffer>,
     /// Corner radius in buffer pixels (the `u_radius` uniform).
     radius: f32,
+    /// The color transform for a roundable window whose description
+    /// differs from the output's target (C17): `None` for the plain
+    /// rounded draw. When `Some`, `program` is the COMBINED
+    /// rounded+color program (see `color::pipeline::rounded_color_frag`)
+    /// and the transform's uniforms ride along with `u_size`/`u_radius`.
+    color: Option<ColorTransform>,
 }
 
 impl RoundedCornersElement {
@@ -273,8 +330,23 @@ impl RoundedCornersElement {
             size: tex_size,
             radius: corner_radius_buffer_px(scale),
             program,
+            color: None,
             inner,
         })
+    }
+
+    /// Wrap a freshly built root element with a color transform, drawn
+    /// through the COMBINED rounded+color program. `None` when the
+    /// element has no texture (solid color — the plain draw is already
+    /// correct).
+    pub fn from_root_element_with_color(
+        inner: WaylandSurfaceRenderElement<GlesRenderer>,
+        program: GlesTexProgram,
+        transform: ColorTransform,
+    ) -> Option<Self> {
+        let mut element = Self::from_root_element(inner, program)?;
+        element.color = Some(transform);
+        Some(element)
     }
 }
 
@@ -344,10 +416,13 @@ impl RenderElement<GlesRenderer> for RoundedCornersElement {
         let WaylandSurfaceTexture::Texture(texture) = self.inner.texture() else {
             return self.inner.draw(frame, src, dst, damage, opaque_regions);
         };
-        let uniforms = [
+        let mut uniforms = vec![
             Uniform::new("u_size", [self.size.w as f32, self.size.h as f32]),
             Uniform::new("u_radius", self.radius),
         ];
+        if let Some(transform) = &self.color {
+            uniforms.extend(transform.uniforms());
+        }
         frame.render_texture_from_to(
             texture,
             src,

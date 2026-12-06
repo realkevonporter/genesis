@@ -570,8 +570,11 @@ dependencies = [
  "serde",
  "serde_json",
  "smithay",
+ "wayland-backend",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "wayland-scanner",
+ "wayland-server",
 ]
 
 [[package]]
