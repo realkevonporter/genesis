@@ -52,6 +52,7 @@ use std::{
 use smithay::{
     backend::{
         renderer::{
+            damage::OutputDamageTracker,
             element::Element,
             gles::{GlesRenderer, GlesTexture},
             utils::draw_render_elements,
@@ -463,8 +464,7 @@ fn render(
     backend: &mut WinitGraphicsBackend<GlesRenderer>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let size = backend.window_size();
-    let damage = Rectangle::from_size(size);
-    let frame_result = render_frame(state, backend, size, damage);
+    let frame_result = render_frame(state, backend, size);
     if let Some(request) = state.capture_request.take() {
         run_capture(state, backend, request);
     }
@@ -482,12 +482,26 @@ fn render(
     frame_result
 }
 
+/// Render one nested frame, damage-tracked (C18): the output
+/// damage tracker (kept on the state across frames) computes the
+/// damaged rects from the buffer age and the scene, the frame
+/// renders only those rects, and only those rects are submitted.
+/// An unchanged scene reports no damage — the frame is skipped
+/// entirely (no submit, no frame callbacks, `DAMAGE SKIP`), so a
+/// still desktop costs the parent compositor nothing. A tracker
+/// error (the output has no mode yet) falls back to full-window
+/// damage, never to a skipped frame.
 fn render_frame(
     state: &mut GenesisState,
     backend: &mut WinitGraphicsBackend<GlesRenderer>,
     size: Size<i32, Physical>,
-    damage: Rectangle<i32, Physical>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // The buffer age is read before the bind: the EGL surface
+    // persists across binds, so the age is meaningful from the
+    // second frame on; the first frame reads None and takes 0
+    // (full damage — the tracker has no history yet).
+    let age = backend.buffer_age().unwrap_or(0);
+    let damage: Option<Vec<Rectangle<i32, Physical>>>;
     {
         // The framebuffer borrows the backend (its `Drop` runs the GL
         // teardown), so the whole render must finish — and the borrow
@@ -503,10 +517,47 @@ fn render_frame(
         reevaluate_hdr_signalling(state);
         let (elements, popups) = collect_nested_elements(state, renderer, true)?;
 
+        // Front-to-back for the damage tracker: the popups first
+        // (they draw on top in the second `draw_render_elements`
+        // call), then the space elements. One combined list also
+        // draws identically in a single call (the draw reverses
+        // the list, so the popups land on top).
+        let mut combined: Vec<NestedRenderElements> = popups;
+        combined.extend(elements);
+
+        // The tracker is created lazily from the output on the
+        // first frame and kept across frames on the state.
+        let output = state.output.clone();
+        let tracker = state
+            .nested_damage_tracker
+            .get_or_insert_with(|| OutputDamageTracker::from_output(&output));
+        damage = match tracker.damage_output(age, &combined) {
+            Ok((Some(rects), _states)) => Some(rects.clone()),
+            Ok((None, _states)) => None,
+            Err(_) => Some(vec![Rectangle::from_size(size)]),
+        };
+        let Some(damage) = damage.as_deref() else {
+            // Nothing changed: skip the frame entirely. The
+            // framebuffer drops without a submit; the backbuffer
+            // already matches the scene. The marker fires once —
+            // the parent compositor requests redraws at a high
+            // rate, so a marker per skip would flood the log.
+            static DAMAGE_SKIP_LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !DAMAGE_SKIP_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                marker!("DAMAGE SKIP");
+            }
+            state.needs_redraw = false;
+            return Ok(());
+        };
+        let rects: usize = damage.len();
+        let area: i32 = damage.iter().map(|rect| rect.size.w * rect.size.h).sum();
+        let window: i32 = size.w * size.h;
+        marker!("DAMAGE rects={rects} area={area} window={window}");
+
         let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
-        frame.clear(Color32F::new(0.05, 0.05, 0.08, 1.0), &[damage])?;
-        draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;
-        draw_render_elements(&mut frame, 1.0, &popups, &[damage])?;
+        frame.clear(Color32F::new(0.05, 0.05, 0.08, 1.0), damage)?;
+        draw_render_elements(&mut frame, 1.0, &combined, damage)?;
         let _ = frame.finish()?;
     }
 
@@ -514,7 +565,7 @@ fn render_frame(
     send_frames(state, time);
 
     // The parent compositor does the vsync for us.
-    backend.submit(Some(&[damage]))?;
+    backend.submit(damage.as_deref())?;
 
     // Presentation-time feedback for surfaces that asked for it (only
     // for a frame that was actually submitted).
@@ -786,14 +837,14 @@ pub fn run(
                 }
             }
         }
-        match state.poll_idle() {
-            Some(false) => {
-                diag!("idle: display would power off (nested mode: DPMS is a no-op)")
-            }
-            Some(true) => {
-                diag!("input: display wake (nested mode: DPMS is a no-op)")
-            }
-            None => {}
+        // C18: per-output DPMS transitions — input wakes only the
+        // output it happened on, idle powers only the outputs that
+        // have actually been idle off.
+        for (name, on) in state.poll_idle_outputs() {
+            diag!(
+                "idle: display {name} would power {} (nested mode: DPMS is a no-op)",
+                if on { "on" } else { "off" }
+            );
         }
 
         // Phase C2: a pending output-management / bridge display

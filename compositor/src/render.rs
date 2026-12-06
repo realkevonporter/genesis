@@ -39,6 +39,7 @@ use crate::{
     cursor::{resolve_themed_cursor, CURSOR_SIZE},
     frame::{FrameElement, ShadowElement},
     menu::MenuElement,
+    pixman_round::PixmanRoundedElement,
     rounded::RoundedCornersElement,
     server::GenesisState,
 };
@@ -59,9 +60,12 @@ use crate::{
 // here and in `drm.rs::render_with`.)
 //
 // This generic enum is the PIXMAN path's scene type (see
-// `drm.rs::collect_drm_elements`): a GLES-only rounded variant cannot
-// live in a generic enum, so the GLES path uses the concrete
-// `DrmGlesRenderElements` below and renders square here instead.
+// `drm.rs::collect_drm_elements`): the frame and shadow are
+// generic over the renderer since C18, so they live here too —
+// the Pixman fallback renders frames and shadows now. The
+// rounded-corner variant is still GLES-only (the Pixman path
+// rounds through the offscreen round-trip in `pixman_round.rs`,
+// which produces plain `Memory` elements, not a variant).
 smithay::backend::renderer::element::render_elements! {
     pub DrmRenderElements<R> where R: ImportAll + ImportMem + ImportMemWl + ImportDmaWl;
     Surface=WaylandSurfaceRenderElement<R>,
@@ -69,6 +73,20 @@ smithay::backend::renderer::element::render_elements! {
     Memory=MemoryRenderBufferRenderElement<R>,
     /// A surface element clipped to its adoption rect (Stage 4).
     Cropped=CropRenderElement<WaylandSurfaceRenderElement<R>>,
+    /// A toplevel window's frame (G2, C18 on Pixman): title bar,
+    /// 1px ring, rounded outer corners, button glyphs. Only framed
+    /// windows; see `frame::insert_frame_elements`.
+    Frame=FrameElement<R>,
+    /// A toplevel window's drop shadow (macOS look, C18 on Pixman):
+    /// the blurred rounded-rect halo under the frame. Only
+    /// normal-state framed windows; see `frame::insert_frame_elements`.
+    Shadow=ShadowElement<R>,
+    /// A toplevel window's root surface, rounded on the Pixman
+    /// path (C18): the offscreen round-trip in `pixman_round.rs`
+    /// — the masked memory element, reporting the source surface's
+    /// id so the frame insertion matches it. Only roundable
+    /// windows; see `drm.rs::collect_drm_elements`.
+    PixmanRounded=PixmanRoundedElement<R>,
     /// A surface element wrapped for an in-flight animation (C9):
     /// rescaled about the animated center, then relocated — see
     /// `wrap_animated_elements`.
@@ -77,6 +95,12 @@ smithay::backend::renderer::element::render_elements! {
     AnimWrapped=RelocateRenderElement<RescaleRenderElement<Wrap<WaylandSurfaceRenderElement<R>>>>,
     /// A clipped adopted element, animation-wrapped (C9).
     AnimCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<R>>>>,
+    /// A frame element, animation-wrapped (C9, C18 on Pixman).
+    AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement<R>>>,
+    /// A shadow element, animation-wrapped (C9, C18 on Pixman).
+    AnimShadow=RelocateRenderElement<RescaleRenderElement<ShadowElement<R>>>,
+    /// A Pixman-rounded root element, animation-wrapped (C9, C18).
+    AnimPixmanRounded=RelocateRenderElement<RescaleRenderElement<PixmanRoundedElement<R>>>,
     /// A layer surface, relocated to its arranged geometry (C12):
     /// Smithay 0.7.0's `Space::render_elements_for_output` places
     /// layer surfaces at their surface-tree origin, ignoring the
@@ -96,6 +120,12 @@ smithay::backend::renderer::element::render_elements! {
     MagCropCropped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<CropRenderElement<WaylandSurfaceRenderElement<R>>>>>,
     /// A layer surface, magnifier-wrapped and cropped (C14).
     MagCropLayer=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RelocateRenderElement<WaylandSurfaceRenderElement<R>>>>>,
+    /// A frame element, magnifier-wrapped and cropped (C14, C18 on Pixman).
+    MagCropFrame=CropRenderElement<RelocateRenderElement<RescaleRenderElement<FrameElement<R>>>>,
+    /// A shadow element, magnifier-wrapped and cropped (C14, C18 on Pixman).
+    MagCropShadow=CropRenderElement<RelocateRenderElement<RescaleRenderElement<ShadowElement<R>>>>,
+    /// A Pixman-rounded root element, magnifier-wrapped and cropped (C14, C18).
+    MagCropPixmanRounded=CropRenderElement<RelocateRenderElement<RescaleRenderElement<PixmanRoundedElement<R>>>>,
     /// A magnifier region border / divider (C14): a solid violet bar.
     MagBorder=SolidColorRenderElement,
 }
@@ -128,11 +158,11 @@ smithay::backend::renderer::element::render_elements! {
     /// A toplevel window's frame (G2): title bar, 1px ring, rounded
     /// outer corners, button glyphs. Only framed windows; see
     /// `frame::insert_frame_elements`.
-    Frame=FrameElement,
+    Frame=FrameElement<GlesRenderer>,
     /// A toplevel window's drop shadow (macOS look): the blurred
     /// rounded-rect halo under the frame. Only normal-state framed
     /// windows; see `frame::insert_frame_elements`.
-    Shadow=ShadowElement,
+    Shadow=ShadowElement<GlesRenderer>,
     /// The open menu (M2): the rasterized menu surface, above every
     /// scene element. At most one; see `menu::insert_menu_elements`.
     Menu=MenuElement,
@@ -166,9 +196,9 @@ smithay::backend::renderer::element::render_elements! {
     /// A clipped color-converted element, animation-wrapped (C9+C17).
     AnimColorCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<ColorElement>>>,
     /// A frame element, animation-wrapped (C9).
-    AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement>>,
+    AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement<GlesRenderer>>>,
     /// A shadow element, animation-wrapped (C9).
-    AnimShadow=RelocateRenderElement<RescaleRenderElement<ShadowElement>>,
+    AnimShadow=RelocateRenderElement<RescaleRenderElement<ShadowElement<GlesRenderer>>>,
     /// A layer surface, relocated to its arranged geometry (C12):
     /// Smithay 0.7.0's `Space::render_elements_for_output` places
     /// layer surfaces at their surface-tree origin, ignoring the
@@ -193,9 +223,9 @@ smithay::backend::renderer::element::render_elements! {
     /// A clipped color-converted element, magnifier-wrapped and cropped (C14+C17).
     MagCropColorCropped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<CropRenderElement<ColorElement>>>>,
     /// A frame element, magnifier-wrapped and cropped (C14).
-    MagCropFrame=CropRenderElement<RelocateRenderElement<RescaleRenderElement<FrameElement>>>,
+    MagCropFrame=CropRenderElement<RelocateRenderElement<RescaleRenderElement<FrameElement<GlesRenderer>>>>,
     /// A shadow element, magnifier-wrapped and cropped (C14).
-    MagCropShadow=CropRenderElement<RelocateRenderElement<RescaleRenderElement<ShadowElement>>>,
+    MagCropShadow=CropRenderElement<RelocateRenderElement<RescaleRenderElement<ShadowElement<GlesRenderer>>>>,
     /// A layer surface, magnifier-wrapped and cropped (C14).
     MagCropLayer=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RelocateRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
     /// A magnifier region border / divider (C14): a solid violet bar.
@@ -356,8 +386,17 @@ where
             Self::Surface(el) => Self::AnimSurface(wrap_leaf(el, origin, scale, offset)),
             Self::Wrapped(el) => Self::AnimWrapped(wrap_leaf(el, origin, scale, offset)),
             Self::Cropped(el) => Self::AnimCropped(wrap_leaf(el, origin, scale, offset)),
+            Self::Frame(el) => Self::AnimFrame(wrap_leaf(el, origin, scale, offset)),
+            Self::Shadow(el) => Self::AnimShadow(wrap_leaf(el, origin, scale, offset)),
+            Self::PixmanRounded(el) => {
+                Self::AnimPixmanRounded(wrap_leaf(el, origin, scale, offset))
+            }
             other => other,
         }
+    }
+
+    fn is_frame_or_shadow(&self) -> bool {
+        matches!(self, Self::Frame(_) | Self::Shadow(_))
     }
 }
 
@@ -673,6 +712,21 @@ where
                 output_scale,
                 region,
             )?),
+            Self::Frame(el) => Self::MagCropFrame(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::Shadow(el) => Self::MagCropShadow(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
+            Self::PixmanRounded(el) => Self::MagCropPixmanRounded(CropRenderElement::from_element(
+                wrap_leaf(el, origin, zoom, offset),
+                output_scale,
+                region,
+            )?),
             Self::Layer(el) => Self::MagCropLayer(CropRenderElement::from_element(
                 wrap_leaf(el, origin, zoom, offset),
                 output_scale,
@@ -688,10 +742,16 @@ where
             Self::AnimSurface(_)
                 | Self::AnimWrapped(_)
                 | Self::AnimCropped(_)
+                | Self::AnimFrame(_)
+                | Self::AnimShadow(_)
+                | Self::AnimPixmanRounded(_)
                 | Self::Memory(_)
                 | Self::MagCropSurface(_)
                 | Self::MagCropWrapped(_)
                 | Self::MagCropCropped(_)
+                | Self::MagCropFrame(_)
+                | Self::MagCropShadow(_)
+                | Self::MagCropPixmanRounded(_)
                 | Self::MagCropLayer(_)
                 | Self::MagBorder(_)
         )
@@ -1055,11 +1115,11 @@ smithay::backend::renderer::element::render_elements! {
     /// A toplevel window's frame (G2): title bar, 1px ring, rounded
     /// outer corners, button glyphs. Only framed windows; see
     /// `frame::insert_frame_elements`.
-    Frame=FrameElement,
+    Frame=FrameElement<GlesRenderer>,
     /// A toplevel window's drop shadow (macOS look): the blurred
     /// rounded-rect halo under the frame. Only normal-state framed
     /// windows; see `frame::insert_frame_elements`.
-    Shadow=ShadowElement,
+    Shadow=ShadowElement<GlesRenderer>,
     /// The open menu (M2): the rasterized menu surface, above every
     /// scene element. At most one; see `menu::insert_menu_elements`.
     Menu=MenuElement,
@@ -1093,9 +1153,9 @@ smithay::backend::renderer::element::render_elements! {
     /// A clipped color-converted element, animation-wrapped (C9+C17).
     AnimColorCropped=RelocateRenderElement<RescaleRenderElement<CropRenderElement<ColorElement>>>,
     /// A frame element, animation-wrapped (C9).
-    AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement>>,
+    AnimFrame=RelocateRenderElement<RescaleRenderElement<FrameElement<GlesRenderer>>>,
     /// A shadow element, animation-wrapped (C9).
-    AnimShadow=RelocateRenderElement<RescaleRenderElement<ShadowElement>>,
+    AnimShadow=RelocateRenderElement<RescaleRenderElement<ShadowElement<GlesRenderer>>>,
     /// A layer surface, relocated to its arranged geometry (C12):
     /// Smithay 0.7.0's `Space::render_elements_for_output` places
     /// layer surfaces at their surface-tree origin, ignoring the
@@ -1120,9 +1180,9 @@ smithay::backend::renderer::element::render_elements! {
     /// A clipped color-converted element, magnifier-wrapped and cropped (C14+C17).
     MagCropColorCropped=CropRenderElement<RelocateRenderElement<RescaleRenderElement<CropRenderElement<ColorElement>>>>,
     /// A frame element, magnifier-wrapped and cropped (C14).
-    MagCropFrame=CropRenderElement<RelocateRenderElement<RescaleRenderElement<FrameElement>>>,
+    MagCropFrame=CropRenderElement<RelocateRenderElement<RescaleRenderElement<FrameElement<GlesRenderer>>>>,
     /// A shadow element, magnifier-wrapped and cropped (C14).
-    MagCropShadow=CropRenderElement<RelocateRenderElement<RescaleRenderElement<ShadowElement>>>,
+    MagCropShadow=CropRenderElement<RelocateRenderElement<RescaleRenderElement<ShadowElement<GlesRenderer>>>>,
     /// A layer surface, magnifier-wrapped and cropped (C14).
     MagCropLayer=CropRenderElement<RelocateRenderElement<RescaleRenderElement<RelocateRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>>,
     /// A magnifier region border / divider (C14): a solid violet bar.

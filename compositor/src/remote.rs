@@ -31,7 +31,7 @@
 
 use serde::Serialize;
 use smithay::{
-    backend::input::{Axis, AxisSource, ButtonState},
+    backend::input::{Axis, AxisRelativeDirection, AxisSource, ButtonState},
     reexports::wayland_server::{
         backend::{protocol::ProtocolError, ClientId, GlobalId},
         protocol::{wl_output::WlOutput, wl_pointer},
@@ -543,6 +543,12 @@ impl PendingAxis {
             vertical: self.vertical,
             vertical_v120: self.vertical_v120,
             source: self.source,
+            // The virtual-pointer protocol has no
+            // relative-direction request: Identical.
+            relative_direction: (
+                AxisRelativeDirection::Identical,
+                AxisRelativeDirection::Identical,
+            ),
             horizontal_stop: self.horizontal_stop,
             vertical_stop: self.vertical_stop,
             time: self.time,

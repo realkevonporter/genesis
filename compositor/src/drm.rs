@@ -427,10 +427,10 @@ struct DrmDeviceState {
 impl DrmDeviceState {
     /// Set the DPMS state of one of this device's outputs:
     /// `on = true` powers the panel on, `on = false` powers it off
-    /// (DPMS Off). This is the hook the idle work calls: `poll_idle`
-    /// (see `idle.rs`) reports a transition once, and the standalone
-    /// loop applies it here. Any input wakes the display by the
-    /// caller setting DPMS back on.
+    /// (DPMS Off). This is the hook the idle work calls:
+    /// `poll_idle_outputs` (see `idle.rs`) reports a transition
+    /// once, and the standalone loop applies it here. Any input
+    /// wakes the display by the caller setting DPMS back on.
     pub fn set_dpms(&mut self, connector: connector::Handle, on: bool) -> Result<(), String> {
         let wanted = if on { "On" } else { "Off" };
         let properties = self
@@ -1858,25 +1858,69 @@ where
     Ok(assemble_drm_scene(cursor, popups, space))
 }
 
-/// The Pixman path's scene: the generic enum, no rounding (the Pixman
-/// fallback renders square — see `rounded.rs`).
-fn collect_drm_elements<R>(
+/// The Pixman path's scene: the generic enum, with roundable
+/// toplevel windows rounded via the offscreen round-trip (C18 —
+/// see `pixman_round.rs`) and frames + shadows inserted (C18 —
+/// see `frame::insert_frame_elements`). The Pixman fallback
+/// renders rounded corners, frames, and shadows now, like the
+/// GLES path — it only lacks the color-conversion swap (C17 is
+/// GLES-only: the Pixman path has no color program).
+fn collect_drm_elements(
     state: &mut GenesisState,
-    renderer: &mut R,
+    renderer: &mut PixmanRenderer,
     output: &smithay::output::Output,
     magnify: bool,
-) -> Result<Vec<DrmRenderElements<R>>, Box<dyn std::error::Error>>
-where
-    R: Renderer + ImportAll + ImportMem + ImportMemWl + ImportDmaWl,
-    R::TextureId: Clone + Texture + Send + 'static,
-    R::Error: 'static,
-{
-    // C9 Pass B: the Pixman path has no rounding or frames, so the
-    // assembled scene is wrapped here (the GLES path wraps after
-    // its frame insertion — see `collect_drm_elements_gles`).
-    let elements = collect_drm_scene(state, renderer, output)?;
-    let output_scale = state.output_scale_for(output);
-    let mut elements = wrap_animated_elements(state, elements, output, output_scale);
+) -> Result<Vec<DrmRenderElements<PixmanRenderer>>, Box<dyn std::error::Error>> {
+    let mut elements = collect_drm_scene(state, renderer, output)?;
+    // C18: Pixman rounding — swap roundable Wrapped roots for
+    // rounded memory elements (fail-soft to square per window).
+    // The swap is the same shape as the GLES path's
+    // (`collect_drm_elements_gles`): only Wrapped roots are
+    // replaced, in place, so stacking order is preserved — and
+    // the rounded element reports the source surface's id, so
+    // the frame insertion below matches it.
+    let roundable = crate::rounded::roundable_windows(state);
+    if !roundable.is_empty() {
+        let scale = Scale::from(state.output_scale_for(output));
+        crate::pixman_round::prune_pixman_rounded_buffers(state, &roundable);
+        elements = elements
+            .into_iter()
+            .map(|element| {
+                let DrmRenderElements::Wrapped(wrapped) = &element else {
+                    return element;
+                };
+                let Some(surface) = roundable.get(wrapped.id()) else {
+                    return element;
+                };
+                let Some(rounded) = crate::pixman_round::pixman_rounded_element_for(
+                    state,
+                    renderer,
+                    surface,
+                    wrapped.location(scale),
+                    state.output_scale_for(output),
+                    wrapped.alpha(),
+                    wrapped.kind(),
+                ) else {
+                    return element;
+                };
+                DrmRenderElements::PixmanRounded(rounded)
+            })
+            .collect();
+    }
+    // G2: frame elements, same insertion as the nested backend and
+    // the GLES path. P3: the frames are translated into this
+    // output's local space (see `frame::insert_frame_elements`).
+    let scale = state.output_scale_for(output);
+    let output_geo = state
+        .space
+        .output_geometry(output)
+        .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), state.output_size));
+    elements =
+        crate::frame::insert_frame_elements(state, renderer, elements, scale, output_geo.loc);
+    // C9 Pass B: the animation wrap runs after the frame insertion
+    // (the GLES path wraps after its frame insertion too — see
+    // `collect_drm_elements_gles`).
+    let mut elements = wrap_animated_elements(state, elements, output, scale);
     // C14: the magnifier present pass — last, after the animation
     // wrap. Only the presented frame magnifies (`magnify` is false
     // for capture and screencopy, which keep the unmagnified scene).
@@ -1885,7 +1929,7 @@ where
             state,
             elements,
             output,
-            output_scale,
+            scale,
             |state| collect_drm_elements(state, renderer, output, false),
         );
     }
@@ -2373,7 +2417,7 @@ fn arm_power_timer(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut Standalon
 /// DPMS to what `GenesisState::dpms_on_for` says (global idle /
 /// suspend off, or the internal panel held off by a clamshell lid
 /// close). Returns true when any set succeeded. Used by the idle
-/// transition (after `poll_idle`) and by the power DPMS re-apply
+/// transition (after `poll_idle_outputs`) and by the power DPMS re-apply
 /// (clamshell lid transitions) — one choke point, so an idle wake
 /// or a resume never re-powers a closed panel.
 fn apply_dpms(state: &GenesisState, drm: &mut DrmBackend) -> bool {
@@ -4179,23 +4223,28 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         // deadline).
         apply_power_action(data);
         arm_power_timer(&loop_handle, data);
-        // Idle/DPMS (see `idle.rs`): a transition is reported exactly
-        // once by `poll_idle`; the hardware call and its errors are
-        // this backend's job. A failed DPMS set is logged, never fatal
-        // — the display state is then unknown, and the next transition
-        // retries it.
-        if let Some(on) = data.state.poll_idle() {
-            // DPMS applies to every claimed output, not just the
-            // primary — an idle laptop with HDMI attached powers
-            // both displays off, and input wakes both. Phase C2: a
-            // protocol-disabled output stays off — the idle path
-            // must not wake a display the user turned off, and
-            // must not re-power one that was never on. Phase C15:
-            // the per-output decision is in `apply_dpms`, which
-            // holds the internal panel off on a clamshell lid
-            // close instead of waking it.
+        // Idle/DPMS (see `idle.rs`): transitions are reported
+        // exactly once by `poll_idle_outputs`, per output; the
+        // hardware call and its errors are this backend's job. A
+        // failed DPMS set is logged, never fatal — the display
+        // state is then unknown, and the next transition retries it.
+        let idle_transitions = data.state.poll_idle_outputs();
+        if !idle_transitions.is_empty() {
+            // DPMS applies per output — an idle laptop with HDMI
+            // attached powers only the outputs that have actually
+            // been idle off, and input wakes only the one it
+            // happened on. Phase C2: a protocol-disabled output
+            // stays off — the idle path must not wake a display
+            // the user turned off, and must not re-power one that
+            // was never on. Phase C15: the per-output decision is
+            // in `apply_dpms`, which holds the internal panel off
+            // on a clamshell lid close instead of waking it, and
+            // C18: `dpms_on_for` also holds an output whose own
+            // idle-off / explicit off policy is set.
             if apply_dpms(&data.state, &mut data.drm) {
-                marker!("DPMS {}", if on { "ON" } else { "OFF" });
+                for (name, on) in &idle_transitions {
+                    marker!("DPMS output={name} {}", if *on { "ON" } else { "OFF" });
+                }
             }
         }
         // P3: a pending display-mode switch applies here, before the

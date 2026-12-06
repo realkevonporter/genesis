@@ -17,12 +17,14 @@
 //! — a client-side rounded root view would need the RN renderer to
 //! support borderRadius clipping (unverified) and every app to opt in.
 //!
-//! The element is GLES-only by construction. The Pixman fallback never
-//! sees it (its scene keeps the plain `Wrapped` element and renders
-//! square — see `render.rs`): the `render_elements!` enums are generic
-//! over the renderer, and a GLES-only variant cannot live in a generic
-//! enum (the macro generates a fully generic `RenderElement<R>` impl).
-//! So the nested backend and the DRM GLES path use concrete
+//! The element is GLES-only by construction. The Pixman fallback
+//! rounds through the offscreen round-trip instead (see
+//! `pixman_round.rs`, `PixmanRoundedElement`): its scene keeps the
+//! plain `Wrapped` element only when the round-trip fails. The
+//! `render_elements!` enums are generic over the renderer, and a
+//! GLES-only variant cannot live in a generic enum (the macro
+//! generates a fully generic `RenderElement<R>` impl). So the
+//! nested backend and the DRM GLES path use concrete
 //! `<=GlesRenderer` enums, and the DRM Pixman path keeps the generic
 //! enum. The swap replaces a toplevel's root `Wrapped` element in
 //! place, so stacking order is preserved exactly.
@@ -292,7 +294,8 @@ pub fn rounded_color_element_for(
 }
 
 /// A toplevel window's root surface, drawn with the rounded-corner
-/// shader. GLES-only: the Pixman path never constructs one.
+/// shader. GLES-only (the Pixman path rounds through
+/// `pixman_round.rs` instead).
 pub struct RoundedCornersElement {
     inner: WaylandSurfaceRenderElement<GlesRenderer>,
     program: GlesTexProgram,

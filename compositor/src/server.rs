@@ -24,7 +24,9 @@ use calloop::EventLoop;
 use smithay::{
     backend::allocator::Buffer,
     backend::input::TabletToolDescriptor,
-    backend::renderer::{element::memory::MemoryRenderBuffer, gles::GlesTexProgram},
+    backend::renderer::{
+        damage::OutputDamageTracker, element::memory::MemoryRenderBuffer, gles::GlesTexProgram,
+    },
     delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
     delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
     delegate_idle_notify, delegate_input_method_manager, delegate_keyboard_shortcuts_inhibit,
@@ -323,6 +325,10 @@ pub struct GenesisState {
     pub seat: Seat<Self>,
     /// The seat's keyboard handle (created once; Stage 2 has one seat).
     pub keyboard: smithay::input::keyboard::KeyboardHandle<Self>,
+    /// The current keyboard layout selection (C18 — see `xkb.rs`):
+    /// the four xkb config fields, from the `SEVYN_XKB_*` env vars
+    /// at startup and from the `xkb-layout` bridge op after that.
+    pub xkb_layout: crate::xkb::XkbLayout,
     /// The seat's pointer handle.
     pub pointer: smithay::input::pointer::PointerHandle<Self>,
     /// The seat's touch handle (Stage 3: libinput touch; nested mode
@@ -351,6 +357,14 @@ pub struct GenesisState {
     /// removed, and `outputs` is never empty while the compositor
     /// runs (losing the primary is fatal; see `drm.rs`).
     pub outputs: Vec<smithay::output::Output>,
+    /// The nested backend's damage tracker (C18 — see
+    /// `backend.rs` `render_frame`): created lazily from the
+    /// output on the first nested frame, then kept across frames
+    /// so unchanged scenes skip the submit entirely and changed
+    /// scenes submit only their damaged rects. The standalone
+    /// backend has its own trackers inside `DrmCompositor`; this
+    /// one is nested-only.
+    pub nested_damage_tracker: Option<OutputDamageTracker>,
     /// Display arrangement (HDMI P3 — extend mode; see
     /// `display.rs`). Mirror is the default at every boot (P2's
     /// behaviour, unchanged); extend maps the outputs side by side
@@ -559,8 +573,30 @@ pub struct GenesisState {
     pub dpms_off: bool,
     /// A pending DPMS transition for the backend to apply (`Some(true)`
     /// = power on, `Some(false)` = power off). Set by input/inhibit
-    /// (wake) and by `poll_idle` (idle); taken exactly once.
+    /// (wake) on the suspend path (`power.rs`); taken exactly once.
+    /// The idle path no longer uses this field — since C18 it is
+    /// per output (`output_idle` / `pending_dpms`, see `idle.rs`).
     pub wants_dpms: Option<bool>,
+    /// The global idle timeout for DPMS (C18 — see `idle.rs`): from
+    /// `SEVYN_IDLE_TIMEOUT_SECS` at startup, the `idle-timeout`
+    /// bridge op after that. `0` means never power off for idle.
+    pub idle_timeout: std::time::Duration,
+    /// The Pixman rounded-corner buffer cache (C18 — see
+    /// `pixman_round.rs`): one masked `MemoryRenderBuffer` per
+    /// toplevel surface, rebuilt when the surface commits new
+    /// content. The Pixman fallback has no shader, so rounding is
+    /// an offscreen round-trip; the cache keeps that off the hot
+    /// path. Keyed by the surface's element id.
+    pub pixman_rounded_buffers:
+        HashMap<smithay::backend::renderer::element::Id, crate::pixman_round::CachedPixmanRounded>,
+    /// Per-output idle state (C18 — see `idle.rs`): one clock +
+    /// timeout + off flag + explicit policy per output, keyed by
+    /// output name. Created lazily on first attribution.
+    pub output_idle: HashMap<String, crate::idle::OutputIdle>,
+    /// Pending per-output DPMS transitions for the backends to
+    /// apply, each reported exactly once by `poll_idle_outputs`
+    /// (see `idle.rs`): `(output name, true = power on)`.
+    pub pending_dpms: Vec<(String, bool)>,
     /// Suspend / lid state (Phase C15 — see `power.rs`): the lid
     /// policy, the lid state, the suspend phase, and the counts.
     pub power: crate::power::PowerState,
@@ -1091,8 +1127,11 @@ impl GenesisState {
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "sevyn");
+        // C18: the keyboard layout comes from the `SEVYN_XKB_*`
+        // env vars (empty = the xkb default, us) — see `xkb.rs`.
+        let xkb_layout = crate::xkb::XkbLayout::from_env();
         let keyboard = seat
-            .add_keyboard(Default::default(), 200, 200)
+            .add_keyboard(xkb_layout.to_config(), 200, 200)
             .expect("seat keyboard");
         let pointer = seat.add_pointer();
         let touch = seat.add_touch();
@@ -1359,11 +1398,13 @@ impl GenesisState {
             remote: RemoteState::new(),
             seat,
             keyboard,
+            xkb_layout,
             pointer,
             touch,
             space,
             output,
             outputs,
+            nested_damage_tracker: None,
             display_mode: DisplayMode::default(),
             display_mode_dirty: false,
             display_memory: HashMap::new(),
@@ -1412,6 +1453,10 @@ impl GenesisState {
             last_activity: std::time::Instant::now(),
             dpms_off: false,
             wants_dpms: None,
+            idle_timeout: crate::idle::idle_timeout_from_env(),
+            output_idle: HashMap::new(),
+            pending_dpms: Vec::new(),
+            pixman_rounded_buffers: HashMap::new(),
             power: crate::power::PowerState::default(),
             standalone,
             client_events: Arc::new(Mutex::new(Vec::new())),

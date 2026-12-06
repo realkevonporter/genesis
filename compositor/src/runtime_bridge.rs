@@ -294,6 +294,27 @@ struct BridgeRequest {
     remote_session: Option<u64>,
     /// HDR signalling on / off, for `color-set` only.
     hdr: Option<bool>,
+    /// The keyboard layout, for `xkb-layout` only (e.g. `"de"`).
+    /// Required; `variant` / `model` / `options` below are
+    /// optional and keep their current value when omitted.
+    layout: Option<String>,
+    /// The keyboard variant, for `xkb-layout` only.
+    variant: Option<String>,
+    /// The keyboard model, for `xkb-layout` only.
+    model: Option<String>,
+    /// The keyboard options, for `xkb-layout` only.
+    options: Option<String>,
+    /// The idle timeout in seconds, for `idle-timeout` only.
+    /// `0` means never power off for idle; refused above
+    /// `MAX_IDLE_TIMEOUT_SECS` (one day).
+    timeout_secs: Option<u64>,
+    /// DPMS on / off, for `dpms-set` only (`true` = hold on,
+    /// `false` = hold off). Absent (with `auto` absent) is a
+    /// malformed request.
+    on: Option<bool>,
+    /// Clear the explicit DPMS policy, for `dpms-set` only
+    /// (`true` = back to idle-driven).
+    auto: Option<bool>,
 }
 
 /// One output in a `display-status` reply.
@@ -439,6 +460,15 @@ struct BridgeResponse {
     /// only (Phase C17): one entry per output.
     #[serde(skip_serializing_if = "Option::is_none")]
     color: Option<Vec<ColorStateJson>>,
+    /// The keyboard layout, for the `xkb-state` / `xkb-layout`
+    /// ops only (Phase C18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    xkb: Option<crate::xkb::XkbStateJson>,
+    /// The idle + DPMS state, for the `idle-state` /
+    /// `idle-timeout` / `dpms-state` / `dpms-set` ops only
+    /// (Phase C18): the global timeout + one entry per output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle: Option<crate::idle::IdleStateJson>,
 }
 
 /// The animation config, for `animation-config` replies (C9): the
@@ -479,6 +509,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -508,6 +540,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -537,6 +571,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -566,6 +602,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -606,6 +644,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -641,6 +681,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -672,6 +714,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -703,6 +747,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -734,6 +780,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -772,6 +820,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -801,6 +851,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -830,6 +882,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -859,6 +913,8 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -888,6 +944,8 @@ impl BridgeResponse {
             power: Some(state),
             remote: None,
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -917,6 +975,8 @@ impl BridgeResponse {
             power: None,
             remote: Some(state),
             color: None,
+            xkb: None,
+            idle: None,
         }
     }
 
@@ -948,6 +1008,75 @@ impl BridgeResponse {
             power: None,
             remote: None,
             color: Some(color),
+            xkb: None,
+            idle: None,
+        }
+    }
+
+    /// The `xkb-state` / `xkb-layout` reply: the current keyboard
+    /// layout (C18).
+    fn xkb_ok(op: &str, xkb: crate::xkb::XkbStateJson) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: None,
+            workspaces: None,
+            current: None,
+            pid: None,
+            animation: None,
+            summoned: None,
+            tablets: None,
+            accessibility: None,
+            power: None,
+            remote: None,
+            color: None,
+            xkb: Some(xkb),
+            idle: None,
+        }
+    }
+
+    /// The `idle-state` / `idle-timeout` / `dpms-state` /
+    /// `dpms-set` reply: the global timeout + one entry per
+    /// output (C18).
+    fn idle_ok(op: &str, idle: crate::idle::IdleStateJson) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: None,
+            workspaces: None,
+            current: None,
+            pid: None,
+            animation: None,
+            summoned: None,
+            tablets: None,
+            accessibility: None,
+            power: None,
+            remote: None,
+            color: None,
+            xkb: None,
+            idle: Some(idle),
         }
     }
 }
@@ -1729,6 +1858,92 @@ fn handle_bridge_request(
                 "color-set",
                 color_states_json(state),
             ))
+        }
+        // C18: the keyboard layout query — the current selection
+        // (see `xkb.rs`).
+        "xkb-state" => Some(BridgeResponse::xkb_ok("xkb-state", state.xkb_layout.json())),
+        // C18: switch the keyboard layout at runtime
+        // (`{"v":1,"op":"xkb-layout","layout":"de"}` — `variant` /
+        // `model` / `options` optional, omitted fields keep their
+        // current value). A keymap that fails to compile is refused
+        // and the old layout stays — the switch never leaves the
+        // keyboard without a keymap.
+        "xkb-layout" => {
+            let Some(layout) = request.layout.as_deref() else {
+                return Some(BridgeResponse::err("xkb-layout", "malformed request"));
+            };
+            if layout.trim().is_empty() {
+                return Some(BridgeResponse::err("xkb-layout", "malformed request"));
+            }
+            let current = state.xkb_layout.clone();
+            let next = crate::xkb::XkbLayout {
+                layout: layout.trim().to_string(),
+                variant: request
+                    .variant
+                    .clone()
+                    .unwrap_or_else(|| current.variant.clone()),
+                model: request
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| current.model.clone()),
+                options: request
+                    .options
+                    .clone()
+                    .unwrap_or_else(|| current.options.clone()),
+            };
+            match state.set_xkb_layout(next) {
+                Ok(()) => Some(BridgeResponse::xkb_ok(
+                    "xkb-layout",
+                    state.xkb_layout.json(),
+                )),
+                Err(error) => Some(BridgeResponse::err("xkb-layout", &error)),
+            }
+        }
+        // C18: the idle + DPMS state query — the global timeout +
+        // one entry per output (see `idle.rs`).
+        "idle-state" => Some(BridgeResponse::idle_ok("idle-state", state.idle_json())),
+        // C18: set the idle timeout (`{"v":1,"op":"idle-timeout",
+        // "timeout_secs":60}` — global; `"output":"SEVYN-2"` sets
+        // one output's timeout). `0` means never power off for
+        // idle. Refused above one day, and for an unknown output.
+        "idle-timeout" => {
+            let Some(timeout_secs) = request.timeout_secs else {
+                return Some(BridgeResponse::err("idle-timeout", "malformed request"));
+            };
+            if timeout_secs > crate::idle::MAX_IDLE_TIMEOUT_SECS {
+                return Some(BridgeResponse::err("idle-timeout", "malformed request"));
+            }
+            let timeout = std::time::Duration::from_secs(timeout_secs);
+            if !state.set_idle_timeout(timeout, request.output.as_deref()) {
+                return Some(BridgeResponse::err("idle-timeout", "unknown output"));
+            }
+            Some(BridgeResponse::idle_ok("idle-timeout", state.idle_json()))
+        }
+        // C18: the per-output DPMS state query — the same payload
+        // as `idle-state` (the two ops share the state; `dpms-state`
+        // is the DPMS-flavoured name for the Settings UI).
+        "dpms-state" => Some(BridgeResponse::idle_ok("dpms-state", state.idle_json())),
+        // C18: set (or clear) an explicit per-output DPMS policy
+        // (`{"v":1,"op":"dpms-set","output":"SEVYN-2","on":false}`
+        // holds that output off; `"on":true` holds it on;
+        // `"auto":true` clears the policy back to idle-driven).
+        // Applies on the next backend round. Refused for an
+        // unknown output, and when neither `on` nor `auto` is given.
+        "dpms-set" => {
+            let Some(output_name) = request.output.as_deref() else {
+                return Some(BridgeResponse::err("dpms-set", "malformed request"));
+            };
+            let policy = if request.auto == Some(true) {
+                None
+            } else if let Some(on) = request.on {
+                Some(on)
+            } else {
+                return Some(BridgeResponse::err("dpms-set", "malformed request"));
+            };
+            if !state.set_dpms_policy(output_name, policy) {
+                return Some(BridgeResponse::err("dpms-set", "unknown output"));
+            }
+            Some(BridgeResponse::idle_ok("dpms-set", state.idle_json()))
         }
         // Supervisor unlock (A3, see `session_lock.rs`): recover a
         // session whose lock client died. Honored only from the

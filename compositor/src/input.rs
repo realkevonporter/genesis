@@ -579,8 +579,12 @@ fn route_pointer_motion(
     // Any input is activity: it resets the DPMS idle clock, tells the
     // idle-notifier, and wakes the display if it was powered off for
     // idle (see `idle.rs`). Every routing function below does the same;
-    // these are the choke points for both backends.
-    state.note_input_activity();
+    // these are the choke points for both backends. Since C18 the
+    // activity is attributed per output (the output under the
+    // pointer here) — only that output's idle clock resets and only
+    // that output wakes.
+    let output = state.output_for_point(attempted.to_i32_round());
+    state.note_input_activity_on(&output);
     // Phase C4: constraint enforcement on the current focus (a
     // constraint is only active while its surface has pointer
     // focus). The relative delta is the *attempted* movement — the
@@ -808,7 +812,9 @@ pub fn pointer_button(
     serial: Serial,
     time: u32,
 ) {
-    state.note_input_activity();
+    // C18: a press belongs to the output under the pointer.
+    let output = state.output_for_point(state.pointer_location.to_i32_round());
+    state.note_input_activity_on(&output);
     // G2: a button release clears the pressed-button fill (the press
     // arm below sets it). A redraw is requested when the tracked
     // press actually changes, or the fill would stick until the next
@@ -1068,25 +1074,50 @@ pub struct VirtualAxisFrame {
     pub vertical: Option<f64>,
     pub vertical_v120: Option<i32>,
     pub source: Option<AxisSource>,
+    /// The physical motion direction per axis, as the backend
+    /// reports it (C18: libinput reports Inverted for natural
+    /// scrolling; the winit backend reports Identical). The
+    /// virtual-pointer path has no relative-direction request, so
+    /// it stays Identical there.
+    pub relative_direction: (AxisRelativeDirection, AxisRelativeDirection),
     pub horizontal_stop: bool,
     pub vertical_stop: bool,
     pub time: u32,
 }
 
-impl VirtualAxisFrame {
-    /// A frame carrying a single axis value pair, as the backends
-    /// send (source unknown, no v120 steps, no stop).
-    pub fn simple(horizontal: f64, vertical: f64, time: u32) -> Self {
-        Self {
-            horizontal: Some(horizontal),
-            horizontal_v120: None,
-            vertical: Some(vertical),
-            vertical_v120: None,
-            source: None,
-            horizontal_stop: false,
-            vertical_stop: false,
-            time,
-        }
+/// Build a full scroll frame from a backend axis event (C18): the
+/// continuous amounts (the `axis_amounts` rule), the discrete v120
+/// steps, the source, and the per-axis relative direction — all of
+/// which the old `pointer_axis` path dropped. The stop rule is
+/// libinput's zero-value convention: a finger scroll ends with a
+/// zero-value axis event (no amount, no v120), and that event IS
+/// the stop signal — there is no separate stop in the
+/// `PointerAxisEvent` trait. A Wheel or Continuous zero never
+/// means stop (a wheel click always carries a nonzero v120).
+pub fn axis_frame_from_event<B: InputBackend>(
+    event: &impl PointerAxisEvent<B>,
+    time: u32,
+) -> VirtualAxisFrame {
+    let (horizontal, vertical) = axis_amounts(event);
+    let v120 = |axis: Axis| event.amount_v120(axis).map(|v| v as i32);
+    let stop = |axis: Axis| {
+        event.source() == AxisSource::Finger
+            && event.amount(axis).is_some_and(|v| v == 0.0)
+            && event.amount_v120(axis).is_none()
+    };
+    VirtualAxisFrame {
+        horizontal: Some(horizontal),
+        horizontal_v120: v120(Axis::Horizontal),
+        vertical: Some(vertical),
+        vertical_v120: v120(Axis::Vertical),
+        source: Some(event.source()),
+        relative_direction: (
+            event.relative_direction(Axis::Horizontal),
+            event.relative_direction(Axis::Vertical),
+        ),
+        horizontal_stop: stop(Axis::Horizontal),
+        vertical_stop: stop(Axis::Vertical),
+        time,
     }
 }
 
@@ -1096,7 +1127,9 @@ impl VirtualAxisFrame {
 /// go through `pointer_axis`, which builds the same shape. A frame
 /// with no non-zero axis and no stop injects nothing.
 pub fn pointer_axis_full(state: &mut GenesisState, frame: VirtualAxisFrame) {
-    state.note_input_activity();
+    // C18: a scroll belongs to the output under the pointer.
+    let output = state.output_for_point(state.pointer_location.to_i32_round());
+    state.note_input_activity_on(&output);
     // Phase C6: while the switcher or overview is open, scroll
     // never reaches a client (modal — the wheel would scroll the
     // window underneath the overlay).
@@ -1123,10 +1156,7 @@ pub fn pointer_axis_full(state: &mut GenesisState, frame: VirtualAxisFrame) {
         state,
         AxisFrame {
             source: frame.source,
-            relative_direction: (
-                AxisRelativeDirection::Identical,
-                AxisRelativeDirection::Identical,
-            ),
+            relative_direction: frame.relative_direction,
             time: frame.time,
             axis: (
                 frame.horizontal.unwrap_or(0.0),
@@ -1142,11 +1172,6 @@ pub fn pointer_axis_full(state: &mut GenesisState, frame: VirtualAxisFrame) {
         },
     );
     pointer.frame(state);
-}
-
-/// Route a pointer axis (scroll) event to the surface under the pointer.
-pub fn pointer_axis(state: &mut GenesisState, horizontal: f64, vertical: f64, time: u32) {
-    pointer_axis_full(state, VirtualAxisFrame::simple(horizontal, vertical, time));
 }
 
 /// What the C14 accessibility filter does with a sticky-tracked
@@ -1193,7 +1218,14 @@ pub fn keyboard_key(
     time: u32,
 ) {
     use crate::accessibility::AccessibilityState;
-    state.note_input_activity();
+    // C18: a key belongs to the focused surface's output (else the
+    // output under the pointer) — typing wakes only that output.
+    let output = state
+        .keyboard
+        .current_focus()
+        .and_then(|surface| crate::fractional_scale::output_for_surface(state, &surface))
+        .unwrap_or_else(|| state.output_for_point(state.pointer_location.to_i32_round()));
+    state.note_input_activity_on(&output);
     // While locked, keyboard focus is the lock surface (the id stays
     // `None` — a lock surface has no registry record), so the marker
     // reports `lock` instead of `(none)` (see `focus_changed`).
@@ -1596,8 +1628,7 @@ pub fn dispatch_input_event(state: &mut GenesisState, event: InputEvent<WinitInp
         }
         InputEvent::PointerAxis { event } => {
             let time = event.time_msec();
-            let (horizontal, vertical) = axis_amounts(&event);
-            pointer_axis(state, horizontal, vertical, time);
+            pointer_axis_full(state, axis_frame_from_event(&event, time));
         }
         _ => {}
     }
@@ -1616,7 +1647,9 @@ pub fn touch_down(
     serial: Serial,
     time: u32,
 ) {
-    state.note_input_activity();
+    // C18: a touch belongs to the output under the touch point.
+    let output = state.output_for_point(location.to_i32_round());
+    state.note_input_activity_on(&output);
     // A menu is open: the touch is the menu's (tap a row to pick,
     // tap outside to dismiss) — it never reaches a client. The
     // press fires on down, like the pointer's press-to-fire.
@@ -1735,7 +1768,9 @@ pub fn touch_motion(
     slot: TouchSlot,
     time: u32,
 ) {
-    state.note_input_activity();
+    // C18: a touch belongs to the output under the touch point.
+    let output = state.output_for_point(location.to_i32_round());
+    state.note_input_activity_on(&output);
     // A menu is open: a touch drag tracks the hover like a pointer
     // drag, and never reaches a client.
     if state.open_menu.is_some() {
@@ -1787,7 +1822,9 @@ pub fn touch_motion(
 
 /// Route a touch-up event, then frame the sequence to the client.
 pub fn touch_up(state: &mut GenesisState, slot: TouchSlot, serial: Serial, time: u32) {
-    state.note_input_activity();
+    // C18: a release has no location — it counts as activity on
+    // every output (the press already attributed the down).
+    state.note_input_activity_all();
     // A menu is open: the up only clears the pressed fill (the
     // press fired on down) — it never reaches a client.
     if state.open_menu.is_some() {
@@ -1924,7 +1961,9 @@ pub fn tablet_proximity(
     serial: Serial,
     time: u32,
 ) {
-    state.note_input_activity();
+    // C18: a tablet event belongs to the output under the tool.
+    let output = state.output_for_point(location.to_i32_round());
+    state.note_input_activity_on(&output);
     let label = tool_type_label(desc.tool_type);
     if !in_proximity {
         if let Some(handle) = state.tablet.tools.get(&desc).cloned() {
@@ -1966,7 +2005,9 @@ pub fn tablet_axis(
     serial: Serial,
     time: u32,
 ) {
-    state.note_input_activity();
+    // C18: a tablet event belongs to the output under the tool.
+    let output = state.output_for_point(location.to_i32_round());
+    state.note_input_activity_on(&output);
     let handle = ensure_tablet_tool(state, &desc, &tablet_desc);
     if let Some(pressure) = axes.pressure {
         handle.pressure(pressure);
@@ -2005,7 +2046,9 @@ pub fn tablet_tip(
     serial: Serial,
     time: u32,
 ) {
-    state.note_input_activity();
+    // C18: a tablet event belongs to the output under the tool.
+    let output = state.output_for_point(location.to_i32_round());
+    state.note_input_activity_on(&output);
     let label = tool_type_label(desc.tool_type);
     if down {
         if state.open_menu.is_some() {
@@ -2096,7 +2139,10 @@ pub fn tablet_button(
     serial: Serial,
     time: u32,
 ) {
-    state.note_input_activity();
+    // C18: a tool button carries no location — the tool sits at the
+    // pointer, so it belongs to the output under the pointer.
+    let output = state.output_for_point(state.pointer_location.to_i32_round());
+    state.note_input_activity_on(&output);
     if state.open_menu.is_some() || state.switcher.is_some() || state.overview.is_some() {
         return;
     }
@@ -2199,8 +2245,7 @@ pub fn dispatch_libinput_event(state: &mut GenesisState, event: InputEvent<Libin
         }
         InputEvent::PointerAxis { event } => {
             let time = event.time_msec();
-            let (horizontal, vertical) = axis_amounts(&event);
-            pointer_axis(state, horizontal, vertical, time);
+            pointer_axis_full(state, axis_frame_from_event(&event, time));
         }
         InputEvent::TouchDown { event } => {
             let serial = state.next_serial();
@@ -2534,5 +2579,155 @@ mod tests {
         assert_eq!(resize_edge_for_zone(FrameZone::TitleBar), None);
         assert_eq!(resize_edge_for_zone(FrameZone::Button), None);
         assert_eq!(resize_edge_for_zone(FrameZone::Content), None);
+    }
+
+    /// A fake axis event for `axis_frame_from_event` tests: every
+    /// field is settable, so the v120 / source / stop / direction
+    /// rules are testable without a backend.
+    struct FakeAxisEvent {
+        amount_h: Option<f64>,
+        amount_v: Option<f64>,
+        v120_h: Option<f64>,
+        v120_v: Option<f64>,
+        source: AxisSource,
+        direction: AxisRelativeDirection,
+    }
+
+    impl FakeAxisEvent {
+        fn wheel(v120_v: f64) -> Self {
+            Self {
+                amount_h: None,
+                amount_v: None,
+                v120_h: None,
+                v120_v: Some(v120_v),
+                source: AxisSource::Wheel,
+                direction: AxisRelativeDirection::Identical,
+            }
+        }
+    }
+
+    impl smithay::backend::input::Event<smithay::backend::winit::WinitInput> for FakeAxisEvent {
+        fn time(&self) -> u64 {
+            0
+        }
+
+        fn device(&self) -> smithay::backend::winit::WinitVirtualDevice {
+            smithay::backend::winit::WinitVirtualDevice
+        }
+    }
+
+    impl PointerAxisEvent<smithay::backend::winit::WinitInput> for FakeAxisEvent {
+        fn amount(&self, axis: Axis) -> Option<f64> {
+            match axis {
+                Axis::Horizontal => self.amount_h,
+                Axis::Vertical => self.amount_v,
+            }
+        }
+
+        fn amount_v120(&self, axis: Axis) -> Option<f64> {
+            match axis {
+                Axis::Horizontal => self.v120_h,
+                Axis::Vertical => self.v120_v,
+            }
+        }
+
+        fn source(&self) -> AxisSource {
+            self.source
+        }
+
+        fn relative_direction(&self, _axis: Axis) -> AxisRelativeDirection {
+            self.direction
+        }
+    }
+
+    #[test]
+    fn axis_frame_wheel_v120() {
+        // A wheel click: no continuous amount, v120 -120 (one notch
+        // up). The frame carries the discrete steps + the Wheel
+        // source, and the continuous value falls back to v120/120.
+        let frame = axis_frame_from_event(&FakeAxisEvent::wheel(-120.0), 100);
+        assert_eq!(frame.vertical, Some(-1.0));
+        assert_eq!(frame.vertical_v120, Some(-120));
+        assert_eq!(frame.source, Some(AxisSource::Wheel));
+        assert!(!frame.vertical_stop);
+        assert!(!frame.horizontal_stop);
+    }
+
+    #[test]
+    fn axis_frame_finger_stop() {
+        // A finger scroll ending: a zero-value axis event with no
+        // v120 is the stop signal (libinput's convention).
+        let event = FakeAxisEvent {
+            amount_h: None,
+            amount_v: Some(0.0),
+            v120_h: None,
+            v120_v: None,
+            source: AxisSource::Finger,
+            direction: AxisRelativeDirection::Identical,
+        };
+        let frame = axis_frame_from_event(&event, 100);
+        assert!(frame.vertical_stop);
+        assert!(!frame.horizontal_stop);
+    }
+
+    #[test]
+    fn axis_frame_finger_nonzero_no_stop() {
+        // A finger scroll in progress: nonzero amount, no stop.
+        let event = FakeAxisEvent {
+            amount_h: None,
+            amount_v: Some(5.0),
+            v120_h: None,
+            v120_v: None,
+            source: AxisSource::Finger,
+            direction: AxisRelativeDirection::Identical,
+        };
+        let frame = axis_frame_from_event(&event, 100);
+        assert!(!frame.vertical_stop);
+        assert_eq!(frame.vertical, Some(5.0));
+    }
+
+    #[test]
+    fn axis_frame_wheel_zero_no_stop() {
+        // A zero never means stop for a wheel (a wheel click always
+        // carries a nonzero v120; a zero here is just no movement).
+        let event = FakeAxisEvent {
+            amount_h: None,
+            amount_v: Some(0.0),
+            v120_h: None,
+            v120_v: Some(0.0),
+            source: AxisSource::Wheel,
+            direction: AxisRelativeDirection::Identical,
+        };
+        let frame = axis_frame_from_event(&event, 100);
+        assert!(!frame.vertical_stop);
+    }
+
+    #[test]
+    fn axis_frame_continuous_amount_and_direction() {
+        // A continuous (pixel) scroll keeps its amount and passes
+        // the backend's relative direction through (natural
+        // scrolling reports Inverted on libinput).
+        let event = FakeAxisEvent {
+            amount_h: Some(2.5),
+            amount_v: Some(3.5),
+            v120_h: None,
+            v120_v: None,
+            source: AxisSource::Continuous,
+            direction: AxisRelativeDirection::Inverted,
+        };
+        let frame = axis_frame_from_event(&event, 100);
+        assert_eq!(frame.horizontal, Some(2.5));
+        assert_eq!(frame.vertical, Some(3.5));
+        assert_eq!(frame.horizontal_v120, None);
+        assert_eq!(frame.vertical_v120, None);
+        assert_eq!(frame.source, Some(AxisSource::Continuous));
+        assert_eq!(
+            frame.relative_direction,
+            (
+                AxisRelativeDirection::Inverted,
+                AxisRelativeDirection::Inverted
+            )
+        );
+        assert!(!frame.vertical_stop);
     }
 }
