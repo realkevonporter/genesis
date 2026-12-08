@@ -274,9 +274,11 @@ pub struct OpenMenu {
     pub menu_id: String,
     /// The session that opened it.
     pub session: SessionId,
-    /// The anchor the opener requested (menu-bar title position or
-    /// pointer). M2 computes the placed rect (clamp + flip) from this
-    /// anchor; the rect is not M1 state.
+    /// The anchor in global space (menu-bar title position or
+    /// pointer). `open_menu_by_id` / `open_menu_inline` translate
+    /// the opener's surface-local anchor by its window origin
+    /// before storing it; M2 computes the placed rect (clamp +
+    /// flip) from this anchor, the rect is not M1 state.
     pub x: i32,
     pub y: i32,
     /// Items for an ad-hoc popup (`menu-open` with inline `items`).
@@ -419,6 +421,13 @@ impl GenesisState {
         {
             return Err("unknown menu");
         }
+        // The anchor the opener sends is surface-local (the pointer
+        // position inside its own window); the menu levels read it
+        // as global (see `menu_levels`). Translate by the opener
+        // window's content origin — a session with no window (the
+        // shell, whose fullscreen surface sits at (0, 0)) keeps its
+        // anchor: it is already global.
+        let (x, y) = self.menu_anchor_global(session, x, y);
         // Phase C6: opening a menu closes the switcher and the
         // overview — the menu grab owns input from here, and the
         // overlays are mutually exclusive with it (the reverse is
@@ -444,6 +453,10 @@ impl GenesisState {
     /// `menu-open`). The items are not registered: they live on the
     /// open menu itself, under the synthetic [`INLINE_MENU_ID`].
     pub fn open_menu_inline(&mut self, session: &SessionId, items: Vec<MenuItem>, x: i32, y: i32) {
+        // Surface-local anchor → global (see `open_menu_by_id`):
+        // app context menus send the pointer position inside their
+        // own window; a session with no window keeps its anchor.
+        let (x, y) = self.menu_anchor_global(session, x, y);
         // Phase C6: opening a menu closes the switcher and the
         // overview (see `open_menu_by_id`).
         self.switcher_cancel();
@@ -460,6 +473,40 @@ impl GenesisState {
             scroll_offset: 0,
             submenu_hover: None,
         });
+    }
+
+    /// The global origin of the opening session's window content
+    /// (its surface location in the space), if the session has a
+    /// mapped toplevel. `None` for the shell — its fullscreen layer
+    /// surface sits at (0, 0) — and for a session with no window
+    /// yet: their anchors are already global.
+    fn menu_anchor_origin(&self, session: &SessionId) -> Option<Point<i32, Logical>> {
+        let record = self
+            .registry
+            .records()
+            .iter()
+            .find(|record| &record.session == session)?;
+        self.space.element_location(&record.window)
+    }
+
+    /// Translate a surface-local menu anchor into global space by
+    /// the opener window's content origin. Apps send the pointer
+    /// position inside their own surface (`Sevyn.openMenu` passes
+    /// the event's local x/y straight through); Genesis places the
+    /// menu from a global anchor (`menu_levels`), so without this
+    /// a right-click at local (200, 300) in a window at (643, 226)
+    /// opened the menu at global (200, 300) — up-left of the
+    /// cursor, over the desktop or another window. A session with
+    /// no window (the shell — system menu, dock menus) keeps its
+    /// anchor: its surface is fullscreen at (0, 0).
+    fn menu_anchor_global(&self, session: &SessionId, x: i32, y: i32) -> (i32, i32) {
+        match self.menu_anchor_origin(session) {
+            Some(origin) => {
+                let global = translate_menu_anchor(Point::from((x, y)), origin);
+                (global.x, global.y)
+            }
+            None => (x, y),
+        }
     }
 
     /// Close the open menu without a pick (bridge `menu-close`). Only
@@ -569,7 +616,11 @@ fn menu_levels(state: &GenesisState, open: &OpenMenu) -> Vec<MenuLevel> {
     // (0, 0)-based primary output — a menu anchored on the second
     // display clamps to the union, never off-screen, never shoved
     // onto the wrong display. Hit-testing reads these same levels
-    // (`open_menu_levels`), so it stays in global space too.
+    // (`open_menu_levels`), so it stays in global space too. The
+    // stored anchor IS global: `open_menu_by_id` /
+    // `open_menu_inline` translate the opener's surface-local
+    // anchor by its window origin first (a session with no window
+    // — the shell — anchors at (0, 0) already).
     let rect = place_menu_in(
         Point::from((open.x, open.y)),
         width,
@@ -1221,6 +1272,16 @@ pub fn menu_content_height(items: &[MenuItem]) -> i32 {
         })
         .sum();
     MENU_PADDING * 2 + rows
+}
+
+/// A surface-local menu anchor plus the opener window's global
+/// content origin is the global anchor. Pure function, unit-tested
+/// below (`menu_anchor_translates_by_opener_window_origin`).
+fn translate_menu_anchor(
+    local: Point<i32, Logical>,
+    origin: Point<i32, Logical>,
+) -> Point<i32, Logical> {
+    Point::from((local.x + origin.x, local.y + origin.y))
 }
 
 /// The placed rect for a menu anchored at `anchor` (a menu-bar
@@ -2660,6 +2721,60 @@ mod tests {
             .iter()
             .find(|event| event["event"] == "menu-dismissed")
             .map(|event| event["menu"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn menu_anchor_translates_by_opener_window_origin() {
+        // The m9 example geometry from the drag/drop diagnosis: a
+        // right-click at local (200, 300) in a Files window at
+        // global origin (643, 226) must open the menu at global
+        // (843, 526). Without the translate it opened at global
+        // (200, 300) — up-left of the cursor, over the desktop or
+        // another window.
+        assert_eq!(
+            translate_menu_anchor(Point::from((200, 300)), Point::from((643, 226))),
+            Point::from((843, 526))
+        );
+        // The shell's fullscreen surface sits at (0, 0), so its
+        // anchors are already global.
+        assert_eq!(
+            translate_menu_anchor(Point::from((100, 100)), Point::from((0, 0))),
+            Point::from((100, 100))
+        );
+    }
+
+    #[test]
+    fn menu_anchor_origin_is_none_without_a_window() {
+        // A session with no toplevel (the shell: fullscreen layer
+        // surface, not a window) has no origin to translate by.
+        let state = test_state();
+        assert_eq!(state.menu_anchor_origin(&test_session()), None);
+    }
+
+    #[test]
+    fn menu_open_without_window_keeps_anchor() {
+        // The shell's anchors are already global — opening with no
+        // window registered must store them unchanged, or the
+        // system menu and the dock menus would shift by a phantom
+        // origin. The placed rect is the anchor itself here (the
+        // 220x129 menu at (100, 100) fits inside the 1280x800
+        // output without clamping).
+        let mut state = test_state();
+        open_test_menu(&mut state);
+        let levels = state.open_menu_levels();
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0].rect.loc, Point::from((100, 100)));
+    }
+
+    #[test]
+    fn menu_open_inline_without_window_keeps_anchor() {
+        // Same passthrough for the ad-hoc path every app context
+        // menu takes (`menu-open` with inline items).
+        let mut state = test_state();
+        state.open_menu_inline(&test_session(), vec![item("copy")], 400, 300);
+        let levels = state.open_menu_levels();
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0].rect.loc, Point::from((400, 300)));
     }
 
     #[test]
