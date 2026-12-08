@@ -2799,8 +2799,17 @@ fn insert_drm_notifier_source(
             DrmEvent::VBlank(crtc) => {
                 if let Some(device) = data.drm.device_mut(dev_id) {
                     if let Some(output) = device.outputs.iter_mut().find(|o| o.crtc == crtc) {
-                        if let Err(err) = output.compositor.frame_submitted() {
-                            diag!("frame_submitted failed: {err:?}");
+                        // A frame was just presented: this is the frame
+                        // boundary for the interactive-resize throttle
+                        // (Option B — see `grabs.rs`): at most one
+                        // configure per presented frame, with the
+                        // latest recorded size. `Ok(None)` means no
+                        // frame was pending, so nothing was presented
+                        // and nothing flushes.
+                        match output.compositor.frame_submitted() {
+                            Ok(Some(_)) => data.state.flush_pending_resize_configure(),
+                            Ok(None) => {}
+                            Err(err) => diag!("frame_submitted failed: {err:?}"),
                         }
                     }
                 }

@@ -131,6 +131,7 @@ use crate::{
     drm::DrmRenderer,
     foreign_toplevel::{ForeignToplevelManagerGlobalData, ForeignToplevelManagerState},
     frame::{CachedFrameBuffer, CachedShadowBuffer, FrameButton},
+    grabs::PendingResize,
     icon::IconCache,
     input_method::ImeState,
     marker,
@@ -548,6 +549,12 @@ pub struct GenesisState {
     pub keyboard_focus_id: Option<u64>,
     /// Set when a frame needs presenting (commit, new surface, resize…).
     pub needs_redraw: bool,
+    /// The latest interactive-resize geometry recorded by
+    /// `ResizeGrab::motion`, waiting for the next output frame (Option
+    /// B — see `grabs.rs`): at most one configure per frame, latest
+    /// size wins. `None` when no resize drag has recorded a geometry
+    /// since the last frame boundary.
+    pub pending_resize_configure: Option<PendingResize>,
     /// Frames presented since start (for the `FIRST FRAME` marker).
     pub frames_presented: u64,
     /// Monotonic start time, for `wl_surface.frame` callbacks.
@@ -1445,6 +1452,7 @@ impl GenesisState {
             pointer_focus_lock: false,
             keyboard_focus_id: None,
             needs_redraw: true,
+            pending_resize_configure: None,
             frames_presented: 0,
             start_time: std::time::Instant::now(),
             idle_notifier_state,

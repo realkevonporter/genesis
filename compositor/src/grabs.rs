@@ -329,9 +329,15 @@ impl PointerGrab<GenesisState> for MoveGrab {
 
 /// Interactive resize: the window's size follows the pointer from
 /// its grab start, per the requested edge(s); left/top edges move
-/// the origin with the size. The new size is applied via a
-/// configure on every motion (the client acks and commits; the
-/// commit is what the check asserts on).
+/// the origin with the size. The new size is applied via a configure
+/// at most once per output frame, with the latest computed size
+/// (Option B — see `PendingResize`): `motion` only records the
+/// latest geometry, and the frame boundary sends it (the DRM
+/// backend's VBlank, the nested backend's render). Sending one
+/// configure per motion (~125/s) outran the client's per-configure
+/// re-layout + blocking present, so the configure queue grew and the
+/// window trailed the pointer (resize lag). The client acks and
+/// commits; the commit is what the check asserts on.
 pub struct ResizeGrab {
     window: Window,
     toplevel: ToplevelSurface,
@@ -367,6 +373,117 @@ impl ResizeGrab {
     }
 }
 
+/// The latest interactive-resize geometry recorded during a drag,
+/// waiting for the next output frame (Option B — the resize-lag
+/// complement). `ResizeGrab::motion` overwrites it on every motion;
+/// the frame boundary drains it with at most one configure carrying
+/// the latest size, so a fast drag cannot outrun the client's
+/// per-configure re-layout + present. Kept on `GenesisState` (not
+/// on the grab) because the frame boundary lives in the backends,
+/// which cannot reach the active grab.
+pub(crate) struct PendingResize {
+    toplevel: ToplevelSurface,
+    window: Window,
+    size: Size<i32, Logical>,
+    loc: Point<i32, Logical>,
+    /// The window-local geometry loc at grab start (`start_geometry.loc`,
+    /// usually (0, 0)) — carried so the flush can preserve `motion`'s
+    /// exact `map_element` condition (`new_loc != start.loc`).
+    start_loc: Point<i32, Logical>,
+}
+
+impl GenesisState {
+    /// Send the pending interactive-resize configure, if any (the
+    /// frame-boundary flush for Option B). A no-op when nothing is
+    /// pending. The window is re-checked alive first: it may have
+    /// died between the motion that recorded the geometry and this
+    /// frame, and a configure to a dead toplevel must not go out.
+    /// Sets `needs_redraw` so the moved frame is presented.
+    pub(crate) fn flush_pending_resize_configure(&mut self) {
+        let Some(pending) = self.pending_resize_configure.take() else {
+            return;
+        };
+        if !window_alive(self, &pending.window) {
+            return;
+        }
+        pending.toplevel.with_pending_state(|state| {
+            state.size = Some(pending.size);
+        });
+        pending.toplevel.send_configure();
+        if pending.loc != pending.start_loc {
+            self.space.map_element(pending.window, pending.loc, false);
+        }
+        self.needs_redraw = true;
+    }
+}
+
+/// The resize geometry for a pointer delta: whole-pixel size per
+/// edge, clamped to `MIN_RESIZE_W/H` and the output union, with
+/// left/top edges moving the origin so the opposite edge stays put.
+/// Pure — the unit tests pin the rounding / clamp / origin rules
+/// `motion` relies on, so the throttle cannot silently change them.
+fn resize_geometry(
+    start: Rectangle<i32, Logical>,
+    start_location: Point<i32, Logical>,
+    edges: ResizeEdge,
+    dx: i32,
+    dy: i32,
+    union: Rectangle<i32, Logical>,
+) -> (Size<i32, Logical>, Point<i32, Logical>) {
+    let mut w = start.size.w;
+    let mut h = start.size.h;
+    match edges {
+        ResizeEdge::Top => h = start.size.h - dy,
+        ResizeEdge::Bottom => h = start.size.h + dy,
+        ResizeEdge::Left => w = start.size.w - dx,
+        ResizeEdge::Right => w = start.size.w + dx,
+        ResizeEdge::TopLeft => {
+            w = start.size.w - dx;
+            h = start.size.h - dy;
+        }
+        ResizeEdge::BottomLeft => {
+            w = start.size.w - dx;
+            h = start.size.h + dy;
+        }
+        ResizeEdge::TopRight => {
+            w = start.size.w + dx;
+            h = start.size.h - dy;
+        }
+        ResizeEdge::BottomRight => {
+            w = start.size.w + dx;
+            h = start.size.h + dy;
+        }
+        ResizeEdge::None => {}
+        // Non-exhaustive: a future protocol value resizes nothing.
+        _ => {}
+    }
+    // P3 (extend): a resize may grow the window up to the union,
+    // not just the primary — a window on the second display
+    // resizes against the desktop it is on. In mirror the union
+    // is the primary's rect, unchanged.
+    w = w.clamp(MIN_RESIZE_W, union.size.w);
+    h = h.clamp(MIN_RESIZE_H, union.size.h);
+    // Left/top edges move the origin with the size, so the
+    // opposite edge stays put. The origin anchors on the space
+    // element location at grab start (see `start_location`),
+    // not on the window-local geometry loc.
+    let mut x = start_location.x;
+    let mut y = start_location.y;
+    if matches!(
+        edges,
+        ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
+    ) {
+        x = (start_location.x + (start.size.w - w)).max(union.loc.x);
+    }
+    if matches!(
+        edges,
+        ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight
+    ) {
+        y = (start_location.y + (start.size.h - h)).max(union.loc.y);
+    }
+    (Size::from((w, h)), Point::from((x, y)))
+}
+
 impl PointerGrab<GenesisState> for ResizeGrab {
     fn motion(
         &mut self,
@@ -382,69 +499,30 @@ impl PointerGrab<GenesisState> for ResizeGrab {
         }
         let dx = (event.location.x - self.start_data.location.x).round() as i32;
         let dy = (event.location.y - self.start_data.location.y).round() as i32;
-        let start = self.start_geometry;
-        let mut w = start.size.w;
-        let mut h = start.size.h;
-        match self.edges {
-            ResizeEdge::Top => h = start.size.h - dy,
-            ResizeEdge::Bottom => h = start.size.h + dy,
-            ResizeEdge::Left => w = start.size.w - dx,
-            ResizeEdge::Right => w = start.size.w + dx,
-            ResizeEdge::TopLeft => {
-                w = start.size.w - dx;
-                h = start.size.h - dy;
-            }
-            ResizeEdge::BottomLeft => {
-                w = start.size.w - dx;
-                h = start.size.h + dy;
-            }
-            ResizeEdge::TopRight => {
-                w = start.size.w + dx;
-                h = start.size.h - dy;
-            }
-            ResizeEdge::BottomRight => {
-                w = start.size.w + dx;
-                h = start.size.h + dy;
-            }
-            ResizeEdge::None => {}
-            // Non-exhaustive: a future protocol value resizes nothing.
-            _ => {}
-        }
-        // P3 (extend): a resize may grow the window up to the union,
-        // not just the primary — a window on the second display
-        // resizes against the desktop it is on. In mirror the union
-        // is the primary's rect, unchanged.
-        let union = data.union_rect();
-        w = w.clamp(MIN_RESIZE_W, union.size.w);
-        h = h.clamp(MIN_RESIZE_H, union.size.h);
-        // Left/top edges move the origin with the size, so the
-        // opposite edge stays put. The origin anchors on the space
-        // element location at grab start (see `start_location`),
-        // not on the window-local geometry loc.
-        let mut x = self.start_location.x;
-        let mut y = self.start_location.y;
-        if matches!(
+        let (new_size, new_loc) = resize_geometry(
+            self.start_geometry,
+            self.start_location,
             self.edges,
-            ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
-        ) {
-            x = (self.start_location.x + (start.size.w - w)).max(union.loc.x);
-        }
-        if matches!(
-            self.edges,
-            ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight
-        ) {
-            y = (self.start_location.y + (start.size.h - h)).max(union.loc.y);
-        }
-        let new_size = Size::from((w, h));
-        let new_loc = Point::from((x, y));
-        if new_size != start.size || new_loc != self.start_location {
-            self.toplevel.with_pending_state(|state| {
-                state.size = Some(new_size);
+            dx,
+            dy,
+            data.union_rect(),
+        );
+        if new_size != self.start_geometry.size || new_loc != self.start_location {
+            // Option B (resize lag): record only the latest geometry
+            // — the configure goes out at the next output frame, at
+            // most one per frame (see `flush_pending_resize_configure`).
+            // Sending one per motion outran the client's per-configure
+            // re-layout + blocking present, so the configure queue
+            // grew and the window trailed the pointer. `needs_redraw`
+            // still fires here, so the frame that flushes the
+            // configure is actually produced.
+            data.pending_resize_configure = Some(PendingResize {
+                toplevel: self.toplevel.clone(),
+                window: self.window.clone(),
+                size: new_size,
+                loc: new_loc,
+                start_loc: self.start_geometry.loc,
             });
-            self.toplevel.send_configure();
-            if new_loc != start.loc {
-                data.space.map_element(self.window.clone(), new_loc, false);
-            }
             data.needs_redraw = true;
         }
     }
@@ -467,6 +545,11 @@ impl PointerGrab<GenesisState> for ResizeGrab {
     ) {
         handle.button(data, event);
         if event.button == BTN_LEFT && event.state == ButtonState::Released {
+            // The drag's final geometry must reach the client even
+            // if no frame boundary follows: flush any configure
+            // still waiting for the next frame before the grab ends,
+            // so the window never rests at a stale size.
+            data.flush_pending_resize_configure();
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }
@@ -564,7 +647,13 @@ impl PointerGrab<GenesisState> for ResizeGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut GenesisState) {}
+    fn unset(&mut self, data: &mut GenesisState) {
+        // The grab ended without a release flush (the window died,
+        // the grab was replaced): drop any configure still waiting
+        // for a frame — its window is gone or another grab owns the
+        // pointer now, so the geometry must not go out.
+        data.pending_resize_configure.take();
+    }
 }
 
 /// Build the grab-start data for a move/resize request: the
@@ -1037,4 +1126,112 @@ pub fn start_menu_grabs(data: &mut GenesisState) {
         focus: keyboard.current_focus(),
     };
     keyboard.set_grab(data, MenuKeyboardGrab::new(keyboard_start_data), serial);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new(Point::from((x, y)), Size::from((w, h)))
+    }
+
+    /// The grab-start geometry / location for a 640x480 window at (100, 100)
+    /// on a 1920x1080 output.
+    fn start() -> (
+        Rectangle<i32, Logical>,
+        Point<i32, Logical>,
+        Rectangle<i32, Logical>,
+    ) {
+        (
+            rect(0, 0, 640, 480),
+            Point::from((100, 100)),
+            rect(0, 0, 1920, 1080),
+        )
+    }
+
+    #[test]
+    fn resize_geometry_right_edge_grows_and_keeps_origin() {
+        let (start_geo, start_loc, union) = start();
+        let (size, loc) = resize_geometry(start_geo, start_loc, ResizeEdge::Right, 50, 0, union);
+        assert_eq!(size, Size::from((690, 480)));
+        assert_eq!(loc, Point::from((100, 100)));
+    }
+
+    #[test]
+    fn resize_geometry_left_edge_moves_origin_with_size() {
+        let (start_geo, start_loc, union) = start();
+        // Drag left: the window grows leftwards, the origin moves with it.
+        let (size, loc) = resize_geometry(start_geo, start_loc, ResizeEdge::Left, -50, 0, union);
+        assert_eq!(size, Size::from((690, 480)));
+        assert_eq!(loc, Point::from((50, 100)));
+        // Drag right: the window shrinks from the left, the origin follows.
+        let (size, loc) = resize_geometry(start_geo, start_loc, ResizeEdge::Left, 100, 0, union);
+        assert_eq!(size, Size::from((540, 480)));
+        assert_eq!(loc, Point::from((200, 100)));
+    }
+
+    #[test]
+    fn resize_geometry_top_edge_moves_origin_with_size() {
+        let (start_geo, start_loc, union) = start();
+        let (size, loc) = resize_geometry(start_geo, start_loc, ResizeEdge::Top, 0, 30, union);
+        assert_eq!(size, Size::from((640, 450)));
+        assert_eq!(loc, Point::from((100, 130)));
+    }
+
+    #[test]
+    fn resize_geometry_bottom_right_grows_both() {
+        let (start_geo, start_loc, union) = start();
+        let (size, loc) = resize_geometry(
+            start_geo,
+            start_loc,
+            ResizeEdge::BottomRight,
+            100,
+            50,
+            union,
+        );
+        assert_eq!(size, Size::from((740, 530)));
+        assert_eq!(loc, Point::from((100, 100)));
+    }
+
+    #[test]
+    fn resize_geometry_clamps_to_min_size() {
+        let (start_geo, start_loc, union) = start();
+        // A wild drag inwards never goes below the 320x200 floor.
+        let (size, _) = resize_geometry(
+            start_geo,
+            start_loc,
+            ResizeEdge::BottomRight,
+            -1000,
+            -1000,
+            union,
+        );
+        assert_eq!(size, Size::from((320, 200)));
+    }
+
+    #[test]
+    fn resize_geometry_clamps_to_output_union() {
+        let (start_geo, start_loc, union) = start();
+        // A wild drag outwards never grows past the output union.
+        let (size, _) = resize_geometry(
+            start_geo,
+            start_loc,
+            ResizeEdge::BottomRight,
+            5000,
+            5000,
+            union,
+        );
+        assert_eq!(size, Size::from((1920, 1080)));
+        // The origin never leaves the union either.
+        let (_, loc) = resize_geometry(start_geo, start_loc, ResizeEdge::Left, -5000, 0, union);
+        assert_eq!(loc.x, 0);
+    }
+
+    #[test]
+    fn resize_geometry_no_motion_is_identity() {
+        let (start_geo, start_loc, union) = start();
+        let (size, loc) = resize_geometry(start_geo, start_loc, ResizeEdge::Right, 0, 0, union);
+        assert_eq!(size, Size::from((640, 480)));
+        assert_eq!(loc, Point::from((100, 100)));
+    }
 }
