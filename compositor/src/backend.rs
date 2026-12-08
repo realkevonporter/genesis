@@ -499,6 +499,14 @@ fn render_frame(
     backend: &mut WinitGraphicsBackend<GlesRenderer>,
     size: Size<i32, Physical>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Interactive resize (Option B): the frame boundary for the
+    // nested backend — the submit below blocks on the parent
+    // compositor's vsync ("The parent compositor does the vsync for
+    // us"), so one render is one output frame, and flushing the
+    // pending resize configure here sends at most one per frame with
+    // the latest size (see `grabs.rs`). A no-op when nothing is
+    // pending; the damage-skip below still consumes `needs_redraw`.
+    state.flush_pending_resize_configure();
     // The buffer age is read before the bind: the EGL surface
     // persists across binds, so the age is meaningful from the
     // second frame on; the first frame reads None and takes 0
