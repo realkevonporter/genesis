@@ -180,7 +180,7 @@ use smithay::{
         renderer::{
             element::{
                 memory::MemoryRenderBufferRenderElement, surface::WaylandSurfaceRenderElement,
-                utils::CropRenderElement, Element, RenderElement, Wrap,
+                utils::CropRenderElement, Element, Kind, RenderElement, Wrap,
             },
             gles::{GlesRenderer, GlesTexProgram, GlesTexture},
             pixman::PixmanRenderer,
@@ -1693,6 +1693,30 @@ fn assemble_drm_scene<E>(cursor: Option<E>, popups: Vec<E>, space: Vec<E>) -> Ve
     elements
 }
 
+/// Re-insert the cursor element at the front of the scene list
+/// (topmost in front-to-back order), after the overlay insertions.
+/// Every overlay insertion (`insert_menu_elements`,
+/// `insert_switcher_elements`, `insert_overview_elements`,
+/// `insert_snap_preview_elements`, `insert_drag_elements`) prepends
+/// its elements in front of the list — in front of the cursor
+/// `assemble_drm_scene` put first — so without this the menu, the
+/// switcher, the overview, the snap preview, and the drag icon all
+/// render above the cursor (Issue 3: the cursor is hidden under
+/// every open menu on the GF65). A no-op when the scene has no
+/// cursor element (hidden cursor, or the pointer on another output).
+/// The cursor is the one element marked `Kind::Cursor` (see
+/// `render::cursor_element` / `render::default_cursor_element`).
+fn bring_cursor_to_front<E: Element>(mut elements: Vec<E>) -> Vec<E> {
+    let cursor_pos = elements
+        .iter()
+        .position(|element| element.kind() == Kind::Cursor);
+    if let Some(pos) = cursor_pos {
+        let cursor = elements.remove(pos);
+        elements.insert(0, cursor);
+    }
+    elements
+}
+
 /// Collect the DRM scene's element list (cursor + popups + space +
 /// adopted), in front-to-back order (topmost first) — the order
 /// `DrmCompositor::render_frame` requires. Shared by the presented
@@ -2091,6 +2115,17 @@ fn collect_drm_elements_gles(
     // (topmost) — the icon above the highlight, both above the
     // target window. A no-op when no drag is active.
     elements = crate::drag::insert_drag_elements(state, renderer, elements, scale, output_geo);
+    // Issue 3 (drag/drop/focus): the cursor back on top — every
+    // overlay insertion above prepended in front of the cursor
+    // `assemble_drm_scene` put first, so the menu, switcher,
+    // overview, snap preview, and drag icon all rendered above it.
+    // Re-inserted here, after the last insertion and before the
+    // animation wrap (which preserves order), so the cursor stays
+    // the first element of the presented frame. The Pixman path
+    // needs no equivalent: it never inserts overlays, so its cursor
+    // is already first — though it never renders menus at all, which
+    // is a separate gap (see the PR body).
+    elements = bring_cursor_to_front(elements);
     // C9 Pass B: wrap transform-animating windows in
     // Relocate<Rescale<...>> around their animated centers — last,
     // after every insertion, so the menu / switcher / overview /
@@ -4489,6 +4524,52 @@ mod tests {
         let expected = vec![popup.id().clone(), space.id().clone()];
         let assembled = assemble_drm_scene(None, vec![popup], vec![space]);
         let actual: Vec<Id> = assembled.iter().map(|e| e.id().clone()).collect();
+        assert_eq!(actual, expected);
+    }
+
+    /// `bring_cursor_to_front` restores the cursor to the front
+    /// after the overlay insertions prepend in front of it (Issue
+    /// 3): a scene of [menu, cursor, popup, space] — the order
+    /// `collect_drm_elements_gles` produces with a menu open — comes
+    /// back as [cursor, menu, popup, space], and a scene with no
+    /// cursor is unchanged.
+    #[test]
+    fn bring_cursor_to_front_restores_cursor_first() {
+        use smithay::backend::renderer::element::solid::SolidColorRenderElement;
+        use smithay::backend::renderer::element::{Id, Kind};
+        use smithay::backend::renderer::utils::CommitCounter;
+        use smithay::utils::{Point, Rectangle, Size};
+
+        fn solid(kind: Kind) -> SolidColorRenderElement {
+            SolidColorRenderElement::new(
+                Id::new(),
+                Rectangle::new(Point::from((0, 0)), Size::from((10, 10))),
+                CommitCounter::default(),
+                Color32F::new(1.0, 0.0, 0.0, 1.0),
+                kind,
+            )
+        }
+
+        let menu = solid(Kind::Unspecified);
+        let cursor = solid(Kind::Cursor);
+        let popup = solid(Kind::Unspecified);
+        let space = solid(Kind::Unspecified);
+        let expected = vec![
+            cursor.id().clone(),
+            menu.id().clone(),
+            popup.id().clone(),
+            space.id().clone(),
+        ];
+        let ordered = bring_cursor_to_front(vec![menu, cursor, popup, space]);
+        let actual: Vec<Id> = ordered.iter().map(|e| e.id().clone()).collect();
+        assert_eq!(actual, expected);
+
+        // No cursor: the list is unchanged.
+        let a = solid(Kind::Unspecified);
+        let b = solid(Kind::Unspecified);
+        let expected = vec![a.id().clone(), b.id().clone()];
+        let ordered = bring_cursor_to_front(vec![a, b]);
+        let actual: Vec<Id> = ordered.iter().map(|e| e.id().clone()).collect();
         assert_eq!(actual, expected);
     }
 
