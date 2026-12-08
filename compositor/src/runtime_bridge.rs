@@ -231,10 +231,14 @@ struct BridgeRequest {
     /// Inline items (`menu-open` for an ad-hoc popup).
     items: Option<Vec<crate::menu::MenuItem>>,
     /// The anchor (`menu-open` only) / the frame origin
-    /// (`window-move` only).
+    /// (`window-move` only). The `menu-open` anchor is
+    /// surface-local — the pointer position inside the opener's
+    /// own window; Genesis translates it by the opener window's
+    /// origin before placing the menu (see `menu.rs`
+    /// `menu_anchor_global`).
     x: Option<i32>,
     /// The anchor (`menu-open` only) / the frame origin
-    /// (`window-move` only).
+    /// (`window-move` only). Surface-local, as `x`.
     y: Option<i32>,
     /// The surface id, for the `window-*` ops only: the exact window
     /// to act on. When absent the op resolves by `session` instead
