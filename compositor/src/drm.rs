@@ -349,6 +349,93 @@ fn intersect_dmabuf_formats(sets: &[FormatSet]) -> FormatSet {
     acc
 }
 
+/// The feedback formats for a primary renderer plus zero or more
+/// secondary renderers: the intersection of all their format sets.
+/// Split out from `rebuild_dmabuf_feedback` so the rebuild path's
+/// core computation is unit-testable without a renderer: adding a
+/// device narrows the set, removing one widens it again.
+fn feedback_formats(primary: &FormatSet, secondaries: &[FormatSet]) -> FormatSet {
+    let mut sets: Vec<FormatSet> = Vec::with_capacity(secondaries.len() + 1);
+    sets.push(primary.clone());
+    sets.extend(secondaries.iter().cloned());
+    intersect_dmabuf_formats(&sets)
+}
+
+/// Rebuild the client-facing dmabuf feedback from the currently
+/// claimed devices and push it to the advertised global (HDMI
+/// defect 1, hotplug half).
+///
+/// Step 8 of `run_standalone` builds the feedback once from the
+/// devices claimed at startup; a TV plugged in after boot is
+/// claimed later (`claim_new_device`) and was never folded in, so
+/// clients kept allocating Intel-tiled dmabufs the secondary
+/// renderer drops. Call this whenever the device set changes —
+/// after a hotplug claim and after a device removal — and the
+/// intersection is recomputed and pushed to every client that
+/// bound the default feedback (Smithay `set_default_feedback`
+/// sends the new feedback to all known feedback objects and is a
+/// no-op when nothing changed).
+///
+/// On first call (`state.dmabuf_global` is `None`, i.e. step 8)
+/// the global is created; later calls update it in place. Clients
+/// allocate against the feedback they received at surface
+/// creation, so already-running apps pick the new feedback up on
+/// relaunch (or on their next buffer allocation after the feedback
+/// event); the shell, if on the SHM path, is unaffected either
+/// way. A mode flip (`apply_display_mode_change`) needs no call:
+/// it changes no device, so the intersection is unchanged.
+/// Returns an error string when the formats cannot be read or the
+/// feedback cannot be built — the caller decides whether that is
+/// fatal (startup) or a `diag!` (hotplug).
+fn rebuild_dmabuf_feedback(
+    state: &mut GenesisState,
+    devices: &[DrmDeviceState],
+    dh: &DisplayHandle,
+) -> Result<(), String> {
+    let Some(main_device) = devices.first() else {
+        return Err("no DRM devices claimed".to_string());
+    };
+    let main_device = main_device
+        .device_fd
+        .dev_id()
+        .map_err(|err| format!("cannot read DRM device id: {err}"))?;
+    let Some(primary_renderer) = state.drm_renderer.as_ref() else {
+        return Err("no primary DRM renderer".to_string());
+    };
+    let mut secondary_formats: Vec<FormatSet> = Vec::with_capacity(devices.len().saturating_sub(1));
+    for device in devices.iter().skip(1) {
+        let Some(renderer) = device.renderer.as_ref() else {
+            return Err(format!(
+                "no renderer on secondary DRM device {}",
+                device.dev_id
+            ));
+        };
+        secondary_formats.push(renderer.dmabuf_formats());
+    }
+    let formats = feedback_formats(&primary_renderer.dmabuf_formats(), &secondary_formats);
+    marker!(
+        "DMABUF FEEDBACK devices={} formats={}",
+        secondary_formats.len() + 1,
+        formats.iter().count()
+    );
+    let feedback = DmabufFeedbackBuilder::new(main_device, formats)
+        .build()
+        .map_err(|err| format!("cannot build dmabuf feedback: {err}"))?;
+    match &state.dmabuf_global {
+        Some(global) => {
+            state.dmabuf_state.set_default_feedback(global, &feedback);
+        }
+        None => {
+            state.dmabuf_global = Some(
+                state
+                    .dmabuf_state
+                    .create_global_with_default_feedback::<GenesisState>(dh, &feedback),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The GBM swapchain allocator behind the DRM compositor.
 /// (`GbmAllocator<A>` is generic over the fd type `A`, wrapping a
 /// `GbmDevice<A>` internally.)
@@ -3879,42 +3966,9 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
     // renderer (HDMI defect 1: the secondary renderer silently
     // drops surfaces whose Intel-tiled dmabufs it cannot import).
     // An empty intersection advertises the empty set and clients
-    // fall back to SHM.
-    let main_device = devices[0]
-        .device_fd
-        .dev_id()
-        .map_err(|err| format!("cannot read DRM device id: {err}"))?;
-    let mut all_formats: Vec<FormatSet> = Vec::with_capacity(devices.len());
-    all_formats.push(
-        state
-            .drm_renderer
-            .as_ref()
-            .expect("renderer just installed")
-            .dmabuf_formats(),
-    );
-    for device in devices.iter().skip(1) {
-        all_formats.push(
-            device
-                .renderer
-                .as_ref()
-                .expect("secondary renderer installed")
-                .dmabuf_formats(),
-        );
-    }
-    let feedback_formats = intersect_dmabuf_formats(&all_formats);
-    marker!(
-        "DMABUF FEEDBACK devices={} formats={}",
-        all_formats.len(),
-        feedback_formats.iter().count()
-    );
-    let feedback = DmabufFeedbackBuilder::new(main_device, feedback_formats)
-        .build()
-        .map_err(|err| format!("cannot build dmabuf feedback: {err}"))?;
-    state.dmabuf_global = Some(
-        state
-            .dmabuf_state
-            .create_global_with_default_feedback::<GenesisState>(&dh, &feedback),
-    );
+    // fall back to SHM. The same helper re-runs on hotplug, when
+    // the device set changes (see `rebuild_dmabuf_feedback`).
+    rebuild_dmabuf_feedback(&mut state, &devices, &dh)?;
 
     // 8. The bridge socket (same channel as nested mode).
     let bridge = BridgeServer::bind(&runtime_dir, config.runtime_pid)?;
@@ -3986,6 +4040,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                 // Computed before the mutable borrows below: the
                 // mirror size is a value, copied out here.
                 let mirror_size = data.drm.mirror_mode_size();
+                let devices_before = data.drm.devices.len();
                 claim_new_device(
                     &mut data.drm.session,
                     &mut data.drm.devices,
@@ -4001,6 +4056,19 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     &mut data.next_output_number,
                     mirror_size,
                 );
+                // Hotplug claim changes the device set: the dmabuf
+                // feedback was built at startup from the startup
+                // set only, so rebuild it to include the new
+                // device (HDMI defect 1 — a TV plugged in after
+                // boot). A claim that adds no device (no connected
+                // connector) leaves the feedback untouched.
+                if data.drm.devices.len() != devices_before {
+                    if let Err(err) =
+                        rebuild_dmabuf_feedback(&mut data.state, &data.drm.devices, &dh)
+                    {
+                        diag!("cannot rebuild dmabuf feedback after hotplug: {err}");
+                    }
+                }
             }
             UdevEvent::Changed { device_id } => {
                 let dh = data.display.handle();
@@ -4026,6 +4094,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                             "DRM device changed: id {device_id} (was skipped); claiming {}",
                             path.display()
                         );
+                        let devices_before = data.drm.devices.len();
                         claim_new_device(
                             &mut data.drm.session,
                             &mut data.drm.devices,
@@ -4041,6 +4110,17 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                             &mut data.next_output_number,
                             mirror_size,
                         );
+                        // Same device-set change as the `Added` arm:
+                        // rebuild the feedback so the newly claimed
+                        // device's formats constrain client buffers
+                        // (HDMI defect 1).
+                        if data.drm.devices.len() != devices_before {
+                            if let Err(err) =
+                                rebuild_dmabuf_feedback(&mut data.state, &data.drm.devices, &dh)
+                            {
+                                diag!("cannot rebuild dmabuf feedback after hotplug: {err}");
+                            }
+                        }
                     } else {
                         diag!("DRM device changed: id {device_id} (not claimed)");
                     }
@@ -4105,6 +4185,14 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     drop(output);
                 }
                 diag!("DRM device removed: id {device_id} (secondary; session continues)");
+                // The device set shrank: rebuild the feedback so
+                // clients allocate against the wider intersection
+                // of the remaining devices (HDMI defect 1 — the
+                // removed device's constraints no longer apply).
+                let dh = data.display.handle();
+                if let Err(err) = rebuild_dmabuf_feedback(&mut data.state, &data.drm.devices, &dh) {
+                    diag!("cannot rebuild dmabuf feedback after device removal: {err}");
+                }
             }
         },
     )?;
@@ -4476,6 +4564,57 @@ mod tests {
     #[test]
     fn dmabuf_feedback_intersection_empty_input_is_empty() {
         assert!(intersect_dmabuf_formats(&[]).iter().next().is_none());
+    }
+
+    /// The rebuild path's core computation (primary + secondaries):
+    /// plugging in a second device narrows the feedback to the
+    /// pairs every device can import — the hotplug half of HDMI
+    /// defect 1. Same GF65 shape as the intersection test, through
+    /// the entry point the rebuild helper uses.
+    #[test]
+    fn dmabuf_feedback_rebuild_adds_new_device_narrows() {
+        let intel = formats(&[
+            (Fourcc::Xrgb8888, Modifier::I915_y_tiled),
+            (Fourcc::Xrgb8888, Modifier::Linear),
+            (Fourcc::Argb8888, Modifier::I915_y_tiled),
+            (Fourcc::Argb8888, Modifier::Linear),
+        ]);
+        let pixman = formats(&[
+            (Fourcc::Xrgb8888, Modifier::Linear),
+            (Fourcc::Argb8888, Modifier::Linear),
+        ]);
+        assert_eq!(
+            sorted(&feedback_formats(&intel, &[pixman])),
+            sorted(&formats(&[
+                (Fourcc::Xrgb8888, Modifier::Linear),
+                (Fourcc::Argb8888, Modifier::Linear),
+            ]))
+        );
+    }
+
+    /// The removal half: when a device leaves, the feedback widens
+    /// again to the intersection of the devices that remain — the
+    /// removed device's constraints stop applying, so clients can
+    /// allocate the tiled formats again.
+    #[test]
+    fn dmabuf_feedback_rebuild_removes_device_widens() {
+        let primary = formats(&[
+            (Fourcc::Xrgb8888, Modifier::Linear),
+            (Fourcc::Argb8888, Modifier::Linear),
+        ]);
+        let narrow = formats(&[(Fourcc::Xrgb8888, Modifier::Linear)]);
+        let wide = formats(&[
+            (Fourcc::Xrgb8888, Modifier::Linear),
+            (Fourcc::Argb8888, Modifier::Linear),
+        ]);
+        assert_eq!(
+            sorted(&feedback_formats(&primary, &[narrow, wide.clone()])),
+            sorted(&formats(&[(Fourcc::Xrgb8888, Modifier::Linear)]))
+        );
+        assert_eq!(
+            sorted(&feedback_formats(&primary, &[wide])),
+            sorted(&primary)
+        );
     }
 
     /// The DRM scene list is front-to-back (topmost first): the
