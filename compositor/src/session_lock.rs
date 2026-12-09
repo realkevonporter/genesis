@@ -23,12 +23,15 @@
 //! * A client asks to lock (`manager.lock`); Smithay calls
 //!   [`SessionLockHandler::lock`] with a [`SessionLocker`]. The
 //!   confirmation is **held**, not confirmed at once: the client is told
-//!   `locked` only after a cleared frame — a frame rendered while locked,
-//!   i.e. lock surfaces only (none yet) over the clear colour — has been
-//!   presented (see `confirm_pending_lock`, called by both backends after
-//!   a presented frame). Dropping the confirmation sends `finished`
-//!   (the lock failed); a second lock request while already locked is
-//!   refused exactly that way.
+//!   `locked` only after a frame rendered while locked has been
+//!   presented (see `confirm_pending_lock`, called by both backends
+//!   after a presented frame). Before the lock surface exists that
+//!   frame is lock surfaces only (none yet) over the clear colour;
+//!   once the lock surface appears, the blurred snapshot of the
+//!   pre-lock scene joins below it (P1-B — see `blur.rs`), so the
+//!   confirmation frame is never a sharp desktop. Dropping the
+//!   confirmation sends `finished` (the lock failed); a second lock
+//!   request while already locked is refused exactly that way.
 //! * The client then creates its lock surface (`get_lock_surface`) for
 //!   the output. Genesis configures it at the output size
 //!   (`new_surface`); the surface must ack the configure and attach a
@@ -45,7 +48,9 @@
 //! triggers `unlock()`. Genesis's `locked` flag is cleared only in
 //! `unlock()`, so the session stays locked — the lock surface is gone
 //! (pruned by `prune_lock_surfaces`, run every loop iteration), the
-//! scene renders the clear colour only, and input goes nowhere. A
+//! scene renders the clear colour only (the blurred backdrop needs a
+//! live lock surface — P1-B — so it never appears here), and input
+//! goes nowhere. A
 //! later lock attempt is refused (`finished`) while the flag stands.
 //! The session-lock check proves this by killing the lock client and
 //! asserting the session is still locked (see
@@ -134,6 +139,12 @@ pub struct SessionLock {
     /// The confirmation Smithay handed us in `lock()`, held until a
     /// cleared frame has been presented (see `confirm_pending_lock`).
     pub pending_confirmation: Option<SessionLocker>,
+    /// The blurred lock-screen backdrops (P1-B — see `blur.rs`): one
+    /// per output, by output name — the pre-lock scene, rendered
+    /// offscreen once per lock engagement and box-blurred, drawn
+    /// fullscreen behind the lock surface. Cleared on unlock, so a
+    /// stale desktop can never survive into the next lock.
+    pub blurred_backdrops: crate::blur::BlurredBackdropCache,
 }
 
 impl GenesisState {
@@ -250,6 +261,10 @@ impl GenesisState {
         self.confirm_pending_lock();
         self.session_lock.locked = false;
         self.session_lock.surfaces.clear();
+        // P1-B: the blurred backdrops go with the lock — a stale
+        // desktop must never survive into the next engagement (the
+        // next lock re-snapshots from the then-current scene).
+        self.session_lock.blurred_backdrops.clear();
         self.needs_redraw = true;
         marker!("SEVYN UNLOCK");
         // Focus returns to the topmost window, exactly like a focused

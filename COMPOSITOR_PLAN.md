@@ -500,8 +500,13 @@ waits on the trigger named.
   ships in v1; drag-and-drop is the same mechanism, a different UX).
 - **Session lock** — the compositor half is wired (lock-screen P1:
   protocol, locked render/input routing, `lock-status`, fail-closed
-  proof in `session-lock-check.sh`); the rest waits on a Shell
-  lock-screen UI (the passcode UI is a SevynOS piece, not Genesis).
+  proof in `session-lock-check.sh`); the lock-screen backdrop blur
+  is wired too (lock-screen P1-B: `compositor/src/blur.rs` — the
+  pre-lock scene, snapshotted once per engagement and box-blurred,
+  drawn fullscreen behind the lock surface, automatic, no client
+  flag; proven by `compositor/tests/blur-check.sh`). The rest waits
+  on a Shell lock-screen UI (the passcode UI is a SevynOS piece, not
+  Genesis).
 - **Color management** — trigger: a Shell color story (no protocol in
   Smithay 0.7.0).
 - **Output management UI** — trigger: a Settings output UI.

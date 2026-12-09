@@ -1768,7 +1768,9 @@ fn render_device_pixman(
 ///
 /// While locked the space is the lock surfaces only and the popups
 /// are empty (`popup_elements` returns none then); the cursor still
-/// goes first, above the lock surface.
+/// goes first, above the lock surface. (The blurred backdrop, P1-B,
+/// is the last element of the space list — below the lock surfaces,
+/// above nothing.)
 fn assemble_drm_scene<E>(cursor: Option<E>, popups: Vec<E>, space: Vec<E>) -> Vec<E> {
     let mut elements =
         Vec::with_capacity(usize::from(cursor.is_some()) + popups.len() + space.len());
@@ -1828,7 +1830,8 @@ fn bring_cursor_to_front<E: Element>(mut elements: Vec<E>) -> Vec<E> {
 /// While locked, the scene is the lock surfaces only, on every
 /// output (mirror-style): the lock surface renders at the local
 /// origin on each output, so the lock screen shows on both
-/// displays, whatever the arrangement.
+/// displays, whatever the arrangement. The blurred backdrop below
+/// them (P1-B) is appended by the wrappers, not here.
 ///
 /// Generic over the element enum `E` so the GLES and Pixman paths
 /// share one scene body: the GLES path uses the concrete
@@ -1870,6 +1873,8 @@ where
     // `render::lock_surface_elements`): the space, adoptions, and
     // popups are all skipped. The cursor still renders — the pointer
     // is over the lock surface, and the lock client needs to see it.
+    // (The blurred backdrop below the lock surfaces, P1-B, is
+    // appended by the wrappers after this returns.)
     let output_geo = state
         .space
         .output_geometry(output)
@@ -1983,6 +1988,26 @@ fn collect_drm_elements(
     magnify: bool,
 ) -> Result<Vec<DrmRenderElements<PixmanRenderer>>, Box<dyn std::error::Error>> {
     let mut elements = collect_drm_scene(state, renderer, output)?;
+    // P1-B: the blurred lock-screen backdrop (see `blur.rs`) — the
+    // pre-lock scene, blurred, drawn fullscreen below the lock
+    // surfaces (last in the space list is bottommost). The rounding
+    // swap and frame insertion below only match Wrapped roots, so
+    // the Memory backdrop passes through untouched; the magnifier
+    // is disabled while locked, so no recollect drops it.
+    // `ensure_blurred_backdrop` is a no-op while no lock surface
+    // is live (fail-closed: clear colour only) and fails soft to
+    // the lock surfaces alone.
+    if state.is_locked() {
+        let scale = state.output_scale_for(output);
+        if let Some(backdrop) = crate::blur::ensure_blurred_backdrop::<
+            PixmanRenderer,
+            pixman::Image<'static, 'static>,
+            DrmRenderElements<PixmanRenderer>,
+        >(state, renderer, output, scale)
+        {
+            elements.push(DrmRenderElements::Memory(backdrop));
+        }
+    }
     // C18: Pixman rounding — swap roundable Wrapped roots for
     // rounded memory elements (fail-soft to square per window).
     // The swap is the same shape as the GLES path's
@@ -2066,6 +2091,26 @@ fn collect_drm_elements_gles(
     magnify: bool,
 ) -> Result<Vec<DrmGlesRenderElements>, Box<dyn std::error::Error>> {
     let mut elements = collect_drm_scene(state, renderer, output)?;
+    // P1-B: the blurred lock-screen backdrop (see `blur.rs`) — the
+    // pre-lock scene, blurred, drawn fullscreen below the lock
+    // surfaces (last in the space list is bottommost). The rounding
+    // / color swaps and frame insertion below only match Wrapped
+    // roots, so the Memory backdrop passes through untouched; the
+    // magnifier is disabled while locked, so no recollect drops
+    // it. `ensure_blurred_backdrop` is a no-op while no lock
+    // surface is live (fail-closed: clear colour only) and fails
+    // soft to the lock surfaces alone.
+    if state.is_locked() {
+        let scale = state.output_scale_for(output);
+        if let Some(backdrop) = crate::blur::ensure_blurred_backdrop::<
+            GlesRenderer,
+            GlesTexture,
+            DrmGlesRenderElements,
+        >(state, renderer, output, scale)
+        {
+            elements.push(DrmGlesRenderElements::Memory(backdrop));
+        }
+    }
     if let Some(program) = rounded_program {
         let roundable = roundable_windows(state);
         if !roundable.is_empty() {

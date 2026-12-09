@@ -56,6 +56,7 @@ mod adoption;
 mod always_on_top;
 mod animation;
 mod backend;
+mod blur;
 mod capture;
 mod clipboard;
 mod color;

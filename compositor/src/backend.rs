@@ -119,13 +119,32 @@ fn collect_nested_elements(
 ) -> Result<NestedSceneElements, Box<dyn std::error::Error>> {
     // While locked, the scene is the lock surfaces only (see
     // `render::lock_surface_elements`): no toplevels, no layers, no
-    // adoptions, no popups. The capture pass collects through this
-    // same function, so it renders the same locked scene.
+    // adoptions, no popups — plus the blurred backdrop below the
+    // lock surfaces (P1-B, see `blur.rs`): the pre-lock scene,
+    // rendered offscreen once per engagement and blurred. The
+    // capture pass collects through this same function, so it
+    // renders the same locked scene — but a capture while locked
+    // is refused at the bridge before any render (see
+    // `runtime_bridge.rs`), so the backdrop is never read back.
     if state.is_locked() {
-        let elements: Vec<NestedRenderElements> = lock_surface_elements(state, renderer, 1.0)
+        let output = state.output.clone();
+        let scale = state.output_scale_for(&output);
+        let mut elements: Vec<NestedRenderElements> = lock_surface_elements(state, renderer, 1.0)
             .into_iter()
             .map(NestedRenderElements::Surface)
             .collect();
+        // Last in the list is bottommost (the damage tracker draws
+        // the list reversed): the backdrop sits below the lock
+        // surfaces. `ensure_blurred_backdrop` is a no-op while no
+        // lock surface is live (fail-closed: clear colour only)
+        // and fails soft to the lock surfaces alone.
+        if let Some(backdrop) =
+            crate::blur::ensure_blurred_backdrop::<GlesRenderer, GlesTexture, NestedRenderElements>(
+                state, renderer, &output, scale,
+            )
+        {
+            elements.push(NestedRenderElements::Memory(backdrop));
+        }
         return Ok((elements, Vec::new()));
     }
     // C3: the nested scene renders at the output's fractional
