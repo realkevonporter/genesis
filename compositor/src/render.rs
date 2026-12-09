@@ -1379,10 +1379,13 @@ pub fn send_frames_surface_tree(surface: &WlSurface, time: u32) {
 /// The render elements for the live lock surfaces, each at the output
 /// origin (the lock surface covers the whole output — see
 /// `session_lock.rs`). Used by both backends when locked: the locked
-/// scene is exactly these elements, nothing else (no toplevels, no
-/// layers, no adoptions, no popups). When the lock client died without
-/// unlocking there are no live lock surfaces and the scene is empty —
-/// the backends clear to the background colour and present that.
+/// scene is these elements over the blurred backdrop below them
+/// (P1-B — see `blur::ensure_blurred_backdrop`; the backdrop is
+/// appended by the collectors, not here), and nothing else (no
+/// toplevels, no layers, no adoptions, no popups). When the lock
+/// client died without unlocking there are no live lock surfaces
+/// and no backdrop either, and the scene is empty — the backends
+/// clear to the background colour and present that.
 pub fn lock_surface_elements<R: Renderer + ImportAll>(
     state: &GenesisState,
     renderer: &mut R,
@@ -1403,6 +1406,62 @@ where
         ));
     }
     elements
+}
+
+/// The unlocked scene behind the lock surface, as an element list —
+/// the snapshot the blur renders (P1-B, see `blur.rs`): the space's
+/// elements (toplevels + layers) with layer surfaces relocated to
+/// their arranged geometry and each adoption's clipped Chromium
+/// elements spliced above its Browser window — the same base scene
+/// the unlocked collectors build, without rounding, frames, popups,
+/// menus, or animations. The blur hides that chrome anyway, and the
+/// snapshot must not depend on programs compiled lazily on the
+/// presented path (the rounded / color programs) or on passes that
+/// are no-ops while locked (animations, popups, magnifier).
+///
+/// Generic over the scene element type `E` so the nested backend
+/// and both DRM paths share it: the caller passes the scene enum
+/// it already works in. Only ever called while locked, and only
+/// from `blur::ensure_blurred_backdrop` — the presented locked
+/// scene never contains these elements sharp (they are rendered
+/// offscreen and blurred first).
+pub fn backdrop_scene_elements<R, E>(
+    state: &GenesisState,
+    renderer: &mut R,
+    output: &smithay::output::Output,
+    scale: f64,
+) -> Result<Vec<E>, Box<dyn std::error::Error>>
+where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+    E: Element
+        + RelocateLayer
+        + From<WaylandSurfaceRenderElement<R>>
+        + From<Wrap<WaylandSurfaceRenderElement<R>>>
+        + From<CropRenderElement<WaylandSurfaceRenderElement<R>>>,
+{
+    let output_geo = state
+        .space
+        .output_geometry(output)
+        .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), state.output_size));
+    let space_elements = state
+        .space
+        .render_elements_for_output(renderer, output, 1.0)?;
+    let mut elements: Vec<E> = space_elements
+        .into_iter()
+        .map(|element| match element {
+            smithay::desktop::space::SpaceRenderElements::Surface(element) => E::from(element),
+            smithay::desktop::space::SpaceRenderElements::Element(element) => E::from(element),
+            smithay::desktop::space::SpaceRenderElements::_GenericCatcher(_) => unreachable!(),
+        })
+        .collect();
+    elements = relocate_layer_elements(elements, output, scale);
+    let adopted: Vec<(Window, Vec<E>)> = adopted_elements(state, renderer, scale, output_geo)
+        .into_iter()
+        .map(|(window, cropped)| (window, cropped.into_iter().map(E::from).collect()))
+        .collect();
+    elements = splice_adopted(elements, adopted);
+    Ok(elements)
 }
 
 /// Send frame callbacks for every live toplevel and every live layer

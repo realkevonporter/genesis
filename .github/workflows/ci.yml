@@ -412,6 +412,20 @@ jobs:
       - name: Run the session lock check
         run: compositor/tests/session-lock-check.sh
 
+      # The lock-screen blur check (P1-B): boots the same nested
+      # stack and proves the compositor blur element — no blur
+      # before the lock, the snapshot + backdrop join the locked
+      # scene once per engagement (after the live lock surface),
+      # the lock surface still presents on top, unlock restores
+      # the sharp scene byte-identical, and a second lock
+      # re-snapshots. No new dependencies: same clients as the
+      # session-lock check. (The blur's pixels are proven by the
+      # Rust tests in `compositor/src/blur.rs` — a capture while
+      # locked is refused by design, so no check can read the
+      # locked frame back.)
+      - name: Run the lock-screen blur check
+        run: compositor/tests/blur-check.sh
+
       # The real-Chromium adoption check (Stage 5): boots the same
       # nested stack, launches a real Chromium snapshot against it,
       # adopts it into a Browser rect over the bridge, and proves the
