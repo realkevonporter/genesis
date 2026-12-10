@@ -243,6 +243,31 @@ impl GenesisState {
         Ok(record.window.clone())
     }
 
+    /// Set / clear the text-input flag on a window (bridge op
+    /// `text-input-active`, gap unit 18 — see `runtime_bridge.rs`).
+    ///
+    /// The flag is pure observation state, not placement: it is set
+    /// through the registry record directly, so adopted surfaces
+    /// (Chromium inside a Browser window) are NOT refused the way
+    /// `op_window` refuses them — an adopted text field still
+    /// word-jumps, and the flag is what the conflict rule
+    /// (`input.rs`) consults for it. The marker fires only on a
+    /// change; a repeat of the current value is a silent ok.
+    pub(crate) fn window_text_input_active(
+        &mut self,
+        surface_id: u64,
+        active: bool,
+    ) -> Result<WindowStatus, &'static str> {
+        let Some(record) = self.registry.get_mut(surface_id) else {
+            return Err("unknown window");
+        };
+        if record.text_input_active != active {
+            record.text_input_active = active;
+            marker!("TEXT INPUT ACTIVE id={surface_id} active={active}");
+        }
+        self.window_status(surface_id)
+    }
+
     /// Move a window to (x, y) — surface location, clamped like a
     /// drag (see `clamp_window_move`). A minimized window is restored
     /// first; a maximized / fullscreen window is refused (restore
@@ -549,6 +574,53 @@ mod tests {
         // One dimension each way.
         let sized = clamp_window_resize(Size::from((100, 900)), union());
         assert_eq!(sized, Size::from((320, 800)));
+    }
+
+    /// A live `GenesisState` for the resolve tests (the menu
+    /// tests' pattern — see `menu.rs`): a real in-process Wayland
+    /// display (never listened on) + the 1280x800 output the
+    /// checks use. No surfaces are registered, so every resolve
+    /// is an unknown window.
+    fn test_state() -> GenesisState {
+        use smithay::reexports::wayland_server::Display;
+        let display = Display::<GenesisState>::new().expect("wayland display");
+        let dh = display.handle();
+        GenesisState::new(dh, Size::from((1280, 800)))
+    }
+
+    #[test]
+    fn resolve_window_unknown_session_is_unknown_window() {
+        let state = test_state();
+        assert_eq!(
+            state.resolve_window(Some("runtime:999"), None),
+            Err("unknown window")
+        );
+    }
+
+    #[test]
+    fn resolve_window_unknown_surface_id_is_unknown_window() {
+        let state = test_state();
+        assert_eq!(state.resolve_window(None, Some(99)), Err("unknown window"));
+    }
+
+    #[test]
+    fn resolve_window_neither_session_nor_surface_is_unknown_window() {
+        let state = test_state();
+        assert_eq!(state.resolve_window(None, None), Err("unknown window"));
+    }
+
+    #[test]
+    fn text_input_active_unknown_window_is_unknown_window() {
+        // The flag setter resolves through the registry, so a
+        // missing record is "unknown window" — the same error the
+        // bridge handler returns. Set / clear on a live record is
+        // proven by the global-shortcuts check (case 13), which
+        // drives the op against a real client.
+        let mut state = test_state();
+        assert_eq!(
+            state.window_text_input_active(99, true).err(),
+            Some("unknown window")
+        );
     }
 
     #[test]

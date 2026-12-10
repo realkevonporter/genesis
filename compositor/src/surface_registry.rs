@@ -49,6 +49,12 @@ pub struct SurfaceRecord {
     pub has_buffer: bool,
     /// Whether the Shell asked for this surface to close (bridge `close`).
     pub close_requested: bool,
+    /// Whether this window currently has a focused text field
+    /// (bridge `text-input-active`, gap unit 18): while set, the
+    /// Ctrl+arrow snap keys forward to the client (word jump in a
+    /// text field) instead of snapping the window. Record removal
+    /// clears it automatically — no stale flag on disconnect.
+    pub text_input_active: bool,
 }
 
 impl SurfaceRecord {
@@ -95,6 +101,7 @@ impl SurfaceRegistry {
             size: (0, 0),
             has_buffer: false,
             close_requested: false,
+            text_input_active: false,
         });
         id
     }

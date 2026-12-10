@@ -50,6 +50,12 @@
 #                      still emits "launcher-requested" — the
 #                      launcher key bypasses the conflict rule, like
 #                      the lock key (case 9).
+#  13. conflict-text-input
+#                      Bridge text-input-active for B's session:
+#                      Ctrl+Left reaches B (KEY in B's log, no
+#                      "WINDOW SNAP", geometry unchanged) — the text
+#                      field's word jump, not a window snap.
+#                      text-input-active off: Ctrl+Left snaps again.
 #
 # Coordinates: A is the first window, its client at (1,41); B cascades
 # by 48, its client at (49,89). Both are 640x480, so (25,281) is A-only
@@ -655,6 +661,34 @@ xdotool key super+space
 wait_for_new "$EVENTS_LOG" "launcher-requested" "$BEFORE_EVENT" "launcher-requested event with A's inhibitor active"
 check_contains "$COMPOSITOR_LOG1" "LAUNCHER REQUESTED key=super+space" "launcher-bypass-inhibitor" "launcher marker present"
 end_case "launcher-bypass-inhibitor"
+
+# --- 13. conflict-text-input -------------------------------------------------
+# B is in the bottom half (from case 9's un-snap); A is at (1,41), so
+# (665,600) is B-only: clicking it focuses B. With text-input-active
+# on for B's session, Ctrl+Left must reach B (word jump) instead of
+# snapping; with it off, Ctrl+Left snaps again.
+begin_case
+click_at 665 600
+sleep 0.5
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"text-input-active\", \"session\": \"$B_SESSION\", \"active\": true}")"
+check_eq "$(jget "$REPLY" ok)" "true" "conflict-text-input" "text-input-active on ok"
+BEFORE_KEY="$(count_matches "$B_LOG" "KEY evdev=105 state=1")"
+BEFORE_SNAP="$(count_matches "$COMPOSITOR_LOG1" "WINDOW SNAP")"
+BEFORE_GEOM="$(wgeom "$B_SESSION")"
+xdotool key ctrl+Left
+wait_for_new "$B_LOG" "KEY evdev=105 state=1" "$BEFORE_KEY" "Left key reached B with text input active"
+sleep 0.5
+check_absent_new "$COMPOSITOR_LOG1" "WINDOW SNAP" "$BEFORE_SNAP" "conflict-text-input" "no snap while B's text input is active"
+check_eq "$(wgeom "$B_SESSION")" "$BEFORE_GEOM" "conflict-text-input" "B's geometry unchanged"
+check_contains "$COMPOSITOR_LOG1" "SHORTCUT CONFLICT key=XK_Left source=text-input" "conflict-text-input" "conflict marker names text input"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"text-input-active\", \"session\": \"$B_SESSION\", \"active\": false}")"
+check_eq "$(jget "$REPLY" ok)" "true" "conflict-text-input" "text-input-active off ok"
+BEFORE_SNAP="$(count_matches "$COMPOSITOR_LOG1" "WINDOW SNAP")"
+xdotool key ctrl+Left
+wait_for_new "$COMPOSITOR_LOG1" "WINDOW SNAP" "$BEFORE_SNAP" "snap marker for Ctrl+Left after text-input-active off"
+sleep 0.5
+check_eq "$(wgeom "$B_SESSION")" "1 41 638 758 left false" "conflict-text-input" "B snaps again after text-input-active off"
+end_case "conflict-text-input"
 
 # --- Shutdown ------------------------------------------------------------------
 kill "$A_PID" "$B_PID" "$EVENTS_PID" 2>/dev/null || true

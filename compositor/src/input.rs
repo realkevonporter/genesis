@@ -1522,16 +1522,27 @@ fn handle_global_key(
     }
     // The conflict rule (Kevon, C10 decision 3) — APP WINS WHEN
     // FOCUSED: when the focused app wants this key, it gets it.
-    // Either signal counts: an active keyboard-shortcuts inhibitor
-    // on the focused surface (C4), or a menu shortcut registered
-    // for the focused session. The lock keys never reach here (they
-    // returned above).
+    // Three signals count: an active keyboard-shortcuts inhibitor
+    // on the focused surface (C4), a menu shortcut registered for
+    // the focused session, or — for the snap chords only — the
+    // focused window's text input being active (gap unit 18: the
+    // Ctrl+arrows word-jump in a text field instead of snapping
+    // the window). The lock keys never reach here (they returned
+    // above).
     if state.pointer_constraints.shortcuts_inhibited() {
         marker!("SHORTCUT CONFLICT key={keysym:?} source=inhibitor");
         return GlobalKey::Forward;
     }
     if crate::shortcuts::focused_menu_shortcut_matches(state, keysym, modifiers) {
         marker!("SHORTCUT CONFLICT key={keysym:?} source=menu");
+        return GlobalKey::Forward;
+    }
+    // Text input (gap unit 18): only the snap chords consult the
+    // flag — the switcher / overview / workspace keys keep working
+    // while typing (macOS-like). A text field's Ctrl+arrows are a
+    // word jump, not a window snap.
+    if is_snap && crate::shortcuts::focused_text_input_active(state) {
+        marker!("SHORTCUT CONFLICT key={keysym:?} source=text-input");
         return GlobalKey::Forward;
     }
     // Snap keys (Kevon, C10 decision 2): Ctrl+arrows snap the
