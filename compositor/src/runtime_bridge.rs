@@ -248,6 +248,9 @@ struct BridgeRequest {
     fullscreen: Option<bool>,
     /// Always-on-top on / off, for `window-always-on-top` only.
     always_on_top: Option<bool>,
+    /// Text input active / inactive, for `text-input-active` only
+    /// (gap unit 18).
+    active: Option<bool>,
     /// The snap direction, for `window-snap` only (`"left"` /
     /// `"right"` / `"top"` / `"bottom"` / `"top-left"` /
     /// `"top-right"` / `"bottom-left"` / `"bottom-right"`).
@@ -2188,6 +2191,38 @@ fn handle_bridge_request(
                 Err(error) => Some(BridgeResponse::err("window-always-on-top", error)),
             }
         }
+        // Text input (gap unit 18, see `window_ops.rs`):
+        // `text-input-active` records whether the named window
+        // currently has a focused text field. The conflict rule
+        // (`input.rs`) consults the flag: while it is set, the
+        // Ctrl+arrow snap keys forward to the client (word jump)
+        // instead of snapping the window. A missing `active` field
+        // is "malformed request"; an unresolvable window is
+        // "unknown window". The reply carries the window's
+        // resulting state, like `window-always-on-top`.
+        "text-input-active" => {
+            let Some(active) = request.active else {
+                return Some(BridgeResponse::err(
+                    "text-input-active",
+                    "malformed request",
+                ));
+            };
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        return Some(BridgeResponse::err("text-input-active", error));
+                    }
+                };
+            match state.window_text_input_active(surface_id, active) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "text-input-active",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("text-input-active", error)),
+            }
+        }
         // Tiling / snap (Phase C7, see `tiling.rs`):
         // `window-snap` / `window-unsnap` / `window-tile`. The snap
         // ops name their window the C5 way (by `surface_id` when
@@ -2565,6 +2600,30 @@ mod tests {
         assert_eq!(menu.items.len(), 3);
         assert!(menu.validate().is_ok());
         assert!(request.items.is_none());
+    }
+
+    #[test]
+    fn text_input_active_parses_active_true() {
+        let request =
+            parse(r#"{"v":1,"op":"text-input-active","session":"runtime:123","active":true}"#);
+        assert_eq!(request.op, "text-input-active");
+        assert_eq!(request.session.as_deref(), Some("runtime:123"));
+        assert_eq!(request.active, Some(true));
+    }
+
+    #[test]
+    fn text_input_active_parses_active_false() {
+        let request =
+            parse(r#"{"v":1,"op":"text-input-active","session":"runtime:123","active":false}"#);
+        assert_eq!(request.active, Some(false));
+    }
+
+    #[test]
+    fn text_input_active_without_active_parses_to_none() {
+        // The handler refuses this as "malformed request" — the
+        // parse itself must not fail the whole line.
+        let request = parse(r#"{"v":1,"op":"text-input-active","session":"runtime:123"}"#);
+        assert_eq!(request.active, None);
     }
 
     #[test]

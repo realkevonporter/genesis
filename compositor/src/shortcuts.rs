@@ -12,8 +12,10 @@
 //!   menu arm of the "app wins when focused" rule, decision 3);
 //! * the snap-zone mapping for the Ctrl+arrow keys (decision 2).
 //!
-//! Nothing here touches state except `focused_menu_shortcut_matches`,
-//! which reads the focused session's registered menus.
+//! Nothing here touches state except `focused_menu_shortcut_matches`
+//! and `focused_text_input_active`, which read the focused window's
+//! registry record (its session's registered menus, its text-input
+//! flag).
 
 use smithay::input::keyboard::{Keysym, ModifiersState};
 
@@ -233,6 +235,21 @@ pub fn focused_menu_shortcut_matches(
             .iter()
             .any(|item| item_matches(item, keysym, modifiers))
     })
+}
+
+/// The text-input arm of the "app wins when focused" rule (gap
+/// unit 18): is the focused window's text input active? The host
+/// reports it over the bridge (`text-input-active`) when a text
+/// field gains / loses focus. No focused window or no registry
+/// record means inactive.
+pub fn focused_text_input_active(state: &GenesisState) -> bool {
+    let Some(id) = state.keyboard_focus_id else {
+        return false;
+    };
+    let Some(record) = state.registry.get(id) else {
+        return false;
+    };
+    record.text_input_active
 }
 
 fn item_matches(item: &crate::menu::MenuItem, keysym: Keysym, modifiers: &ModifiersState) -> bool {
