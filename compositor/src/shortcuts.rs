@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Global-shortcut helpers (Phase C10).
 //!
-//! Three small pure pieces the keyboard filter (`input.rs`) consults,
+//! Small pure pieces the keyboard filter (`input.rs`) consults,
 //! kept here so they are unit-testable without a compositor:
 //!
-//! * the lock-key predicate — Ctrl-Cmd-Q and Super+L (Kevon's
-//!   decision 1), exact modifiers;
 //! * the menu-shortcut parser — the glyph strings the Shell puts in
 //!   `menu-set` (`"⌘Q"`, `"⌃←"`, `"⇧⌘S"`) become (modifiers, keysym)
 //!   pairs, so a registered shortcut can shadow a global key (the
 //!   menu arm of the "app wins when focused" rule, decision 3);
-//! * the snap-zone mapping for the Ctrl+arrow keys (decision 2).
+//! * the launcher event — the `launcher-requested` bridge event the
+//!   filter queues on Cmd+Space (C10 follow-up).
+//!
+//! The chord matching itself lives in `keybindings.rs` (gap unit 19):
+//! the lock / launcher / snap / overview / switcher / workspace
+//! chords are rows of one table there, not predicates here.
 //!
 //! Nothing here touches state except `focused_menu_shortcut_matches`
 //! and `focused_text_input_active`, which read the focused window's
@@ -19,7 +22,7 @@
 
 use smithay::input::keyboard::{Keysym, ModifiersState};
 
-use crate::{server::GenesisState, tiling::SnapZone};
+use crate::server::GenesisState;
 
 /// The four modifiers a menu shortcut (or a lock key) can name.
 /// Compared exactly against a `ModifiersState` — caps lock and num
@@ -39,60 +42,6 @@ impl ShortcutMods {
             && self.shift == modifiers.shift
             && self.logo == modifiers.logo
     }
-
-    fn exact(&self, modifiers: &ModifiersState) -> bool {
-        self.matches(modifiers)
-    }
-}
-
-/// The lock key, when the pressed key is one (Kevon, decision 1):
-/// Ctrl-Cmd-Q or Super+L. Returns the marker label. Exact modifiers
-/// — Ctrl+Shift+Super+Q is not the lock key, and neither is
-/// Ctrl+Super+L. The keysym is the `modified_sym()` the filter
-/// resolves, so `q`/`l` are lowercase (no Shift is held for either
-/// chord).
-pub fn lock_key_label(keysym: Keysym, modifiers: &ModifiersState) -> Option<&'static str> {
-    if keysym == Keysym::q
-        && (ShortcutMods {
-            ctrl: true,
-            logo: true,
-            ..Default::default()
-        })
-        .exact(modifiers)
-    {
-        Some("ctrl-super+q")
-    } else if keysym == Keysym::l
-        && (ShortcutMods {
-            logo: true,
-            ..Default::default()
-        })
-        .exact(modifiers)
-    {
-        Some("super+l")
-    } else {
-        None
-    }
-}
-
-/// The launcher key, when the pressed key is one (C10 follow-up,
-/// Kevon's decision 2026-12-06): Cmd+Space (Super+Space) opens the
-/// shell's Spotlight / Launcher. Returns the marker label. Exact
-/// modifiers, like the lock key — Cmd+Shift+Space is not the launcher
-/// key, and neither is Ctrl+Super+Space. The keysym is the
-/// `modified_sym()` the filter resolves, so `space` is the space key
-/// (it has no shifted variant).
-pub fn launcher_key_label(keysym: Keysym, modifiers: &ModifiersState) -> Option<&'static str> {
-    if keysym == Keysym::space
-        && (ShortcutMods {
-            logo: true,
-            ..Default::default()
-        })
-        .exact(modifiers)
-    {
-        Some("super+space")
-    } else {
-        None
-    }
 }
 
 /// The user pressed the launcher key (C10 follow-up). Sent to every
@@ -109,19 +58,6 @@ pub fn launcher_requested_event() -> String {
         "event": "launcher-requested",
     })
     .to_string()
-}
-
-/// The C7 snap zone a Ctrl+arrow key targets (Kevon, decision 2).
-/// Up is the Top zone, which maximizes through the manager (the C7
-/// rule) — there is no top-half snap.
-pub fn snap_zone_for_key(keysym: Keysym) -> Option<SnapZone> {
-    match keysym {
-        Keysym::Left => Some(SnapZone::Left),
-        Keysym::Right => Some(SnapZone::Right),
-        Keysym::Up => Some(SnapZone::Top),
-        Keysym::Down => Some(SnapZone::Bottom),
-        _ => None,
-    }
 }
 
 /// Parse a menu `shortcut` string into (modifiers, keysym). Glyph
@@ -290,91 +226,6 @@ impl GenesisState {
 mod tests {
     use super::*;
 
-    fn mods(ctrl: bool, alt: bool, shift: bool, logo: bool) -> ModifiersState {
-        ModifiersState {
-            ctrl,
-            alt,
-            shift,
-            caps_lock: false,
-            logo,
-            num_lock: false,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn lock_keys_are_exact() {
-        assert_eq!(
-            lock_key_label(Keysym::q, &mods(true, false, false, true)),
-            Some("ctrl-super+q")
-        );
-        assert_eq!(
-            lock_key_label(Keysym::l, &mods(false, false, false, true)),
-            Some("super+l")
-        );
-        // Shift added, a modifier missing, or the wrong letter: not
-        // the lock key.
-        assert_eq!(
-            lock_key_label(Keysym::q, &mods(true, false, true, true)),
-            None
-        );
-        assert_eq!(
-            lock_key_label(Keysym::q, &mods(false, false, false, true)),
-            None
-        );
-        assert_eq!(
-            lock_key_label(Keysym::q, &mods(true, false, false, false)),
-            None
-        );
-        assert_eq!(
-            lock_key_label(Keysym::l, &mods(true, false, false, true)),
-            None
-        );
-        assert_eq!(
-            lock_key_label(Keysym::x, &mods(true, false, false, true)),
-            None
-        );
-        // The uppercase keysym (Shift held) is not the lock key.
-        assert_eq!(
-            lock_key_label(Keysym::Q, &mods(true, false, false, true)),
-            None
-        );
-    }
-
-    #[test]
-    fn launcher_key_is_exact() {
-        assert_eq!(
-            launcher_key_label(Keysym::space, &mods(false, false, false, true)),
-            Some("super+space")
-        );
-        // Shift added, a modifier missing, or the wrong key: not the
-        // launcher key.
-        assert_eq!(
-            launcher_key_label(Keysym::space, &mods(false, false, true, true)),
-            None
-        );
-        assert_eq!(
-            launcher_key_label(Keysym::space, &mods(true, false, false, true)),
-            None
-        );
-        assert_eq!(
-            launcher_key_label(Keysym::space, &mods(false, false, false, false)),
-            None
-        );
-        assert_eq!(
-            launcher_key_label(Keysym::space, &mods(false, true, false, true)),
-            None
-        );
-        assert_eq!(
-            launcher_key_label(Keysym::q, &mods(false, false, false, true)),
-            None
-        );
-        assert_eq!(
-            launcher_key_label(Keysym::Return, &mods(false, false, false, true)),
-            None
-        );
-    }
-
     #[test]
     fn menu_shortcut_glyphs_parse() {
         assert_eq!(
@@ -455,14 +306,5 @@ mod tests {
         assert_eq!(parse_menu_shortcut("⌘F13"), None);
         assert_eq!(parse_menu_shortcut("⌘!"), None);
         assert_eq!(parse_menu_shortcut("Ctrl+Q"), None);
-    }
-
-    #[test]
-    fn snap_zones_map_arrows() {
-        assert_eq!(snap_zone_for_key(Keysym::Left), Some(SnapZone::Left));
-        assert_eq!(snap_zone_for_key(Keysym::Right), Some(SnapZone::Right));
-        assert_eq!(snap_zone_for_key(Keysym::Up), Some(SnapZone::Top));
-        assert_eq!(snap_zone_for_key(Keysym::Down), Some(SnapZone::Bottom));
-        assert_eq!(snap_zone_for_key(Keysym::q), None);
     }
 }

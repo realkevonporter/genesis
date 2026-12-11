@@ -56,6 +56,12 @@
 #                      "WINDOW SNAP", geometry unchanged) — the text
 #                      field's word jump, not a window snap.
 #                      text-input-active off: Ctrl+Left snaps again.
+#  14. overview-near-miss
+#                      Tightening (gap unit 19): the overview key is
+#                      exact now — Ctrl+F3 is an app's key, not the
+#                      overview's. With B focused, Ctrl+F3 reaches B
+#                      (KEY evdev=61 in B's log), no "OVERVIEW OPEN"
+#                      marker, geometry unchanged.
 #
 # Coordinates: A is the first window, its client at (1,41); B cascades
 # by 48, its client at (49,89). Both are 640x480, so (25,281) is A-only
@@ -689,6 +695,25 @@ wait_for_new "$COMPOSITOR_LOG1" "WINDOW SNAP" "$BEFORE_SNAP" "snap marker for Ct
 sleep 0.5
 check_eq "$(wgeom "$B_SESSION")" "1 41 638 758 left false" "conflict-text-input" "B snaps again after text-input-active off"
 end_case "conflict-text-input"
+
+
+# --- 14. overview-near-miss ---------------------------------------------------
+# Tightening (gap unit 19): the overview key is exact now — Ctrl+F3 is
+# an app's key, not the overview's. B is snapped left (from case 13),
+# so (25,281) is inside B's left half and focuses it (B is topmost
+# there). Ctrl+F3 must reach B (F3 is evdev 61) and open nothing.
+begin_case
+click_at 25 281
+sleep 0.5
+BEFORE_KEY="$(count_matches "$B_LOG" "KEY evdev=61 state=1")"
+BEFORE_OVERVIEW="$(count_matches "$COMPOSITOR_LOG1" "OVERVIEW OPEN")"
+BEFORE_GEOM="$(wgeom "$B_SESSION")"
+xdotool key ctrl+F3
+wait_for_new "$B_LOG" "KEY evdev=61 state=1" "$BEFORE_KEY" "F3 key reached B with Ctrl held"
+sleep 0.5
+check_absent_new "$COMPOSITOR_LOG1" "OVERVIEW OPEN" "$BEFORE_OVERVIEW" "overview-near-miss" "no overview opened for Ctrl+F3"
+check_eq "$(wgeom "$B_SESSION")" "$BEFORE_GEOM" "overview-near-miss" "B's geometry unchanged"
+end_case "overview-near-miss"
 
 # --- Shutdown ------------------------------------------------------------------
 kill "$A_PID" "$B_PID" "$EVENTS_PID" 2>/dev/null || true

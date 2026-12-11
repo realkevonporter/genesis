@@ -1199,7 +1199,8 @@ fn sticky_verdict(state: &mut GenesisState, m: StickyModifier, pressed: bool) ->
 /// are forwarded (the filter returns `Forward`); the global
 /// shortcuts — the switcher / overview / workspace keys (Phase C6)
 /// and the lock / snap keys (Phase C10) — are intercepted in
-/// `handle_global_key` before the client sees them.
+/// `handle_global_key` (the chords live in the `keybindings.rs`
+/// table) before the client sees them.
 ///
 /// Phase C14: the filter is the accessibility pipeline, in this
 /// order — bounce (drop fast repeats), slow (defer the press until
@@ -1354,9 +1355,10 @@ enum GlobalKey {
 /// pressed in earlier events, so the state already holds them.
 /// Returns what `keyboard_key` should do with the key.
 ///
-/// The order is the policy (see `shortcuts.rs` and the C10 design):
-/// while locked, nothing fires; the lock keys fire next, before the
-/// modal branches, so the user can always lock; the switcher and
+/// The chords live in one table (`keybindings.rs`): `handle_global_key`
+/// resolves the press against it once, then the order below is the
+/// policy. While locked, nothing fires; the lock keys fire next, before
+/// the modal branches, so the user can always lock; the switcher and
 /// overview are modal while open (every key goes to them, never to
 /// the client); then the launcher key (Cmd+Space) fires — a lock-style
 /// bypass, before the conflict rule, so no app can swallow it; then a
@@ -1374,7 +1376,8 @@ fn handle_global_key(
     modifiers: &ModifiersState,
     key_state: KeyState,
 ) -> GlobalKey {
-    use crate::switcher::{is_held_release, switcher_trigger};
+    use crate::keybindings::{match_keybinding, KeyAction};
+    use crate::switcher::is_held_release;
     if state.is_locked() {
         return GlobalKey::Forward;
     }
@@ -1388,6 +1391,12 @@ fn handle_global_key(
     // .modified_sym()`). The modifiers arrive with it, already
     // updated for this key.
     let pressed = key_state == KeyState::Pressed;
+    // The table match is pure (no state): resolve it once, then the
+    // branches below consult it. A release never fires a chord — the
+    // modal branches handle releases themselves (the held modifier's
+    // release commits the switcher), and anything else forwards so
+    // the client's modifier state stays in sync.
+    let binding = match_keybinding(keysym, modifiers);
     // Phase C10: the lock keys (Ctrl-Cmd-Q, Super+L) fire before
     // anything else — including the modal branches below, so the
     // user can always lock, even with the switcher or overview
@@ -1397,9 +1406,9 @@ fn handle_global_key(
     // stays in sync. The lock itself is a bridge event — Genesis
     // cannot lock (see `session_lock.rs`); the Shell acts on it.
     if pressed {
-        if let Some(label) = crate::shortcuts::lock_key_label(keysym, modifiers) {
+        if let Some(b) = binding.filter(|b| matches!(b.action, KeyAction::Lock)) {
             state.queue_lock_requested_event();
-            marker!("LOCK REQUESTED key={label}");
+            marker!("LOCK REQUESTED key={}", b.label);
             return GlobalKey::Swallowed;
         }
     }
@@ -1495,31 +1504,17 @@ fn handle_global_key(
     // does nothing while either is open — the user Esc's out, then
     // it works). The release forwarded above, so the client's
     // modifier state stays in sync.
-    if let Some(label) = crate::shortcuts::launcher_key_label(keysym, modifiers) {
+    if let Some(b) = binding.filter(|b| matches!(b.action, KeyAction::Launcher)) {
         state.queue_launcher_requested_event();
-        marker!("LAUNCHER REQUESTED key={label}");
+        marker!("LAUNCHER REQUESTED key={}", b.label);
         return GlobalKey::Swallowed;
     }
-    // Phase C10: is this key a global trigger at all? Only a
-    // trigger consults the conflict rule — ordinary keys forward
-    // without it. The chords are disjoint (snap is ctrl+arrows,
-    // workspace is ctrl+logo+arrows, the switcher is Tab+logo/alt,
-    // the overview is F3), so the order below is documentation,
-    // not disambiguation.
-    let is_snap = modifiers.ctrl
-        && !modifiers.logo
-        && !modifiers.alt
-        && !modifiers.shift
-        && crate::shortcuts::snap_zone_for_key(keysym).is_some();
-    let is_overview = keysym == Keysym::F3;
-    let switcher = switcher_trigger(keysym, modifiers.logo, modifiers.alt);
-    let is_workspace = modifiers.ctrl
-        && modifiers.logo
-        && !modifiers.alt
-        && matches!(keysym, Keysym::Left | Keysym::Right);
-    if !(is_snap || is_overview || switcher.is_some() || is_workspace) {
+    // Is this key a global trigger at all? Only a trigger consults
+    // the conflict rule — ordinary keys forward without it.
+    let Some(b) = binding else {
         return GlobalKey::Forward;
-    }
+    };
+    let action = b.action;
     // The conflict rule (Kevon, C10 decision 3) — APP WINS WHEN
     // FOCUSED: when the focused app wants this key, it gets it.
     // Three signals count: an active keyboard-shortcuts inhibitor
@@ -1541,61 +1536,66 @@ fn handle_global_key(
     // flag — the switcher / overview / workspace keys keep working
     // while typing (macOS-like). A text field's Ctrl+arrows are a
     // word jump, not a window snap.
-    if is_snap && crate::shortcuts::focused_text_input_active(state) {
+    if matches!(action, KeyAction::Snap(_)) && crate::shortcuts::focused_text_input_active(state) {
         marker!("SHORTCUT CONFLICT key={keysym:?} source=text-input");
         return GlobalKey::Forward;
     }
-    // Snap keys (Kevon, C10 decision 2): Ctrl+arrows snap the
-    // focused window through the C7 machinery (the same function
-    // the `window-snap` bridge op calls — one snap path).
-    // Ctrl+Down is "less": a snapped window un-snaps, a maximized
-    // window restores, anything else takes the bottom half.
-    if is_snap {
-        let Some(focused) = state.keyboard_focus_id else {
-            return GlobalKey::Swallowed;
-        };
-        let result = match keysym {
-            Keysym::Down => {
-                if state.snap_record(focused).is_some() {
-                    state.window_unsnap(focused)
-                } else if state.manager_is_maximized(focused) {
-                    state.window_restore(focused)
-                } else {
-                    state.window_snap(focused, crate::tiling::SnapZone::Bottom)
-                }
-            }
-            _ => {
-                let zone =
-                    crate::shortcuts::snap_zone_for_key(keysym).expect("is_snap checked the zone");
-                state.window_snap(focused, zone)
-            }
-        };
-        if let Err(err) = result {
-            marker!("WINDOW SNAP FAILED id={focused} err={err}");
+    // Dispatch on the action. Snap keys (Kevon, C10 decision 2):
+    // Ctrl+arrows snap the focused window through the C7 machinery
+    // (the same function the `window-snap` bridge op calls — one
+    // snap path). Ctrl+Down is "less": a snapped window un-snaps,
+    // a maximized window restores, anything else takes the bottom
+    // half.
+    match action {
+        KeyAction::Lock | KeyAction::Launcher => {
+            unreachable!("bypass chords return before dispatch")
         }
-        return GlobalKey::Swallowed;
-    }
-    if is_overview {
-        state.overview_open();
-        return GlobalKey::Swallowed;
-    }
-    if let Some(mode) = switcher {
-        state.switcher_open(mode);
-        return GlobalKey::Swallowed;
-    }
-    // Workspace keys (Phase C6, chords moved by C10 — see the C10
-    // design: Ctrl+arrows became the snap keys, so the workspace
-    // chords moved one modifier over): Ctrl+Cmd+Left/Right switches
-    // workspaces; Ctrl+Cmd+Shift+Left/Right moves the focused
-    // window to the adjacent workspace. Consumed — the client never
-    // sees these.
-    if is_workspace {
-        let current = state.workspaces.current;
-        if modifiers.shift {
+        KeyAction::Snap(zone) => {
             let Some(focused) = state.keyboard_focus_id else {
                 return GlobalKey::Swallowed;
             };
-            let target = if keysym == Keysym::Left {
+            let result = match keysym {
+                Keysym::Down => {
+                    if state.snap_record(focused).is_some() {
+                        state.window_unsnap(focused)
+                    } else if state.manager_is_maximized(focused) {
+                        state.window_restore(focused)
+                    } else {
+                        state.window_snap(focused, crate::tiling::SnapZone::Bottom)
+                    }
+                }
+                _ => state.window_snap(focused, zone),
+            };
+            if let Err(err) = result {
+                marker!("WINDOW SNAP FAILED id={focused} err={err}");
+            }
+            GlobalKey::Swallowed
+        }
+        KeyAction::Overview => {
+            state.overview_open();
+            GlobalKey::Swallowed
+        }
+        KeyAction::Switcher(mode) => {
+            state.switcher_open(mode);
+            GlobalKey::Swallowed
+        }
+        KeyAction::WorkspaceSwitch { left } => {
+            let current = state.workspaces.current;
+            if left {
+                if current > 0 {
+                    state.workspace_switch(current - 1);
+                }
+            } else {
+                state.workspace_switch(current + 1);
+            }
+            GlobalKey::Swallowed
+        }
+        KeyAction::WorkspaceMove { left } => {
+            let Some(focused) = state.keyboard_focus_id else {
+                return GlobalKey::Swallowed;
+            };
+            let current = state.workspaces.current;
+            let target = if left {
                 current.checked_sub(1)
             } else {
                 Some(current + 1)
@@ -1605,16 +1605,9 @@ fn handle_global_key(
                     marker!("WORKSPACE MOVE FAILED id={focused} err={err}");
                 }
             }
-        } else if keysym == Keysym::Left {
-            if current > 0 {
-                state.workspace_switch(current - 1);
-            }
-        } else {
-            state.workspace_switch(current + 1);
+            GlobalKey::Swallowed
         }
-        return GlobalKey::Swallowed;
     }
-    GlobalKey::Forward
 }
 
 /// Dispatch one winit input event into the routing functions above.
