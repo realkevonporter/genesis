@@ -151,36 +151,11 @@ pub fn switcher_thumb_rect(cell: Rectangle<i32, Logical>) -> Rectangle<i32, Logi
     )
 }
 
-/// Which switcher mode a Tab press opens, from the keysym and the
-/// current modifier state. `None` when this is not a switcher
-/// trigger: the Tab press is not consumed then, and the client gets
-/// it. Cmd wins when both Cmd and Alt are held (Cmd is the primary
-/// modifier on this keyboard). The keysym (not a raw keycode) is the
-/// match: Smithay's `Keycode::raw()` is the evdev code + 8 on both
-/// backends (Winit adds 8 to the scancode, libinput adds 8 to the
-/// evdev key — the Wayland wl_keyboard convention), so raw evdev
-/// numbers never match it; the xkb keysym is backend-independent
-/// (see `input::handle_global_key`, which resolves it the same way the
-/// menu grab does). `ISO_Left_Tab` is Shift-Tab — the same physical
-/// key, and the direction comes from `modifiers.shift` at the call
-/// site, not from the keysym.
-pub fn switcher_trigger(keysym: Keysym, logo: bool, alt: bool) -> Option<SwitcherMode> {
-    if !matches!(keysym, Keysym::Tab | Keysym::ISO_Left_Tab) {
-        return None;
-    }
-    if logo {
-        Some(SwitcherMode::Apps)
-    } else if alt {
-        Some(SwitcherMode::Windows)
-    } else {
-        None
-    }
-}
-
 /// Whether a modifier-key release is the held modifier's release for
 /// the switcher mode — the release that commits. Keysyms, for the
-/// same reason as `switcher_trigger`: a raw keycode is evdev + 8
-/// here, and the modifier's keysym is stable across backends.
+/// same reason as the keybinding table (`keybindings.rs`): a raw
+/// keycode is evdev + 8 here, and the modifier's keysym is stable
+/// across backends.
 pub fn is_held_release(keysym: Keysym, mode: SwitcherMode) -> bool {
     match mode {
         SwitcherMode::Apps => matches!(keysym, Keysym::Super_L | Keysym::Super_R),
@@ -902,41 +877,6 @@ mod tests {
 
     fn output() -> Rectangle<i32, Logical> {
         Rectangle::new(Point::from((0, 0)), Size::from((1280, 800)))
-    }
-
-    #[test]
-    fn trigger_cmd_tab_is_apps() {
-        assert_eq!(
-            switcher_trigger(Keysym::Tab, true, false),
-            Some(SwitcherMode::Apps)
-        );
-    }
-
-    #[test]
-    fn trigger_alt_tab_is_windows() {
-        assert_eq!(
-            switcher_trigger(Keysym::Tab, false, true),
-            Some(SwitcherMode::Windows)
-        );
-    }
-
-    #[test]
-    fn trigger_cmd_wins_when_both_held() {
-        assert_eq!(
-            switcher_trigger(Keysym::Tab, true, true),
-            Some(SwitcherMode::Apps)
-        );
-    }
-
-    #[test]
-    fn trigger_tab_alone_is_nothing() {
-        assert_eq!(switcher_trigger(Keysym::Tab, false, false), None);
-    }
-
-    #[test]
-    fn trigger_other_keys_are_nothing() {
-        assert_eq!(switcher_trigger(Keysym::Return, true, false), None);
-        assert_eq!(switcher_trigger(Keysym::F3, false, false), None);
     }
 
     #[test]

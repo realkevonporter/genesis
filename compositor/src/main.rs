@@ -72,6 +72,7 @@ mod icon;
 mod idle;
 mod input;
 mod input_method;
+mod keybindings;
 mod logging;
 mod menu;
 mod output;
