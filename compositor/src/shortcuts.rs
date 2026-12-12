@@ -10,9 +10,11 @@
 //!   menu arm of the "app wins when focused" rule, decision 3);
 //! * the launcher event — the `launcher-requested` bridge event the
 //!   filter queues on Cmd+Space (C10 follow-up);
-//! * the screenshot / volume events — `screenshot-requested` (Print,
-//!   gap unit 24) and `volume-key` (XF86Audio*, gap unit 25), the
-//!   same shape: Genesis routes the key, the Shell acts.
+//! * the screenshot / volume / brightness events —
+//!   `screenshot-requested` (Print, gap unit 24), `volume-key`
+//!   (XF86Audio*, gap unit 25) and `brightness-key`
+//!   (XF86MonBrightness*, gap unit 27), the same shape: Genesis
+//!   routes the key, the Shell acts.
 //!
 //! The chord matching itself lives in `keybindings.rs` (gap unit 19):
 //! the lock / launcher / snap / overview / switcher / workspace
@@ -85,6 +87,19 @@ pub fn volume_key_event(key: crate::keybindings::VolumeKey) -> String {
     serde_json::json!({
         "v": 1,
         "event": "volume-key",
+        "key": key.as_str(),
+    })
+    .to_string()
+}
+
+/// The user pressed a brightness key (gap unit 27). Sent to every
+/// connected bridge client (the Shell acts on it — it commits the
+/// step to statusd's backlight, gap unit 26). `key` is `"up"` /
+/// `"down"`.
+pub fn brightness_key_event(key: crate::keybindings::BrightnessKey) -> String {
+    serde_json::json!({
+        "v": 1,
+        "event": "brightness-key",
         "key": key.as_str(),
     })
     .to_string()
@@ -266,6 +281,13 @@ impl GenesisState {
     pub fn queue_volume_key_event(&mut self, key: crate::keybindings::VolumeKey) {
         self.pending_bridge_events.push(volume_key_event(key));
     }
+
+    /// Queue a `brightness-key` bridge event (gap unit 27): the
+    /// user pressed an XF86 brightness key. No dedupe — key
+    /// repeat is repeated presses, one step per press.
+    pub fn queue_brightness_key_event(&mut self, key: crate::keybindings::BrightnessKey) {
+        self.pending_bridge_events.push(brightness_key_event(key));
+    }
 }
 
 #[cfg(test)]
@@ -355,6 +377,18 @@ mod tests {
         ] {
             let ev: serde_json::Value = serde_json::from_str(&volume_key_event(key)).unwrap();
             assert_eq!(ev["event"], "volume-key");
+            assert_eq!(ev["key"], name);
+        }
+    }
+
+    #[test]
+    fn brightness_event_carries_its_name() {
+        for (key, name) in [
+            (crate::keybindings::BrightnessKey::Up, "up"),
+            (crate::keybindings::BrightnessKey::Down, "down"),
+        ] {
+            let ev: serde_json::Value = serde_json::from_str(&brightness_key_event(key)).unwrap();
+            assert_eq!(ev["event"], "brightness-key");
             assert_eq!(ev["key"], name);
         }
     }

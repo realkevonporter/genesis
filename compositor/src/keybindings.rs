@@ -3,8 +3,9 @@
 //!
 //! Every chord the compositor claims, in one table: the lock keys
 //! (C10 decision 1), the launcher key (C10 follow-up), the screenshot
-//! key (Print, gap unit 24) and the volume keys (XF86Audio*, gap
-//! unit 25), the snap keys
+//! key (Print, gap unit 24), the volume keys (XF86Audio*, gap
+//! unit 25) and the brightness keys (XF86MonBrightness*, gap
+//! unit 27), the snap keys
 //! (C10 decision 2), the overview key and the switcher triggers
 //! (Phase C6), and the workspace chords (C6, moved one modifier over
 //! by C10). `input.rs::handle_global_key` consults the table instead
@@ -52,6 +53,10 @@ pub enum KeyAction {
     /// A volume key (bridge event `volume-key` with the direction
     /// — the Shell commits it to the existing volume backend).
     Volume(VolumeKey),
+    /// A brightness key (bridge event `brightness-key` with the
+    /// direction — the Shell commits it to statusd's backlight,
+    /// gap unit 26).
+    Brightness(BrightnessKey),
     /// Snap the focused window to a zone. Ctrl+Down is "less":
     /// a snapped window un-snaps, a maximized window restores,
     /// anything else takes the bottom half — see the dispatch.
@@ -81,6 +86,24 @@ impl VolumeKey {
             VolumeKey::Up => "up",
             VolumeKey::Down => "down",
             VolumeKey::Mute => "mute",
+        }
+    }
+}
+
+/// Which brightness key fired (gap unit 27). The bridge event
+/// carries the direction as `"up"` / `"down"` (`as_str`). No mute
+/// analogue — the floor (unit 26) is the bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrightnessKey {
+    Up,
+    Down,
+}
+
+impl BrightnessKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BrightnessKey::Up => "up",
+            BrightnessKey::Down => "down",
         }
     }
 }
@@ -181,6 +204,26 @@ pub static KEYBINDINGS: &[Keybinding] = &[
         action: KeyAction::Volume(VolumeKey::Mute),
         bypass_conflict: true,
         label: "xf86audio-mute",
+    },
+    // Brightness keys (gap unit 27): the XF86 monitor-brightness
+    // keys, no modifiers, exact — the volume keys' shape exactly.
+    // A lock-style bypass, and they fire while locked and modal
+    // like volume: brightness is not a security surface, and it is
+    // also the recovery path if the panel is ever too dim to read
+    // the lock screen. Key repeat is repeated presses.
+    Keybinding {
+        mods: m(false, false, false, false),
+        keysym: Keysym::XF86_MonBrightnessUp,
+        action: KeyAction::Brightness(BrightnessKey::Up),
+        bypass_conflict: true,
+        label: "xf86mon-brightness-up",
+    },
+    Keybinding {
+        mods: m(false, false, false, false),
+        keysym: Keysym::XF86_MonBrightnessDown,
+        action: KeyAction::Brightness(BrightnessKey::Down),
+        bypass_conflict: true,
+        label: "xf86mon-brightness-down",
     },
     // Snap keys (C10 decision 2): Ctrl+arrows snap the focused
     // window through the C7 machinery. Up is the Top zone, which
@@ -448,6 +491,38 @@ mod tests {
     }
 
     #[test]
+    fn brightness_keys_are_exact() {
+        assert_eq!(
+            action(Keysym::XF86_MonBrightnessUp, false, false, false, false),
+            Some(KeyAction::Brightness(BrightnessKey::Up))
+        );
+        assert_eq!(
+            action(Keysym::XF86_MonBrightnessDown, false, false, false, false),
+            Some(KeyAction::Brightness(BrightnessKey::Down))
+        );
+        // Shift/Ctrl/Super held: not the brightness key.
+        assert_eq!(
+            action(Keysym::XF86_MonBrightnessUp, false, false, true, false),
+            None
+        );
+        assert_eq!(
+            action(Keysym::XF86_MonBrightnessDown, true, false, false, false),
+            None
+        );
+        assert_eq!(
+            action(Keysym::XF86_MonBrightnessUp, false, false, false, true),
+            None
+        );
+        for keysym in [Keysym::XF86_MonBrightnessUp, Keysym::XF86_MonBrightnessDown] {
+            assert!(match_keybinding(keysym, &mods(false, false, false, false))
+                .map(|b| b.bypass_conflict)
+                .unwrap_or(false));
+        }
+        assert_eq!(BrightnessKey::Up.as_str(), "up");
+        assert_eq!(BrightnessKey::Down.as_str(), "down");
+    }
+
+    #[test]
     fn snap_keys_map_arrows() {
         assert_eq!(
             action(Keysym::Left, true, false, false, false),
@@ -569,7 +644,7 @@ mod tests {
             }
         }
         // The table claims exactly the chords it documents.
-        assert_eq!(KEYBINDINGS.len(), 20);
+        assert_eq!(KEYBINDINGS.len(), 22);
     }
 
     #[test]
