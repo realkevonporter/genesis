@@ -255,7 +255,8 @@ impl GenesisState {
     /// the user pressed Print. No dedupe — every press is a fresh
     /// request, like the launcher.
     pub fn queue_screenshot_requested_event(&mut self) {
-        self.pending_bridge_events.push(screenshot_requested_event());
+        self.pending_bridge_events
+            .push(screenshot_requested_event());
     }
 
     /// Queue a `volume-key` bridge event (gap unit 25): the user
@@ -345,16 +346,14 @@ mod tests {
 
     #[test]
     fn screenshot_and_volume_events_carry_their_names() {
-        let shot: serde_json::Value =
-            serde_json::from_str(&screenshot_requested_event()).unwrap();
+        let shot: serde_json::Value = serde_json::from_str(&screenshot_requested_event()).unwrap();
         assert_eq!(shot["event"], "screenshot-requested");
         for (key, name) in [
             (crate::keybindings::VolumeKey::Up, "up"),
             (crate::keybindings::VolumeKey::Down, "down"),
             (crate::keybindings::VolumeKey::Mute, "mute"),
         ] {
-            let ev: serde_json::Value =
-                serde_json::from_str(&volume_key_event(key)).unwrap();
+            let ev: serde_json::Value = serde_json::from_str(&volume_key_event(key)).unwrap();
             assert_eq!(ev["event"], "volume-key");
             assert_eq!(ev["key"], name);
         }

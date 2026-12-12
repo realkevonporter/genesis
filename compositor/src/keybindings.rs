@@ -396,8 +396,7 @@ mod tests {
         assert_eq!(action(Keysym::Print, false, false, true, false), None);
         assert_eq!(action(Keysym::Print, false, false, false, true), None);
         assert_eq!(
-            match_keybinding(Keysym::Print, &mods(false, false, false, false))
-                .map(|b| b.label),
+            match_keybinding(Keysym::Print, &mods(false, false, false, false)).map(|b| b.label),
             Some("print")
         );
         assert!(
@@ -439,11 +438,9 @@ mod tests {
             Keysym::XF86_AudioLowerVolume,
             Keysym::XF86_AudioMute,
         ] {
-            assert!(
-                match_keybinding(keysym, &mods(false, false, false, false))
-                    .map(|b| b.bypass_conflict)
-                    .unwrap_or(false)
-            );
+            assert!(match_keybinding(keysym, &mods(false, false, false, false))
+                .map(|b| b.bypass_conflict)
+                .unwrap_or(false));
         }
         assert_eq!(VolumeKey::Up.as_str(), "up");
         assert_eq!(VolumeKey::Down.as_str(), "down");

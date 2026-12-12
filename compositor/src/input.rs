@@ -1580,10 +1580,7 @@ fn handle_global_key(
     // a maximized window restores, anything else takes the bottom
     // half.
     match action {
-        KeyAction::Lock
-        | KeyAction::Launcher
-        | KeyAction::Screenshot
-        | KeyAction::Volume(_) => {
+        KeyAction::Lock | KeyAction::Launcher | KeyAction::Screenshot | KeyAction::Volume(_) => {
             unreachable!("bypass chords return before dispatch")
         }
         KeyAction::Snap(zone) => {
