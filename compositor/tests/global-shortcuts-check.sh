@@ -66,10 +66,10 @@
 #                      "key":"up"|"down"|"mute"} and the log has
 #                      "VOLUME KEY up" etc. Two raise presses are
 #                      two events (key repeat = one step per press).
-#  17. brightness-keys XF86MonBrightnessUp / Down: the listener
-#                      sees {"event":"brightness-key","key":"up"|"down"}
-#                      and the log has "BRIGHTNESS KEY up" etc. Two
-#                      up presses are two events (repeat = step).
+#  17. brightness-keys XF86MonBrightnessUp / Down: NOT nested-
+#                      provable — parent Weston swallows them (its
+#                      desktop-shell backlight binding, no modifier).
+#                      Unit-tested + GF65 proof owed; see case 17.
 #  14. overview-near-miss
 #                      Tightening (gap unit 19): the overview key is
 #                      exact now — Ctrl+F3 is an app's key, not the
@@ -766,22 +766,18 @@ wait_for_new "$EVENTS_LOG" '"key":"mute"' "$BEFORE_MUTE" "volume-key mute event"
 check_contains "$COMPOSITOR_LOG1" "VOLUME KEY mute" "volume-keys" "mute marker present"
 end_case "volume-keys"
 
-# --- 17. brightness-keys ------------------------------------------------------
-# The XF86 brightness keys (gap unit 27) queue "brightness-key" with
-# the direction and log "BRIGHTNESS KEY <dir>". Two up presses are
-# two events: hold-to-ramp is key repeat, one step per press.
-begin_case
-BEFORE_BUP="$(count_matches "$EVENTS_LOG" 'brightness-key')"
-xdotool key XF86MonBrightnessUp
-wait_for_new "$EVENTS_LOG" 'brightness-key' "$BEFORE_BUP" "first brightness-key event"
-xdotool key XF86MonBrightnessUp
-wait_for_new "$EVENTS_LOG" 'brightness-key' "$((BEFORE_BUP + 1))" "second brightness-key event (repeat = step)"
-check_contains "$COMPOSITOR_LOG1" "BRIGHTNESS KEY up" "brightness-keys" "up marker present"
-BEFORE_BDOWN="$(count_matches "$EVENTS_LOG" '"key":"down"')"
-xdotool key XF86MonBrightnessDown
-wait_for_new "$EVENTS_LOG" '"key":"down"' "$BEFORE_BDOWN" "brightness-key down event"
-check_contains "$COMPOSITOR_LOG1" "BRIGHTNESS KEY down" "brightness-keys" "down marker present"
-end_case "brightness-keys"
+# --- 17. brightness-keys: NOT nested-provable -------------------------------
+# The XF86 brightness keys (gap unit 27) share the volume keys'
+# dispatch arm exactly (case 16 proves it live), and the table +
+# event shape are unit-tested (keybindings.rs / shortcuts.rs).
+# They cannot be proven through this harness: the parent Weston
+# desktop-shell binds KEY_BRIGHTNESSUP/DOWN with no modifiers to
+# its own backlight_binding and swallows them before the nested
+# compositor sees them (CI on 44f78de8 + 9bbc4dd4: volume-keys
+# PASS in the same run, brightness-key event never arrives; the
+# binding-modifier move above cannot help — the backlight binding
+# takes no modifier). The real path is libinput on hardware:
+# GF65 brightness-key proof is owed after the pin bump + nightly.
 
 # --- Shutdown ------------------------------------------------------------------
 kill "$A_PID" "$B_PID" "$EVENTS_PID" 2>/dev/null || true
