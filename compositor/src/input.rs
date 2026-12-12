@@ -1396,18 +1396,30 @@ fn handle_global_key(
     // release commits the switcher), and anything else forwards so
     // the client's modifier state stays in sync.
     let binding = match_keybinding(keysym, modifiers);
-    // Gap unit 25: the volume keys fire before everything — locked,
-    // modal, typing, fullscreen. Media keys are never the app's,
-    // and volume is not a security surface (macOS/Windows volume
-    // keys work on the lock screen). The step itself is the
-    // Shell's: this queues `volume-key` and swallows the press.
-    // Key repeat is repeated presses, so hold-to-ramp is one step
-    // per press. The release forwards below like any chord's.
+    // Gap units 25/27: the volume and brightness keys fire before
+    // everything — locked, modal, typing, fullscreen. Media keys
+    // are never the app's, and neither volume nor brightness is a
+    // security surface (macOS/Windows media keys work on the lock
+    // screen; brightness is also the recovery path if the panel
+    // is too dim to read it). The step itself is the Shell's:
+    // this queues `volume-key` / `brightness-key` and swallows
+    // the press. Key repeat is repeated presses, so hold-to-ramp
+    // is one step per press. The release forwards below like any
+    // chord's.
     if pressed {
-        if let Some(b) = binding.filter(|b| matches!(b.action, KeyAction::Volume(_))) {
-            if let KeyAction::Volume(key) = b.action {
-                state.queue_volume_key_event(key);
-                marker!("VOLUME KEY {}", key.as_str());
+        if let Some(b) =
+            binding.filter(|b| matches!(b.action, KeyAction::Volume(_) | KeyAction::Brightness(_)))
+        {
+            match b.action {
+                KeyAction::Volume(key) => {
+                    state.queue_volume_key_event(key);
+                    marker!("VOLUME KEY {}", key.as_str());
+                }
+                KeyAction::Brightness(key) => {
+                    state.queue_brightness_key_event(key);
+                    marker!("BRIGHTNESS KEY {}", key.as_str());
+                }
+                _ => unreachable!("filter admits only volume/brightness"),
             }
             return GlobalKey::Swallowed;
         }
@@ -1580,7 +1592,11 @@ fn handle_global_key(
     // a maximized window restores, anything else takes the bottom
     // half.
     match action {
-        KeyAction::Lock | KeyAction::Launcher | KeyAction::Screenshot | KeyAction::Volume(_) => {
+        KeyAction::Lock
+        | KeyAction::Launcher
+        | KeyAction::Screenshot
+        | KeyAction::Volume(_)
+        | KeyAction::Brightness(_) => {
             unreachable!("bypass chords return before dispatch")
         }
         KeyAction::Snap(zone) => {

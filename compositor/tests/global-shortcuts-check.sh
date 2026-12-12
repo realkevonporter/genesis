@@ -66,6 +66,10 @@
 #                      "key":"up"|"down"|"mute"} and the log has
 #                      "VOLUME KEY up" etc. Two raise presses are
 #                      two events (key repeat = one step per press).
+#  17. brightness-keys XF86MonBrightnessUp / Down: the listener
+#                      sees {"event":"brightness-key","key":"up"|"down"}
+#                      and the log has "BRIGHTNESS KEY up" etc. Two
+#                      up presses are two events (repeat = step).
 #  14. overview-near-miss
 #                      Tightening (gap unit 19): the overview key is
 #                      exact now — Ctrl+F3 is an app's key, not the
@@ -761,6 +765,22 @@ xdotool key XF86AudioMute
 wait_for_new "$EVENTS_LOG" '"key":"mute"' "$BEFORE_MUTE" "volume-key mute event"
 check_contains "$COMPOSITOR_LOG1" "VOLUME KEY mute" "volume-keys" "mute marker present"
 end_case "volume-keys"
+
+# --- 17. brightness-keys ------------------------------------------------------
+# The XF86 brightness keys (gap unit 27) queue "brightness-key" with
+# the direction and log "BRIGHTNESS KEY <dir>". Two up presses are
+# two events: hold-to-ramp is key repeat, one step per press.
+begin_case
+BEFORE_BUP="$(count_matches "$EVENTS_LOG" 'brightness-key')"
+xdotool key XF86MonBrightnessUp
+xdotool key XF86MonBrightnessUp
+wait_for_new "$EVENTS_LOG" 'brightness-key' "$((BEFORE_BUP + 1))" "second brightness-key event (repeat = step)"
+check_contains "$COMPOSITOR_LOG1" "BRIGHTNESS KEY up" "brightness-keys" "up marker present"
+BEFORE_BDOWN="$(count_matches "$EVENTS_LOG" '"key":"down"')"
+xdotool key XF86MonBrightnessDown
+wait_for_new "$EVENTS_LOG" '"key":"down"' "$BEFORE_BDOWN" "brightness-key down event"
+check_contains "$COMPOSITOR_LOG1" "BRIGHTNESS KEY down" "brightness-keys" "down marker present"
+end_case "brightness-keys"
 
 # --- Shutdown ------------------------------------------------------------------
 kill "$A_PID" "$B_PID" "$EVENTS_PID" 2>/dev/null || true
