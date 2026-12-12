@@ -23,7 +23,8 @@
 //! `menu-close`. Events (Genesis → host, on the `chromium_died`
 //! unsolicited-event pattern): `menu-picked`, `menu-dismissed`,
 //! `focus-changed` (the active-app feed, broadcast to every
-//! connection).
+//! connection), `minimized-changed` (gap unit 36: the dock's
+//! minimized-windows feed, also broadcast).
 //!
 //! How it is drawn (M2). The open menu is a [`MenuElement`] — a
 //! [`MemoryRenderBuffer`] rasterized on the CPU once per menu state
@@ -359,6 +360,30 @@ pub fn focus_changed_event(session: &str, app_id: &str, title: &str) -> String {
     .to_string()
 }
 
+/// A window's minimized state changed (gap unit 36: dock
+/// minimized windows). `app_id` / `title` name the window, same
+/// shape as `focus-changed`; `minimized` is the new state. Sent to
+/// every connected bridge client (the shell needs it for the dock's
+/// minimized section; an app can ignore it). `minimized: false`
+/// covers both restore and close-while-minimized — either way the
+/// dock tile goes away.
+pub fn minimized_changed_event(
+    session: &str,
+    app_id: &str,
+    title: &str,
+    minimized: bool,
+) -> String {
+    serde_json::json!({
+        "v": 1,
+        "event": "minimized-changed",
+        "session": session,
+        "app_id": app_id,
+        "title": title,
+        "minimized": minimized,
+    })
+    .to_string()
+}
+
 /// The current workspace changed (Phase C6). Sent to every connected
 /// bridge client (the shell needs it; an app can ignore it). `current`
 /// is the settled current index, `count` the number of workspaces.
@@ -554,6 +579,43 @@ impl GenesisState {
         // Phase C14: the screen reader hears the same focus change
         // under its own event name (same dedupe as `focus-changed`).
         self.queue_accessibility_focus_event(focused);
+    }
+
+    /// Queue a `minimized-changed` bridge event for one window (gap
+    /// unit 36). Called from `manager_set_minimized` — the funnel
+    /// every minimize/restore path goes through (frame button,
+    /// manager request, bridge `window-minimize`, activate /
+    /// maximize / fullscreen / move / resize restoring first,
+    /// switcher, overview, tiling) — plus the retained-state
+    /// restore that recreates a window minimized, and the registry
+    /// reconciliation when a minimized window closes
+    /// (`minimized: false`, so the dock tile disappears). No
+    /// dedupe: each call is a real state change (the unchanged
+    /// path in `manager_set_minimized` does not call this).
+    pub fn queue_minimized_changed_event(&mut self, surface_id: u64, minimized: bool) {
+        let Some(record) = self.registry.get(surface_id) else {
+            return;
+        };
+        let (session, app_id, title) = (
+            record.session.to_string(),
+            record.app_id.clone(),
+            record.title.clone(),
+        );
+        self.queue_minimized_changed_event_for(&session, &app_id, &title, minimized);
+    }
+
+    /// Queue a `minimized-changed` event with explicit identity —
+    /// for the metadata-change path, where the OLD app id's tile
+    /// must be retired before the new one is announced.
+    pub fn queue_minimized_changed_event_for(
+        &mut self,
+        session: &str,
+        app_id: &str,
+        title: &str,
+        minimized: bool,
+    ) {
+        self.pending_bridge_events
+            .push(minimized_changed_event(session, app_id, title, minimized));
     }
 
     /// Queue a `workspace-changed` bridge event (Phase C6). Called
@@ -2333,6 +2395,29 @@ mod tests {
             serde_json::from_str(&focus_changed_event("", "", "")).unwrap();
         assert_eq!(empty["app_id"], "");
         assert_eq!(empty["title"], "");
+        // Gap unit 36: minimized-changed carries the same identity
+        // shape plus the new minimized state.
+        let minimized: serde_json::Value = serde_json::from_str(&minimized_changed_event(
+            "runtime:123",
+            "files",
+            "Files",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(minimized["v"], 1);
+        assert_eq!(minimized["event"], "minimized-changed");
+        assert_eq!(minimized["session"], "runtime:123");
+        assert_eq!(minimized["app_id"], "files");
+        assert_eq!(minimized["title"], "Files");
+        assert_eq!(minimized["minimized"], true);
+        let restored: serde_json::Value = serde_json::from_str(&minimized_changed_event(
+            "runtime:123",
+            "files",
+            "Files",
+            false,
+        ))
+        .unwrap();
+        assert_eq!(restored["minimized"], false);
     }
 
     // --- M2: placement + rasterizer ---

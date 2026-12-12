@@ -1100,6 +1100,14 @@ impl GenesisState {
         // A windowed (neither maximized nor fullscreen) restore
         // leaves the window where `place_window` put it: the saved
         // location only exists alongside an expanded state.
+        // Gap unit 36: a window recreated minimized never passes
+        // through `manager_set_minimized`, so announce it here or
+        // the dock never learns it is minimized. (Its app id may
+        // still be empty this early; `refresh_metadata` re-announces
+        // once the identity arrives.)
+        if minimized {
+            self.queue_minimized_changed_event(surface_id, true);
+        }
         self.needs_redraw = true;
         marker!(
             "MANAGER RESTORE id={surface_id} maximized={maximized} fullscreen={fullscreen} minimized={minimized}"
@@ -1424,6 +1432,10 @@ impl GenesisState {
             }
         }
         self.send_manager_state(surface_id);
+        // Gap unit 36: broadcast the change so the shell's dock can
+        // show / drop the minimized tile. Only on a real change —
+        // the unchanged early-return above emits nothing.
+        self.queue_minimized_changed_event(surface_id, minimized);
         marker!("MANAGER MINIMIZE id={surface_id} minimized={minimized}");
     }
 

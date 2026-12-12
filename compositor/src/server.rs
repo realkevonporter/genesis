@@ -1812,6 +1812,17 @@ impl GenesisState {
             // (queued before the record is removed — after that the
             // app id / title are gone).
             self.queue_accessibility_window_event(&session.to_string(), id, &app_id, &title, false);
+            // Gap unit 36: a minimized window that closes must drop
+            // its dock tile — announce `minimized: false` before the
+            // record (and its identity) is removed.
+            if self.manager_is_minimized(id) {
+                self.queue_minimized_changed_event_for(
+                    &session.to_string(),
+                    &app_id,
+                    &title,
+                    false,
+                );
+            }
             // C9: a dead window's animation ends with it — a
             // completion must never run into a removed record (the
             // completion guards on the record, but cancelling here
@@ -1879,14 +1890,19 @@ impl GenesisState {
                 attributes.title.clone().unwrap_or_default(),
             )
         });
-        let changed = {
+        let (changed, old_app_id, old_title, session) = {
             let Some(record) = self.registry.get_mut(id) else {
                 return;
             };
             let changed = record.app_id != app_id || record.title != title;
+            let old = (
+                record.app_id.clone(),
+                record.title.clone(),
+                record.session.to_string(),
+            );
             record.app_id = app_id;
             record.title = title;
-            changed
+            (changed, old.0, old.1, old.2)
         };
         if changed {
             let record = self.registry.get(id).unwrap();
@@ -1908,6 +1924,26 @@ impl GenesisState {
             // re-raster the frame, or a title set after the first
             // frame would never show.
             self.needs_redraw = true;
+            // Gap unit 36: a minimized window whose identity arrives
+            // (or changes) after the minimize — e.g. a retained-state
+            // restore announced with an empty app id — re-announces
+            // so the dock tile gets the real app id / title. An app
+            // id change first retires the old tile.
+            if self.manager_is_minimized(id) {
+                let (new_app_id, new_title) = {
+                    let record = self.registry.get(id).unwrap();
+                    (record.app_id.clone(), record.title.clone())
+                };
+                if !old_app_id.is_empty() && old_app_id != new_app_id {
+                    self.queue_minimized_changed_event_for(
+                        &session,
+                        &old_app_id,
+                        &old_title,
+                        false,
+                    );
+                }
+                self.queue_minimized_changed_event_for(&session, &new_app_id, &new_title, true);
+            }
         }
     }
 }
