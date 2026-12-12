@@ -1357,13 +1357,15 @@ enum GlobalKey {
 ///
 /// The chords live in one table (`keybindings.rs`): `handle_global_key`
 /// resolves the press against it once, then the order below is the
-/// policy. While locked, nothing fires; the lock keys fire next, before
+/// policy. The volume keys fire first — even while locked or modal
+/// (macOS/Windows behavior; volume is not a security surface) — then,
+/// while locked, nothing else fires; the lock keys fire next, before
 /// the modal branches, so the user can always lock; the switcher and
 /// overview are modal while open (every key goes to them, never to
-/// the client); then the launcher key (Cmd+Space) fires — a lock-style
-/// bypass, before the conflict rule, so no app can swallow it; then a
-/// global trigger consults the conflict rule (app wins when focused)
-/// before dispatching.
+/// the client); then the launcher key (Cmd+Space) and the screenshot
+/// key (Print) fire — lock-style bypasses, before the conflict rule,
+/// so no app can swallow them; then a global trigger consults the
+/// conflict rule (app wins when focused) before dispatching.
 ///
 /// The switcher and overview are modal while open: every key goes
 /// to them, never to the client (the menu grab's rule). The
@@ -1378,9 +1380,6 @@ fn handle_global_key(
 ) -> GlobalKey {
     use crate::keybindings::{match_keybinding, KeyAction};
     use crate::switcher::is_held_release;
-    if state.is_locked() {
-        return GlobalKey::Forward;
-    }
     // The keysym (not the raw keycode) is the match: Smithay's
     // `Keycode::raw()` is the evdev code + 8 on both backends (Winit
     // adds 8 to the scancode, libinput adds 8 to the evdev key — the
@@ -1397,6 +1396,29 @@ fn handle_global_key(
     // release commits the switcher), and anything else forwards so
     // the client's modifier state stays in sync.
     let binding = match_keybinding(keysym, modifiers);
+    // Gap unit 25: the volume keys fire before everything — locked,
+    // modal, typing, fullscreen. Media keys are never the app's,
+    // and volume is not a security surface (macOS/Windows volume
+    // keys work on the lock screen). The step itself is the
+    // Shell's: this queues `volume-key` and swallows the press.
+    // Key repeat is repeated presses, so hold-to-ramp is one step
+    // per press. The release forwards below like any chord's.
+    if pressed {
+        if let Some(b) = binding.filter(|b| matches!(b.action, KeyAction::Volume(_))) {
+            if let KeyAction::Volume(key) = b.action {
+                state.queue_volume_key_event(key);
+                marker!("VOLUME KEY {}", key.as_str());
+            }
+            return GlobalKey::Swallowed;
+        }
+    }
+    // While locked, nothing else fires — including the screenshot
+    // key (gap unit 24: a screenshot of the lock surface must never
+    // be taken; the capture path refuses sensitive surfaces too,
+    // belt and braces).
+    if state.is_locked() {
+        return GlobalKey::Forward;
+    }
     // Phase C10: the lock keys (Ctrl-Cmd-Q, Super+L) fire before
     // anything else — including the modal branches below, so the
     // user can always lock, even with the switcher or overview
@@ -1509,6 +1531,17 @@ fn handle_global_key(
         marker!("LAUNCHER REQUESTED key={}", b.label);
         return GlobalKey::Swallowed;
     }
+    // Gap unit 24: the screenshot key (Print) is the same shape —
+    // a lock-style bypass after the modal branches, so an open
+    // switcher / overview still owns its keys, and no app (neither
+    // an inhibitor nor a text field) can swallow Print. Genesis
+    // stays a key router: the Shell runs unit 23's
+    // `sevyn screenshot`, the one screenshot implementation.
+    if let Some(b) = binding.filter(|b| matches!(b.action, KeyAction::Screenshot)) {
+        state.queue_screenshot_requested_event();
+        marker!("SCREENSHOT REQUESTED key={}", b.label);
+        return GlobalKey::Swallowed;
+    }
     // Is this key a global trigger at all? Only a trigger consults
     // the conflict rule — ordinary keys forward without it.
     let Some(b) = binding else {
@@ -1547,7 +1580,10 @@ fn handle_global_key(
     // a maximized window restores, anything else takes the bottom
     // half.
     match action {
-        KeyAction::Lock | KeyAction::Launcher => {
+        KeyAction::Lock
+        | KeyAction::Launcher
+        | KeyAction::Screenshot
+        | KeyAction::Volume(_) => {
             unreachable!("bypass chords return before dispatch")
         }
         KeyAction::Snap(zone) => {

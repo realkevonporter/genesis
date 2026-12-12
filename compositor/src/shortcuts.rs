@@ -9,7 +9,10 @@
 //!   pairs, so a registered shortcut can shadow a global key (the
 //!   menu arm of the "app wins when focused" rule, decision 3);
 //! * the launcher event — the `launcher-requested` bridge event the
-//!   filter queues on Cmd+Space (C10 follow-up).
+//!   filter queues on Cmd+Space (C10 follow-up);
+//! * the screenshot / volume events — `screenshot-requested` (Print,
+//!   gap unit 24) and `volume-key` (XF86Audio*, gap unit 25), the
+//!   same shape: Genesis routes the key, the Shell acts.
 //!
 //! The chord matching itself lives in `keybindings.rs` (gap unit 19):
 //! the lock / launcher / snap / overview / switcher / workspace
@@ -56,6 +59,33 @@ pub fn launcher_requested_event() -> String {
     serde_json::json!({
         "v": 1,
         "event": "launcher-requested",
+    })
+    .to_string()
+}
+
+/// The user pressed the screenshot key (gap unit 24). Sent to every
+/// connected bridge client (the Shell acts on it — it runs unit
+/// 23's `sevyn screenshot`, the one screenshot implementation).
+/// Genesis stays a key router here, like lock/launcher: no user
+/// file is written by the compositor. Same unsolicited-event
+/// pattern as `launcher_requested_event`.
+pub fn screenshot_requested_event() -> String {
+    serde_json::json!({
+        "v": 1,
+        "event": "screenshot-requested",
+    })
+    .to_string()
+}
+
+/// The user pressed a volume key (gap unit 25). Sent to every
+/// connected bridge client (the Shell acts on it — it commits the
+/// step to statusd + the hardware Master, the Control Center's
+/// two-write shape). `key` is `"up"` / `"down"` / `"mute"`.
+pub fn volume_key_event(key: crate::keybindings::VolumeKey) -> String {
+    serde_json::json!({
+        "v": 1,
+        "event": "volume-key",
+        "key": key.as_str(),
     })
     .to_string()
 }
@@ -220,6 +250,21 @@ impl GenesisState {
     pub fn queue_launcher_requested_event(&mut self) {
         self.pending_bridge_events.push(launcher_requested_event());
     }
+
+    /// Queue a `screenshot-requested` bridge event (gap unit 24):
+    /// the user pressed Print. No dedupe — every press is a fresh
+    /// request, like the launcher.
+    pub fn queue_screenshot_requested_event(&mut self) {
+        self.pending_bridge_events.push(screenshot_requested_event());
+    }
+
+    /// Queue a `volume-key` bridge event (gap unit 25): the user
+    /// pressed an XF86 volume key. No dedupe — key repeat is
+    /// repeated presses, and each press is one volume step, so
+    /// hold-to-ramp needs no timer.
+    pub fn queue_volume_key_event(&mut self, key: crate::keybindings::VolumeKey) {
+        self.pending_bridge_events.push(volume_key_event(key));
+    }
 }
 
 #[cfg(test)]
@@ -296,6 +341,23 @@ mod tests {
                 Keysym::_1
             ))
         );
+    }
+
+    #[test]
+    fn screenshot_and_volume_events_carry_their_names() {
+        let shot: serde_json::Value =
+            serde_json::from_str(&screenshot_requested_event()).unwrap();
+        assert_eq!(shot["event"], "screenshot-requested");
+        for (key, name) in [
+            (crate::keybindings::VolumeKey::Up, "up"),
+            (crate::keybindings::VolumeKey::Down, "down"),
+            (crate::keybindings::VolumeKey::Mute, "mute"),
+        ] {
+            let ev: serde_json::Value =
+                serde_json::from_str(&volume_key_event(key)).unwrap();
+            assert_eq!(ev["event"], "volume-key");
+            assert_eq!(ev["key"], name);
+        }
     }
 
     #[test]
