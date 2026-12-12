@@ -163,21 +163,21 @@ pub static KEYBINDINGS: &[Keybinding] = &[
     // hold-to-ramp is one step per press with no timer code.
     Keybinding {
         mods: m(false, false, false, false),
-        keysym: Keysym::XF86AudioRaiseVolume,
+        keysym: Keysym::XF86_AudioRaiseVolume,
         action: KeyAction::Volume(VolumeKey::Up),
         bypass_conflict: true,
         label: "xf86audio-raise-volume",
     },
     Keybinding {
         mods: m(false, false, false, false),
-        keysym: Keysym::XF86AudioLowerVolume,
+        keysym: Keysym::XF86_AudioLowerVolume,
         action: KeyAction::Volume(VolumeKey::Down),
         bypass_conflict: true,
         label: "xf86audio-lower-volume",
     },
     Keybinding {
         mods: m(false, false, false, false),
-        keysym: Keysym::XF86AudioMute,
+        keysym: Keysym::XF86_AudioMute,
         action: KeyAction::Volume(VolumeKey::Mute),
         bypass_conflict: true,
         label: "xf86audio-mute",
@@ -410,34 +410,34 @@ mod tests {
     #[test]
     fn volume_keys_are_exact() {
         assert_eq!(
-            action(Keysym::XF86AudioRaiseVolume, false, false, false, false),
+            action(Keysym::XF86_AudioRaiseVolume, false, false, false, false),
             Some(KeyAction::Volume(VolumeKey::Up))
         );
         assert_eq!(
-            action(Keysym::XF86AudioLowerVolume, false, false, false, false),
+            action(Keysym::XF86_AudioLowerVolume, false, false, false, false),
             Some(KeyAction::Volume(VolumeKey::Down))
         );
         assert_eq!(
-            action(Keysym::XF86AudioMute, false, false, false, false),
+            action(Keysym::XF86_AudioMute, false, false, false, false),
             Some(KeyAction::Volume(VolumeKey::Mute))
         );
         // Shift/Ctrl/Super held: not the media key.
         assert_eq!(
-            action(Keysym::XF86AudioRaiseVolume, false, false, true, false),
+            action(Keysym::XF86_AudioRaiseVolume, false, false, true, false),
             None
         );
         assert_eq!(
-            action(Keysym::XF86AudioLowerVolume, true, false, false, false),
+            action(Keysym::XF86_AudioLowerVolume, true, false, false, false),
             None
         );
         assert_eq!(
-            action(Keysym::XF86AudioMute, false, false, false, true),
+            action(Keysym::XF86_AudioMute, false, false, false, true),
             None
         );
         for keysym in [
-            Keysym::XF86AudioRaiseVolume,
-            Keysym::XF86AudioLowerVolume,
-            Keysym::XF86AudioMute,
+            Keysym::XF86_AudioRaiseVolume,
+            Keysym::XF86_AudioLowerVolume,
+            Keysym::XF86_AudioMute,
         ] {
             assert!(
                 match_keybinding(keysym, &mods(false, false, false, false))
