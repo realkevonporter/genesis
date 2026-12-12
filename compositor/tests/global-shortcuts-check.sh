@@ -773,6 +773,7 @@ end_case "volume-keys"
 begin_case
 BEFORE_BUP="$(count_matches "$EVENTS_LOG" 'brightness-key')"
 xdotool key XF86MonBrightnessUp
+wait_for_new "$EVENTS_LOG" 'brightness-key' "$BEFORE_BUP" "first brightness-key event"
 xdotool key XF86MonBrightnessUp
 wait_for_new "$EVENTS_LOG" 'brightness-key' "$((BEFORE_BUP + 1))" "second brightness-key event (repeat = step)"
 check_contains "$COMPOSITOR_LOG1" "BRIGHTNESS KEY up" "brightness-keys" "up marker present"
