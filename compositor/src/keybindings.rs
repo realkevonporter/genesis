@@ -2,7 +2,9 @@
 //! The global-keybinding registry (gap unit 19).
 //!
 //! Every chord the compositor claims, in one table: the lock keys
-//! (C10 decision 1), the launcher key (C10 follow-up), the snap keys
+//! (C10 decision 1), the launcher key (C10 follow-up), the screenshot
+//! key (Print, gap unit 24) and the volume keys (XF86Audio*, gap
+//! unit 25), the snap keys
 //! (C10 decision 2), the overview key and the switcher triggers
 //! (Phase C6), and the workspace chords (C6, moved one modifier over
 //! by C10). `input.rs::handle_global_key` consults the table instead
@@ -43,6 +45,13 @@ pub enum KeyAction {
     /// Open the shell's launcher (bridge event
     /// `launcher-requested` — the Shell acts on it).
     Launcher,
+    /// Take a screenshot (bridge event `screenshot-requested` —
+    /// the Shell runs unit 23's `sevyn screenshot`; Genesis stays a
+    /// key router, it does not write user files).
+    Screenshot,
+    /// A volume key (bridge event `volume-key` with the direction
+    /// — the Shell commits it to the existing volume backend).
+    Volume(VolumeKey),
     /// Snap the focused window to a zone. Ctrl+Down is "less":
     /// a snapped window un-snaps, a maximized window restores,
     /// anything else takes the bottom half — see the dispatch.
@@ -55,6 +64,25 @@ pub enum KeyAction {
     WorkspaceSwitch { left: bool },
     /// Move the focused window to the adjacent workspace.
     WorkspaceMove { left: bool },
+}
+
+/// Which volume key fired (gap unit 25). The bridge event carries
+/// the direction as `"up"` / `"down"` / `"mute"` (`as_str`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeKey {
+    Up,
+    Down,
+    Mute,
+}
+
+impl VolumeKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VolumeKey::Up => "up",
+            VolumeKey::Down => "down",
+            VolumeKey::Mute => "mute",
+        }
+    }
 }
 
 /// One claimed chord: the exact modifiers, the keysym, what it does,
@@ -112,6 +140,47 @@ pub static KEYBINDINGS: &[Keybinding] = &[
         action: KeyAction::Launcher,
         bypass_conflict: true,
         label: "super+space",
+    },
+    // Screenshot key (gap unit 24): Print alone (the Windows/Linux
+    // convention; the GF65 keyboard has the key). A lock-style
+    // bypass like the launcher — no app may swallow it, a text field
+    // must not eat Print — but after the modal branches, and never
+    // while locked (the locked early-return in the dispatch; the
+    // capture path would refuse a lock surface anyway).
+    Keybinding {
+        mods: m(false, false, false, false),
+        keysym: Keysym::Print,
+        action: KeyAction::Screenshot,
+        bypass_conflict: true,
+        label: "print",
+    },
+    // Volume keys (gap unit 25): the XF86 media keys, no modifiers,
+    // exact. A lock-style bypass — media keys are never the app's,
+    // so they work while typing and in fullscreen — and, unlike the
+    // screenshot key, they also fire while locked and while a modal
+    // is open (macOS/Windows behavior; volume is not a security
+    // surface). Key repeat arrives as repeated presses, so
+    // hold-to-ramp is one step per press with no timer code.
+    Keybinding {
+        mods: m(false, false, false, false),
+        keysym: Keysym::XF86_AudioRaiseVolume,
+        action: KeyAction::Volume(VolumeKey::Up),
+        bypass_conflict: true,
+        label: "xf86audio-raise-volume",
+    },
+    Keybinding {
+        mods: m(false, false, false, false),
+        keysym: Keysym::XF86_AudioLowerVolume,
+        action: KeyAction::Volume(VolumeKey::Down),
+        bypass_conflict: true,
+        label: "xf86audio-lower-volume",
+    },
+    Keybinding {
+        mods: m(false, false, false, false),
+        keysym: Keysym::XF86_AudioMute,
+        action: KeyAction::Volume(VolumeKey::Mute),
+        bypass_conflict: true,
+        label: "xf86audio-mute",
     },
     // Snap keys (C10 decision 2): Ctrl+arrows snap the focused
     // window through the C7 machinery. Up is the Top zone, which
@@ -316,6 +385,69 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_key_is_exact() {
+        assert_eq!(
+            action(Keysym::Print, false, false, false, false),
+            Some(KeyAction::Screenshot)
+        );
+        // Any modifier held: not the screenshot key (Shift+Print is
+        // Sys_Req on most layouts — a different keysym entirely).
+        assert_eq!(action(Keysym::Print, true, false, false, false), None);
+        assert_eq!(action(Keysym::Print, false, false, true, false), None);
+        assert_eq!(action(Keysym::Print, false, false, false, true), None);
+        assert_eq!(
+            match_keybinding(Keysym::Print, &mods(false, false, false, false)).map(|b| b.label),
+            Some("print")
+        );
+        assert!(
+            match_keybinding(Keysym::Print, &mods(false, false, false, false))
+                .map(|b| b.bypass_conflict)
+                .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn volume_keys_are_exact() {
+        assert_eq!(
+            action(Keysym::XF86_AudioRaiseVolume, false, false, false, false),
+            Some(KeyAction::Volume(VolumeKey::Up))
+        );
+        assert_eq!(
+            action(Keysym::XF86_AudioLowerVolume, false, false, false, false),
+            Some(KeyAction::Volume(VolumeKey::Down))
+        );
+        assert_eq!(
+            action(Keysym::XF86_AudioMute, false, false, false, false),
+            Some(KeyAction::Volume(VolumeKey::Mute))
+        );
+        // Shift/Ctrl/Super held: not the media key.
+        assert_eq!(
+            action(Keysym::XF86_AudioRaiseVolume, false, false, true, false),
+            None
+        );
+        assert_eq!(
+            action(Keysym::XF86_AudioLowerVolume, true, false, false, false),
+            None
+        );
+        assert_eq!(
+            action(Keysym::XF86_AudioMute, false, false, false, true),
+            None
+        );
+        for keysym in [
+            Keysym::XF86_AudioRaiseVolume,
+            Keysym::XF86_AudioLowerVolume,
+            Keysym::XF86_AudioMute,
+        ] {
+            assert!(match_keybinding(keysym, &mods(false, false, false, false))
+                .map(|b| b.bypass_conflict)
+                .unwrap_or(false));
+        }
+        assert_eq!(VolumeKey::Up.as_str(), "up");
+        assert_eq!(VolumeKey::Down.as_str(), "down");
+        assert_eq!(VolumeKey::Mute.as_str(), "mute");
+    }
+
+    #[test]
     fn snap_keys_map_arrows() {
         assert_eq!(
             action(Keysym::Left, true, false, false, false),
@@ -437,7 +569,7 @@ mod tests {
             }
         }
         // The table claims exactly the chords it documents.
-        assert_eq!(KEYBINDINGS.len(), 16);
+        assert_eq!(KEYBINDINGS.len(), 20);
     }
 
     #[test]

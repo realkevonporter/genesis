@@ -56,6 +56,16 @@
 #                      "WINDOW SNAP", geometry unchanged) — the text
 #                      field's word jump, not a window snap.
 #                      text-input-active off: Ctrl+Left snaps again.
+#  15. screenshot-print
+#                      Print: the persistent bridge listener sees
+#                      {"event":"screenshot-requested"} and the log
+#                      has "SCREENSHOT REQUESTED key=print".
+#                      Shift+Print (Sys_Req) does not fire it.
+#  16. volume-keys     XF86AudioRaiseVolume / LowerVolume / Mute:
+#                      the listener sees {"event":"volume-key",
+#                      "key":"up"|"down"|"mute"} and the log has
+#                      "VOLUME KEY up" etc. Two raise presses are
+#                      two events (key repeat = one step per press).
 #  14. overview-near-miss
 #                      Tightening (gap unit 19): the overview key is
 #                      exact now — Ctrl+F3 is an app's key, not the
@@ -714,6 +724,43 @@ sleep 0.5
 check_absent_new "$COMPOSITOR_LOG1" "OVERVIEW OPEN" "$BEFORE_OVERVIEW" "overview-near-miss" "no overview opened for Ctrl+F3"
 check_eq "$(wgeom "$B_SESSION")" "$BEFORE_GEOM" "overview-near-miss" "B's geometry unchanged"
 end_case "overview-near-miss"
+
+# --- 15. screenshot-print -----------------------------------------------------
+# Print (gap unit 24) is a lock-style bypass after the modal branches:
+# the bridge listener sees "screenshot-requested" and the marker names
+# the chord. Shift+Print is Sys_Req, a different keysym with Shift
+# held — exactness means it must NOT fire.
+begin_case
+BEFORE_EVENT="$(count_matches "$EVENTS_LOG" "screenshot-requested")"
+BEFORE_MARKER="$(count_matches "$COMPOSITOR_LOG1" "SCREENSHOT REQUESTED")"
+xdotool key Print
+wait_for_new "$EVENTS_LOG" "screenshot-requested" "$BEFORE_EVENT" "screenshot-requested event for Print"
+wait_for_new "$COMPOSITOR_LOG1" "SCREENSHOT REQUESTED" "$BEFORE_MARKER" "SCREENSHOT REQUESTED marker for Print"
+check_contains "$COMPOSITOR_LOG1" "SCREENSHOT REQUESTED key=print" "screenshot-print" "marker names the chord"
+xdotool key shift+Print
+sleep 0.5
+check_absent_new "$EVENTS_LOG" "screenshot-requested" "$((BEFORE_EVENT + 1))" "screenshot-print" "Shift+Print does not fire"
+end_case "screenshot-print"
+
+# --- 16. volume-keys ----------------------------------------------------------
+# The XF86 volume keys (gap unit 25) queue "volume-key" with the
+# direction and log "VOLUME KEY <dir>". Two raise presses are two
+# events: hold-to-ramp is key repeat, one step per press, no timer.
+begin_case
+BEFORE_UP="$(count_matches "$EVENTS_LOG" '"key":"up"')"
+xdotool key XF86AudioRaiseVolume
+xdotool key XF86AudioRaiseVolume
+wait_for_new "$EVENTS_LOG" '"key":"up"' "$((BEFORE_UP + 1))" "second volume-key up event (repeat = step)"
+check_contains "$COMPOSITOR_LOG1" "VOLUME KEY up" "volume-keys" "up marker present"
+BEFORE_DOWN="$(count_matches "$EVENTS_LOG" '"key":"down"')"
+xdotool key XF86AudioLowerVolume
+wait_for_new "$EVENTS_LOG" '"key":"down"' "$BEFORE_DOWN" "volume-key down event"
+check_contains "$COMPOSITOR_LOG1" "VOLUME KEY down" "volume-keys" "down marker present"
+BEFORE_MUTE="$(count_matches "$EVENTS_LOG" '"key":"mute"')"
+xdotool key XF86AudioMute
+wait_for_new "$EVENTS_LOG" '"key":"mute"' "$BEFORE_MUTE" "volume-key mute event"
+check_contains "$COMPOSITOR_LOG1" "VOLUME KEY mute" "volume-keys" "mute marker present"
+end_case "volume-keys"
 
 # --- Shutdown ------------------------------------------------------------------
 kill "$A_PID" "$B_PID" "$EVENTS_PID" 2>/dev/null || true
