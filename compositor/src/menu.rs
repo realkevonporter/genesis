@@ -159,8 +159,6 @@ pub const MENU_SEPARATOR: [u8; 3] = [0x4B, 0x55, 0x63];
 pub const MENU_ACCENT_FILL: [u8; 3] = [0x8B, 0x8B, 0xFF];
 /// Label on the hover fill (manifest §7: label on fill, dark).
 pub const MENU_ACCENT_ON_FILL: [u8; 3] = [0x14, 0x14, 0x1A];
-/// Checkmark (accent dark fill, readable on the dark surface).
-pub const MENU_CHECKMARK: [u8; 3] = [0x8B, 0x8B, 0xFF];
 /// Edge ring (borderHairline `#FFFFFF14`, the same value as the
 /// frame's `RING_RGB` / `RING_ALPHA` in `frame.rs`).
 pub const MENU_RING: [u8; 3] = [0xFF, 0xFF, 0xFF];

@@ -221,18 +221,6 @@ pub fn focused_menu_shortcut_target(
     None
 }
 
-/// Does the focused window's session have a menu shortcut for this
-/// exact key? The boolean form of
-/// [`focused_menu_shortcut_target`], kept for callers that only
-/// need the conflict answer.
-pub fn focused_menu_shortcut_matches(
-    state: &GenesisState,
-    keysym: Keysym,
-    modifiers: &ModifiersState,
-) -> bool {
-    focused_menu_shortcut_target(state, keysym, modifiers).is_some()
-}
-
 /// The text-input arm of the "app wins when focused" rule (gap
 /// unit 18): is the focused window's text input active? The host
 /// reports it over the bridge (`text-input-active`) when a text
