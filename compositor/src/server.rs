@@ -980,13 +980,26 @@ impl GenesisState {
         self.output_for_point(centre)
     }
 
-    /// An output's logical size, from its space geometry. Falls back
-    /// to the primary's size when the output is not mapped.
+    /// An output's logical size, from its space geometry. An output
+    /// that is not mapped (disabled, or claimed but not yet placed)
+    /// still has a mode: derive its logical size from the mode,
+    /// runtime scale, and transform rather than reporting the
+    /// primary's size — a lock surface created for that output must
+    /// be configured at its real size (see `session_lock.rs`), not
+    /// the laptop panel's. Only a mode-less output falls back to
+    /// the primary's size.
     pub fn output_logical_size(&self, output: &smithay::output::Output) -> Size<i32, Logical> {
-        self.space
-            .output_geometry(output)
-            .map(|geo| geo.size)
-            .unwrap_or(self.output_size)
+        if let Some(geo) = self.space.output_geometry(output) {
+            return geo.size;
+        }
+        match output.current_mode() {
+            Some(mode) => crate::display::logical_size(
+                mode.size,
+                self.output_scale_for(output),
+                output.current_transform(),
+            ),
+            None => self.output_size,
+        }
     }
 
     /// The work area of an output: the output minus the shell's
