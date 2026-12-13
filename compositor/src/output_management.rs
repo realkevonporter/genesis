@@ -610,6 +610,17 @@ impl OutputManagementState {
         let output = output.clone();
         head.name(output.name());
         head.description(output.description());
+        if let Some(entry) = state.output_display.get(output_name) {
+            if let Some(make) = &entry.make {
+                head.make(make.clone());
+            }
+            if let Some(model) = &entry.model {
+                head.model(model.clone());
+            }
+            if let Some(serial) = &entry.serial {
+                head.serial_number(serial.clone());
+            }
+        }
         let physical = output.physical_properties();
         head.physical_size(physical.size.w, physical.size.h);
         Self::send_head_state(state, dh, manager, head, output_name);

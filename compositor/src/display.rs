@@ -49,14 +49,19 @@ pub const MIN_VISIBLE_PX: i32 = 100;
 pub enum DisplaySide {
     Left,
     Right,
+    Above,
+    Below,
 }
 
 impl DisplaySide {
-    /// Parse the bridge `side` value (`"left"` / `"right"`).
+    /// Parse the bridge `side` value (`"left"` / `"right"` /
+    /// `"above"` / `"below"`).
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "left" => Some(DisplaySide::Left),
             "right" => Some(DisplaySide::Right),
+            "above" => Some(DisplaySide::Above),
+            "below" => Some(DisplaySide::Below),
             _ => None,
         }
     }
@@ -66,6 +71,8 @@ impl DisplaySide {
         match self {
             DisplaySide::Left => "left",
             DisplaySide::Right => "right",
+            DisplaySide::Above => "above",
+            DisplaySide::Below => "below",
         }
     }
 }
@@ -147,6 +154,13 @@ pub struct OutputDisplay {
     pub connector: String,
     pub mode: ModeInfo,
     pub modes: Vec<ModeInfo>,
+    /// EDID identity (make / model / serial), when the connector
+    /// reported a parseable EDID. `None` fields are simply not
+    /// advertised (wlr-output-management head events, bridge
+    /// `display-status`).
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
 }
 
 /// Per-output runtime configuration (C2): what the
@@ -414,6 +428,22 @@ pub fn arrangement_for_positions(
             side: DisplaySide::Left,
         });
     }
+    if secondaries
+        .iter()
+        .all(|(_, loc, _)| *loc == Point::from((0, primary_size.h)))
+    {
+        return Some(DisplayMode::Extend {
+            side: DisplaySide::Below,
+        });
+    }
+    if secondaries
+        .iter()
+        .all(|(_, loc, size)| *loc == Point::from((0, -size.h)))
+    {
+        return Some(DisplayMode::Extend {
+            side: DisplaySide::Above,
+        });
+    }
     None
 }
 
@@ -431,6 +461,8 @@ pub fn extend_location(
     match side {
         DisplaySide::Right => Point::from((primary_size.w, 0)),
         DisplaySide::Left => Point::from((-secondary_size.w, 0)),
+        DisplaySide::Below => Point::from((0, primary_size.h)),
+        DisplaySide::Above => Point::from((0, -secondary_size.h)),
     }
 }
 
@@ -546,6 +578,38 @@ mod tests {
     }
 
     #[test]
+    fn extend_above_below_put_secondary_on_vertical_edges() {
+        assert_eq!(
+            extend_location(size(1920, 1080), size(1920, 1080), DisplaySide::Below),
+            point(0, 1080)
+        );
+        assert_eq!(
+            extend_location(size(1920, 1080), size(1280, 720), DisplaySide::Above),
+            point(0, -720)
+        );
+        let pos = positions(&[
+            ("SEVYN-1", (0, 0), (1920, 1080)),
+            ("SEVYN-2", (0, 1080), (1920, 1080)),
+        ]);
+        assert_eq!(
+            arrangement_for_positions(&pos, "SEVYN-1"),
+            Some(DisplayMode::Extend {
+                side: DisplaySide::Below
+            })
+        );
+        let pos = positions(&[
+            ("SEVYN-1", (0, 0), (1920, 1080)),
+            ("SEVYN-2", (0, -720), (1280, 720)),
+        ]);
+        assert_eq!(
+            arrangement_for_positions(&pos, "SEVYN-1"),
+            Some(DisplayMode::Extend {
+                side: DisplaySide::Above
+            })
+        );
+    }
+
+    #[test]
     fn union_of_mirror_outputs_is_the_primary_rect() {
         let rects = [rect(0, 0, 1920, 1080), rect(0, 0, 1920, 1080)];
         assert_eq!(union_rect(&rects), Some(rect(0, 0, 1920, 1080)));
@@ -626,6 +690,8 @@ mod tests {
     fn display_side_parses_bridge_values() {
         assert_eq!(DisplaySide::parse("left"), Some(DisplaySide::Left));
         assert_eq!(DisplaySide::parse("right"), Some(DisplaySide::Right));
+        assert_eq!(DisplaySide::parse("above"), Some(DisplaySide::Above));
+        assert_eq!(DisplaySide::parse("below"), Some(DisplaySide::Below));
         assert_eq!(DisplaySide::parse("up"), None);
         assert_eq!(DisplaySide::parse(""), None);
         assert_eq!(DisplaySide::Left.as_str(), "left");

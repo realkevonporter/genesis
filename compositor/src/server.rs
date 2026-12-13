@@ -411,6 +411,9 @@ pub struct GenesisState {
     /// the state, not the DRM devices, so the apply is a pending
     /// flag — the same pattern as `capture_request` / `wants_dpms`.
     pub display_mode_dirty: bool,
+    /// Generic backdrop-blur regions (bridge `backdrop-blur` op,
+    /// see `blur.rs`): shell vibrancy rects per output.
+    pub backdrop_blur_regions: Vec<crate::blur::BlurRegion>,
     /// Per-display memory (P3): arrangement side + mode size per
     /// connector name, recorded when a secondary output is released
     /// and consulted when one is claimed (see `display.rs`).
@@ -997,6 +1000,44 @@ impl GenesisState {
         true
     }
 
+    /// Switch the primary output at runtime (bridge
+    /// `display-primary` op): the named output becomes
+    /// `outputs[0]` / `state.output` (the arrangement anchor,
+    /// capture target, work-area and status primary), its
+    /// mode/scale/transform become the global primary fields, and
+    /// the arrangement re-applies on the backend's next round
+    /// (new primary at the origin, the old primary re-placed as a
+    /// secondary). Layer surfaces stay bound to the output their
+    /// client chose — the shell re-homes its layers if it wants
+    /// them on the new primary. Returns false for an unknown or
+    /// already-primary output.
+    pub fn set_primary_output(&mut self, name: &str) -> bool {
+        let Some(position) = self.outputs.iter().position(|o| o.name() == name) else {
+            return false;
+        };
+        if position == 0 {
+            return false;
+        }
+        let output = self.outputs.remove(position);
+        self.outputs.insert(0, output.clone());
+        self.output = output.clone();
+        if let Some(mode) = output.current_mode() {
+            self.output_physical_size = mode.size;
+        }
+        if let Some(runtime) = self.output_runtime.get(name).copied() {
+            self.output_scale = runtime.scale;
+            self.output_transform = runtime.transform;
+        }
+        self.output_size = crate::display::logical_size(
+            self.output_physical_size,
+            self.output_scale,
+            self.output_transform,
+        );
+        self.display_mode_dirty = true;
+        self.needs_redraw = true;
+        true
+    }
+
     /// Remember a secondary output's arrangement side + mode size,
     /// keyed by connector name (P3 per-display memory). Recorded by
     /// the standalone backend when the output is released.
@@ -1466,6 +1507,7 @@ impl GenesisState {
             nested_damage_tracker: None,
             display_mode: DisplayMode::default(),
             display_mode_dirty: false,
+            backdrop_blur_regions: Vec::new(),
             display_memory: HashMap::new(),
             output_display: HashMap::new(),
             output_runtime,

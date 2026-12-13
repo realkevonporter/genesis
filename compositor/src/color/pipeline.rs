@@ -1481,6 +1481,8 @@ mod tests {
                 ..HdrSinkCaps::default()
             }),
             extensions: 1,
+            monitor_name: None,
+            serial_string: None,
         };
         let state = OutputColorState::from_edid(&edid);
         assert_eq!(state.primaries.red, (708_000, 292_000));

@@ -135,6 +135,29 @@ pub struct Edid {
     pub hdr: Option<HdrSinkCaps>,
     /// Number of extension blocks present.
     pub extensions: u8,
+    /// Monitor name from the 0xFC descriptor, when present.
+    pub monitor_name: Option<String>,
+    /// Serial string from the 0xFF descriptor, when present.
+    pub serial_string: Option<String>,
+}
+
+impl Edid {
+    /// Make for output-management / bridge identity: the PNP code.
+    pub fn make(&self) -> String {
+        self.manufacturer.clone()
+    }
+    /// Model: monitor-name descriptor, else manufacturer + product code.
+    pub fn model(&self) -> String {
+        self.monitor_name
+            .clone()
+            .unwrap_or_else(|| format!("{} {:04X}", self.manufacturer, self.product_code))
+    }
+    /// Serial: serial-string descriptor, else numeric serial (omitted when 0).
+    pub fn serial_text(&self) -> Option<String> {
+        self.serial_string
+            .clone()
+            .or_else(|| (self.serial != 0).then(|| self.serial.to_string()))
+    }
 }
 
 /// The EDID magic header.
@@ -214,6 +237,29 @@ pub fn parse_edid(bytes: &[u8]) -> Result<Edid, EdidError> {
         break;
     }
 
+    // Non-timing descriptors: 0xFC monitor name, 0xFF serial string.
+    // Text is bytes 5..18, terminated by 0x0A and space-padded.
+    let descriptor_text = |desc: &[u8]| -> Option<String> {
+        let text: String = desc[5..18]
+            .iter()
+            .take_while(|&&b| b != 0x0A)
+            .map(|&b| b as char)
+            .collect();
+        let text = text.trim().to_string();
+        (!text.is_empty()).then_some(text)
+    };
+    let mut monitor_name = None;
+    let mut serial_string = None;
+    for desc in base[54..126].as_chunks::<18>().0 {
+        if desc[0] != 0 || desc[1] != 0 || desc[2] != 0 {
+            continue;
+        }
+        match desc[3] {
+            0xFC => monitor_name = descriptor_text(desc),
+            0xFF => serial_string = descriptor_text(desc),
+            _ => {}
+        }
+    }
     let extensions = base[126];
     let mut hdr = None;
     for ext in 0..usize::from(extensions) {
@@ -275,6 +321,8 @@ pub fn parse_edid(bytes: &[u8]) -> Result<Edid, EdidError> {
         native_resolution,
         hdr,
         extensions,
+        monitor_name,
+        serial_string,
     })
 }
 
@@ -388,6 +436,29 @@ mod tests {
         assert_eq!(edid.native_resolution, Some((3840, 2160)));
         assert_eq!(edid.hdr, None);
         assert_eq!(edid.extensions, 0);
+    }
+
+    #[test]
+    fn parses_name_and_serial_descriptors() {
+        let mut b = base_block();
+        // Descriptor 2 at 72: 0xFC "Odyssey G9"; descriptor 3 at 90: 0xFF "H4ZN300123".
+        for (off, tag, text) in [(72usize, 0xFCu8, "Odyssey G9"), (90, 0xFF, "H4ZN300123")] {
+            b[off + 3] = tag;
+            for i in 0..13 {
+                b[off + 5 + i] = b' ';
+            }
+            b[off + 5..off + 5 + text.len()].copy_from_slice(text.as_bytes());
+            b[off + 5 + text.len()] = 0x0A;
+        }
+        let edid = parse_edid(&synthetic_edid(&mut b, None)).unwrap();
+        assert_eq!(edid.monitor_name.as_deref(), Some("Odyssey G9"));
+        assert_eq!(edid.serial_string.as_deref(), Some("H4ZN300123"));
+        assert_eq!(edid.make(), "SAM");
+        assert_eq!(edid.model(), "Odyssey G9");
+        assert_eq!(edid.serial_text().as_deref(), Some("H4ZN300123"));
+        let plain = parse_edid(&synthetic_edid(&mut base_block(), None)).unwrap();
+        assert_eq!(plain.model(), "SAM 1234");
+        assert_eq!(plain.serial_text().as_deref(), Some("305419896"));
     }
 
     #[test]

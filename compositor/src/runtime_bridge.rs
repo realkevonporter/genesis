@@ -331,6 +331,9 @@ struct BridgeRequest {
     /// The key-repeat delay in ms, for `key-repeat-set` only;
     /// omitted keeps the current value.
     repeat_delay_ms: Option<i32>,
+    /// Blur region id / radius, for `backdrop-blur` only.
+    id: Option<String>,
+    radius: Option<f32>,
 }
 
 /// One output in a `display-status` reply.
@@ -355,6 +358,13 @@ struct DisplayStatusOutput {
     /// output is powered off and unmapped; its geometry below is
     /// its stored location + logical size, not a live mapping).
     enabled: bool,
+    /// EDID identity, when the connector reported one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    make: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serial: Option<String>,
     /// Every mode the output reports (empty in nested mode — no
     /// DRM output is claimed there, so there is no mode list).
     modes: Vec<DisplayStatusMode>,
@@ -1727,6 +1737,74 @@ fn handle_bridge_request(
                 None,
             ))
         }
+        // Runtime primary switch: {"op":"display-primary","output":"SEVYN-2"}
+        "display-primary" => {
+            let Some(output_name) = request.output.as_deref() else {
+                return Some(BridgeResponse::err("display-primary", "malformed request"));
+            };
+            if !state.outputs.iter().any(|o| o.name() == output_name) {
+                return Some(BridgeResponse::err("display-primary", "unknown output"));
+            }
+            state.set_primary_output(output_name);
+            Some(BridgeResponse::display_ok(
+                "display-primary",
+                state.display_mode.as_str(),
+                state.display_mode.side().map(|s| s.as_str()),
+                None,
+            ))
+        }
+        // Generic backdrop blur: {"op":"backdrop-blur","id":"dock",
+        // "output":"SEVYN-1","x":..,"y":..,"w":..,"h":..,"radius":16}
+        // sets/replaces a region; {"op":"backdrop-blur","id":"dock",
+        // "enabled":false} removes it. w/h reuse the u16 fields.
+        "backdrop-blur" => {
+            let Some(id) = request.id.clone() else {
+                return Some(BridgeResponse::err("backdrop-blur", "malformed request"));
+            };
+            if request.enabled == Some(false) {
+                state.backdrop_blur_regions.retain(|r| r.id != id);
+                state.needs_redraw = true;
+                return Some(BridgeResponse::display_ok(
+                    "backdrop-blur",
+                    state.display_mode.as_str(),
+                    None,
+                    None,
+                ));
+            }
+            let (Some(x), Some(y), Some(w), Some(h)) = (request.x, request.y, request.w, request.h)
+            else {
+                return Some(BridgeResponse::err("backdrop-blur", "malformed request"));
+            };
+            if w == 0 || h == 0 {
+                return Some(BridgeResponse::err("backdrop-blur", "malformed request"));
+            }
+            let output = request
+                .output
+                .clone()
+                .unwrap_or_else(|| state.output.name());
+            if !state.outputs.iter().any(|o| o.name() == output) {
+                return Some(BridgeResponse::err("backdrop-blur", "unknown output"));
+            }
+            let radius = request.radius.unwrap_or(16.0).clamp(1.0, 64.0);
+            state.backdrop_blur_regions.retain(|r| r.id != id);
+            state.backdrop_blur_regions.push(crate::blur::BlurRegion {
+                id,
+                output,
+                rect: smithay::utils::Rectangle::new(
+                    smithay::utils::Point::from((x, y)),
+                    smithay::utils::Size::from((i32::from(w), i32::from(h))),
+                ),
+                radius,
+                cached: None,
+            });
+            state.needs_redraw = true;
+            Some(BridgeResponse::display_ok(
+                "backdrop-blur",
+                state.display_mode.as_str(),
+                None,
+                None,
+            ))
+        }
         "display-status" => {
             let side = state.display_mode.side().map(|s| s.as_str());
             let outputs = state
@@ -1771,6 +1849,11 @@ fn handle_bridge_request(
                     // size at scale 1, there is no refresh to
                     // report, and there is no mode list to pick
                     // from — the UI shows the output read-only.
+                    let identity = state
+                        .output_display
+                        .get(output.name().as_str())
+                        .map(|e| (e.make.clone(), e.model.clone(), e.serial.clone()))
+                        .unwrap_or((None, None, None));
                     let (mode_w, mode_h, refresh, modes) = match state
                         .output_display
                         .get(output.name().as_str())
@@ -1827,6 +1910,9 @@ fn handle_bridge_request(
                             .map(|runtime| runtime.scale)
                             .unwrap_or(state.output_scale),
                         enabled: runtime.map(|runtime| runtime.enabled).unwrap_or(true),
+                        make: identity.0,
+                        model: identity.1,
+                        serial: identity.2,
                         modes,
                     }
                 })
@@ -2901,6 +2987,9 @@ mod tests {
                 connector: "eDP-1".to_string(),
                 mode: mode(1280, 800, 60_000, true),
                 modes: vec![mode(1280, 800, 60_000, true)],
+                make: Some("SAM".to_string()),
+                model: Some("Odyssey G9".to_string()),
+                serial: Some("H4ZN300123".to_string()),
             },
         );
         state.output_display.insert(
@@ -2913,6 +3002,9 @@ mod tests {
                     mode(1920, 1080, 60_000, true),
                     mode(1280, 720, 60_000, false),
                 ],
+                make: None,
+                model: None,
+                serial: None,
             },
         );
         (display, state)
@@ -3264,6 +3356,61 @@ mod tests {
         let response = bridge(&mut state, r#"{"v":1,"op":"display-mode","mode":"extend"}"#);
         assert!(response.ok);
         assert!(!state.display_mode_dirty);
+    }
+
+    #[test]
+    fn display_primary_and_backdrop_blur_ops() {
+        use crate::display::{DisplayMode, DisplaySide};
+        let (_display, mut state) = two_output_state();
+        // Above/below sides arm like left/right.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-mode","mode":"extend","side":"below"}"#,
+        );
+        assert!(response.ok);
+        assert_eq!(
+            state.display_mode,
+            DisplayMode::Extend {
+                side: DisplaySide::Below
+            }
+        );
+        // Primary switch swaps outputs[0] and arms re-apply.
+        state.display_mode_dirty = false;
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-primary","output":"SEVYN-2"}"#,
+        );
+        assert!(response.ok);
+        assert_eq!(state.output.name(), "SEVYN-2");
+        assert_eq!(state.outputs[0].name(), "SEVYN-2");
+        assert!(state.display_mode_dirty);
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-primary","output":"SEVYN-9"}"#,
+        );
+        assert!(!response.ok);
+        // Backdrop blur region set + remove.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"backdrop-blur","id":"dock","x":10,"y":700,"w":400,"h":60,"radius":20}"#,
+        );
+        assert!(response.ok);
+        assert_eq!(state.backdrop_blur_regions.len(), 1);
+        assert_eq!(state.backdrop_blur_regions[0].output, "SEVYN-2");
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"backdrop-blur","id":"dock","enabled":false}"#,
+        );
+        assert!(response.ok);
+        assert!(state.backdrop_blur_regions.is_empty());
+        // Status carries EDID identity for SEVYN-1.
+        let response = bridge(&mut state, r#"{"v":1,"op":"display-status"}"#);
+        let outputs = response.outputs.unwrap();
+        let sevyn1 = outputs.iter().find(|o| o.name == "SEVYN-1").unwrap();
+        assert_eq!(sevyn1.make.as_deref(), Some("SAM"));
+        assert_eq!(sevyn1.model.as_deref(), Some("Odyssey G9"));
+        assert_eq!(sevyn1.serial.as_deref(), Some("H4ZN300123"));
+        assert!(outputs[0].primary);
     }
 
     #[test]

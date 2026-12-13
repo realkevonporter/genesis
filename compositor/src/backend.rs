@@ -319,6 +319,13 @@ fn collect_nested_elements(
     // M2: the open menu, at the front of the list (topmost), above
     // the frames. Popups are drawn in a separate call after the
     // elements, so they stay above the menu.
+    // Generic backdrop-blur regions (bridge `backdrop-blur`):
+    // above the scene, below menus/popups.
+    for blur in crate::blur::region_blur_elements::<GlesRenderer, GlesTexture, NestedRenderElements>(
+        state, renderer, &output, scale,
+    ) {
+        elements.insert(0, NestedRenderElements::Memory(blur));
+    }
     elements = crate::menu::insert_menu_elements(state, renderer, elements, scale, output_geo);
     // C6: the open switcher, at the front of the list (topmost),
     // above the menu. The switcher and the overview are mutually

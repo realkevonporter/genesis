@@ -95,7 +95,7 @@ use smithay::{
         },
     },
     output::Output,
-    utils::{Physical, Point, Rectangle, Size, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Size, Transform},
 };
 
 use crate::{
@@ -345,6 +345,220 @@ where
 /// not a bare map.)
 pub type BlurredBackdropCache = HashMap<String, BlurredBackdrop>;
 
+/// A generic backdrop-blur region (bridge `backdrop-blur` op): a
+/// logical rect on one output whose backdrop is drawn blurred
+/// (dock / top-bar / sidebar vibrancy). The shell sets regions;
+/// the collectors splice a blurred snapshot element above the
+/// scene at the rect. Snapshot refresh is throttled (see
+/// [`region_blur_elements`]) — CPU blur of a live scene every
+/// frame would burn a core; 10 Hz is visually live for vibrancy.
+#[derive(Debug, Clone)]
+pub struct BlurRegion {
+    pub id: String,
+    pub output: String,
+    pub rect: Rectangle<i32, Logical>,
+    pub radius: f32,
+    pub cached: Option<(std::time::Instant, BlurredBackdrop)>,
+}
+
+/// Crop `rect` (physical px) out of a top-down RGBA frame, blur it
+/// (expanded by the radius first so edges sample real neighbours),
+/// and return the cropped blurred pixels. Pure — unit-testable.
+pub fn crop_and_blur(
+    rgba: &[u8],
+    frame_w: usize,
+    frame_h: usize,
+    rect: (usize, usize, usize, usize),
+    radius: usize,
+) -> Option<Vec<u8>> {
+    let (x, y, w, h) = rect;
+    if w == 0 || h == 0 || x >= frame_w || y >= frame_h || rgba.len() != frame_w * frame_h * 4 {
+        return None;
+    }
+    let w = w.min(frame_w - x);
+    let h = h.min(frame_h - y);
+    let ex = x.saturating_sub(radius);
+    let ey = y.saturating_sub(radius);
+    let ex2 = (x + w + radius).min(frame_w);
+    let ey2 = (y + h + radius).min(frame_h);
+    let ew = ex2 - ex;
+    let eh = ey2 - ey;
+    let mut expanded = vec![0u8; ew * eh * 4];
+    for row in 0..eh {
+        let src = ((ey + row) * frame_w + ex) * 4;
+        expanded[row * ew * 4..(row + 1) * ew * 4].copy_from_slice(&rgba[src..src + ew * 4]);
+    }
+    box_blur_rgba(&mut expanded, ew, eh, radius);
+    let mut out = vec![0u8; w * h * 4];
+    for row in 0..h {
+        let src = ((y - ey + row) * ew + (x - ex)) * 4;
+        out[row * w * 4..(row + 1) * w * 4].copy_from_slice(&expanded[src..src + w * 4]);
+    }
+    Some(out)
+}
+
+/// Blurred elements for every generic region on `output` (empty
+/// while locked — the lock backdrop owns that scene — or when no
+/// region targets this output). Each region snapshots the scene
+/// behind it at most every 100 ms and reuses the cached buffer
+/// between refreshes; fail-soft per region.
+pub fn region_blur_elements<R, T, E>(
+    state: &mut GenesisState,
+    renderer: &mut R,
+    output: &Output,
+    scale: f64,
+) -> Vec<MemoryRenderBufferRenderElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem + Offscreen<T> + ExportMem,
+    R::Error: std::fmt::Debug,
+    R::TextureId: Clone + Send + 'static,
+    E: Element
+        + RelocateLayer
+        + From<WaylandSurfaceRenderElement<R>>
+        + From<Wrap<WaylandSurfaceRenderElement<R>>>
+        + From<CropRenderElement<WaylandSurfaceRenderElement<R>>>
+        + RenderElement<R>,
+{
+    if state.is_locked() {
+        return Vec::new();
+    }
+    let scale_int = scale.round() as i32;
+    if (scale - scale_int as f64).abs() > f64::EPSILON || scale_int < 1 {
+        return Vec::new();
+    }
+    let regions: Vec<BlurRegion> = state
+        .backdrop_blur_regions
+        .iter()
+        .filter(|r| r.output == output.name())
+        .cloned()
+        .collect();
+    if regions.is_empty() {
+        return Vec::new();
+    }
+    let output_geo = state
+        .space
+        .output_geometry(output)
+        .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), state.output_size));
+    let size = Size::<i32, Physical>::from((
+        (output_geo.size.w as f64 * scale).round() as i32,
+        (output_geo.size.h as f64 * scale).round() as i32,
+    ));
+    if size.w <= 0 || size.h <= 0 {
+        return Vec::new();
+    }
+    // One snapshot serves every region on this output, and only
+    // when at least one region's cache is stale.
+    let now = std::time::Instant::now();
+    let stale = regions.iter().any(|r| {
+        r.cached
+            .as_ref()
+            .is_none_or(|(at, _)| now.duration_since(*at).as_millis() >= 100)
+    });
+    let frame = if stale {
+        let elements =
+            match crate::render::backdrop_scene_elements::<R, E>(state, renderer, output, scale) {
+                Ok(elements) => elements,
+                Err(err) => {
+                    diag!("region blur snapshot failed: {err}");
+                    return Vec::new();
+                }
+            };
+        match capture_offscreen::<R, T, E>(renderer, &elements, size) {
+            Ok(frame) => Some(frame),
+            Err(err) => {
+                diag!("region blur snapshot failed: {err}");
+                return Vec::new();
+            }
+        }
+    } else {
+        None
+    };
+    let mut out = Vec::new();
+    for region in &regions {
+        let phys = (
+            ((region.rect.loc.x - output_geo.loc.x) as f64 * scale).round() as i32,
+            ((region.rect.loc.y - output_geo.loc.y) as f64 * scale).round() as i32,
+            (region.rect.size.w as f64 * scale).round() as i32,
+            (region.rect.size.h as f64 * scale).round() as i32,
+        );
+        if phys.2 <= 0 || phys.3 <= 0 {
+            continue;
+        }
+        let cached = state
+            .backdrop_blur_regions
+            .iter()
+            .find(|r| r.id == region.id)
+            .and_then(|r| r.cached.clone());
+        let buffer = match (&frame, cached) {
+            (Some(frame), _) => {
+                let radius = ((region.radius as f64 * scale).round() as usize).clamp(1, 64);
+                let Some(pixels) = crop_and_blur(
+                    &frame.rgba,
+                    frame.width as usize,
+                    frame.height as usize,
+                    (
+                        phys.0.max(0) as usize,
+                        phys.1.max(0) as usize,
+                        phys.2 as usize,
+                        phys.3 as usize,
+                    ),
+                    radius,
+                ) else {
+                    continue;
+                };
+                let buf_size = Size::<i32, Physical>::from((phys.2, phys.3));
+                let buffer = MemoryRenderBuffer::from_slice(
+                    &pixels,
+                    Fourcc::Abgr8888,
+                    Size::from((buf_size.w, buf_size.h)),
+                    scale_int,
+                    Transform::Normal,
+                    None,
+                );
+                if let Some(slot) = state
+                    .backdrop_blur_regions
+                    .iter_mut()
+                    .find(|r| r.id == region.id)
+                {
+                    slot.cached = Some((
+                        now,
+                        BlurredBackdrop {
+                            buffer: buffer.clone(),
+                            size: buf_size,
+                            scale: scale_int,
+                        },
+                    ));
+                }
+                marker!(
+                    "BLUR REGION id={} output={} rect={},{},{}x{} radius={}",
+                    region.id,
+                    region.output,
+                    region.rect.loc.x,
+                    region.rect.loc.y,
+                    region.rect.size.w,
+                    region.rect.size.h,
+                    radius
+                );
+                buffer
+            }
+            (None, Some((_, cached))) => cached.buffer,
+            (None, None) => continue,
+        };
+        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            Point::<f64, Physical>::from((phys.0 as f64, phys.1 as f64)),
+            &buffer,
+            None,
+            None,
+            Some(region.rect.size),
+            Kind::Unspecified,
+        ) {
+            out.push(element);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +583,16 @@ mod tests {
             }
         }
         pixels
+    }
+
+    #[test]
+    fn crop_and_blur_softens_the_region() {
+        let pixels = two_tone(64, 32);
+        let out = crop_and_blur(&pixels, 64, 32, (16, 8, 32, 16), 8).unwrap();
+        assert_eq!(out.len(), 32 * 16 * 4);
+        let centre = out[(8 * 32 + 16) * 4];
+        assert!(centre > 64 && centre < 192, "centre {centre}");
+        assert!(crop_and_blur(&pixels, 64, 32, (64, 0, 8, 8), 4).is_none());
     }
 
     #[test]
