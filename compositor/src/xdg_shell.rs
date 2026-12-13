@@ -108,6 +108,19 @@ impl XdgShellHandler for GenesisState {
         self.needs_redraw = true;
     }
 
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        // `xdg_toplevel.set_parent` (or unset): the manager sync
+        // resolves the live parent each round and sends the v3
+        // `parent` event on change (see `foreign_toplevel.rs`);
+        // running it now keeps the event in the same dispatch
+        // round as the request instead of a loop iteration later.
+        if let Some(record) = self.registry.for_toplevel(&surface) {
+            let id = record.id;
+            marker!("TOPLEVEL PARENT CHANGED id={id}");
+        }
+        self.sync_foreign_toplevels();
+    }
+
     fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, serial: Serial) {
         // Interactive move, started by the host from a title-bar
         // press via `xdg_toplevel_move`. Stage 2 has exactly one

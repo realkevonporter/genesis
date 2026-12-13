@@ -44,6 +44,13 @@
 #                         carries SUSPENDING reason=menu.
 #   6. malformed-policy   power-lid-policy with a bogus policy (and
 #                         with no policy) replies ok=false.
+#   8. logind-simulate   logind-simulate prepare-sleep queues the
+#                         lock request (LOGIND PREPARE-FOR-SLEEP),
+#                         resumed arms the resume re-modeset
+#                         (cleared nested), session-unlock queues
+#                         unlock-requested without unlocking, and a
+#                         bogus event is malformed. The gated
+#                         second boot refuses logind-simulate too.
 #   7. lid-simulate-gated a second boot WITHOUT SEVYN_TEST_LID=1:
 #                         lid-simulate replies ok=false (the test
 #                         hook must not fire in production), while
@@ -307,6 +314,7 @@ bridge2() {
 # ============================ BOOT 1 =======================================
 # The lid-simulate test hook is on for this boot.
 export SEVYN_TEST_LID=1
+export SEVYN_TEST_LOGIND=1
 start_stack "$WORK/boot1" "$DISPLAY_NUMBER"
 
 # --- 1. power-state-default -------------------------------------------------
@@ -398,12 +406,33 @@ reply="$(bridge1 "{\"v\": 1, \"op\": \"power-lid-policy\"}")" || fail "power-lid
 check_eq "$(jget "$reply" ok)" "false" "malformed-policy" "missing policy rejected"
 end_case "malformed-policy"
 
+# --- 8. logind-simulate -----------------------------------------------------
+begin_case
+reply="$(bridge1 "{\"v\": 1, \"op\": \"logind-simulate\", \"reason\": \"prepare-sleep\"}")" || fail "logind-simulate bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "logind-simulate" "prepare-sleep ok"
+check_contains "$COMPOSITOR_LOG1" "LOGIND PREPARE-FOR-SLEEP" "logind-simulate" "prepare marker"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"logind-simulate\", \"reason\": \"resumed\"}")" || fail "logind-simulate bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "logind-simulate" "resumed ok"
+check_contains "$COMPOSITOR_LOG1" "LOGIND RESUMED" "logind-simulate" "resumed marker"
+sleep 1
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" power resume_modeset_pending)" "false" "logind-simulate" "resume re-modeset armed then cleared nested"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"logind-simulate\", \"reason\": \"session-unlock\"}")" || fail "logind-simulate bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "logind-simulate" "session-unlock ok"
+check_contains "$COMPOSITOR_LOG1" "LOGIND SESSION UNLOCK" "logind-simulate" "session unlock marker"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"lock-status\"}")" || fail "lock-status bridge failed"
+check_eq "$(jget "$reply" locked)" "false" "logind-simulate" "session-unlock did not unlock anything by itself"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"logind-simulate\", \"reason\": \"bogus\"}")" || fail "logind-simulate bridge failed"
+check_eq "$(jget "$reply" ok)" "false" "logind-simulate" "bogus logind event rejected"
+end_case "logind-simulate"
+
 check_absent "$COMPOSITOR_LOG1" "panicked" "boot1-no-panic" "no compositor panic in boot 1"
 stop_stack "$WORK/boot1"
 
 # ============================ BOOT 2 =======================================
 # The lid-simulate test hook is OFF for this boot: the op must refuse.
 unset SEVYN_TEST_LID
+unset SEVYN_TEST_LOGIND
 start_stack "$WORK/boot2" "$((DISPLAY_NUMBER + 1))"
 
 # --- 7. lid-simulate-gated --------------------------------------------------
@@ -414,6 +443,9 @@ check_contains <(echo "$reply") "SEVYN_TEST_LID" "lid-simulate-gated" "refusal n
 reply="$(bridge2 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
 check_eq "$(jget "$reply" ok)" "true" "lid-simulate-gated" "power-state still works on the gated boot"
 check_eq "$(jget "$reply" power lid_closed)" "false" "lid-simulate-gated" "lid still open — the gated simulate did nothing"
+reply="$(bridge2 "{\"v\": 1, \"op\": \"logind-simulate\", \"reason\": \"prepare-sleep\"}")" || fail "logind-simulate bridge failed"
+check_eq "$(jget "$reply" ok)" "false" "lid-simulate-gated" "logind-simulate refused without SEVYN_TEST_LOGIND=1"
+check_contains <(echo "$reply") "SEVYN_TEST_LOGIND" "lid-simulate-gated" "logind refusal names the gate"
 end_case "lid-simulate-gated"
 
 check_absent "$COMPOSITOR_LOG2" "panicked" "boot2-no-panic" "no compositor panic in boot 2"
@@ -424,4 +456,4 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "suspend-check: FAIL — $FAIL_COUNT case(s) failed" >&2
     exit 1
 fi
-echo "suspend-check: PASS — suspend + lid proven (power-state + lid-close-no-external-sleeps + lid-open-wakes + clamshell-default + menu suspend + malformed policy + gated simulate)"
+echo "suspend-check: PASS — suspend + lid proven (power-state + lid-close-no-external-sleeps + lid-open-wakes + clamshell-default + menu suspend + malformed policy + logind simulate + gated simulate)"

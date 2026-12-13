@@ -74,7 +74,9 @@ use crate::{
     color::pipeline::{
         color_element_for, ensure_color_programs, reevaluate_hdr_signalling, transform_for_surface,
     },
-    diag, input, marker,
+    diag, input,
+    logind::LogindClient,
+    marker,
     power::{execute_suspend, suspend_target, PowerAction},
     render::{
         adopted_elements, discard_hidden_presentation_feedback, lock_surface_elements,
@@ -720,6 +722,10 @@ pub fn run(
     )?;
 
     let mut bridge = BridgeServer::bind(&runtime_dir, runtime_pid)?;
+    // logind (PrepareForSleep / session Lock-Unlock / delay
+    // inhibitor — see `logind.rs`). Absent bus = no logind, which
+    // is the normal nested/CI case.
+    let mut logind = LogindClient::connect(&mut state);
 
     // Children (the Shell, test clients) connect through this socket.
     std::env::set_var("WAYLAND_DISPLAY", socket_name);
@@ -837,6 +843,9 @@ pub fn run(
         state.drain_client_events();
         state.reconcile_surfaces();
         state.prune_lock_surfaces();
+        if let Some(logind) = logind.as_mut() {
+            logind.poll(&mut state);
+        }
         bridge.poll(&mut state);
         // C9: advance the animation clock before the redraw check —
         // progress is a pure function of wall-clock time, and while
@@ -881,6 +890,12 @@ pub fn run(
                     Err(err) => state.abort_suspend(&err),
                 }
             }
+        }
+        // Resume re-modeset: nested has no modeset (the winit
+        // window is the panel), so the armed flag just clears.
+        if state.power.resume_modeset_pending {
+            state.power.resume_modeset_pending = false;
+            diag!("resume: re-modeset skipped (nested mode)");
         }
         // C18: per-output DPMS transitions — input wakes only the
         // output it happened on, idle powers only the outputs that

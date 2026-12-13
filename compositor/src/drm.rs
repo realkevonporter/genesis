@@ -215,7 +215,9 @@ use crate::{
     },
     diag,
     display::{dedup_modes, DisplayMode, DisplaySide, ModeInfo, OutputDisplay},
-    input as input_mod, marker, output as output_mod,
+    input as input_mod,
+    logind::LogindClient,
+    marker, output as output_mod,
     power::{execute_suspend, suspend_target, PowerAction},
     render::{
         adopted_elements, cursor_element, default_cursor_element, lock_surface_elements,
@@ -871,6 +873,9 @@ struct StandaloneLoop {
     state: GenesisState,
     display: Display<GenesisState>,
     bridge: BridgeServer,
+    /// logind transport (see `logind.rs`); `None` when there is
+    /// no usable system bus (seatd session, no logind).
+    logind: Option<LogindClient>,
     drm: DrmBackend,
     /// Wayland clients, kept alive for the connection's lifetime.
     clients: Vec<Client>,
@@ -2934,6 +2939,50 @@ fn apply_dpms(state: &GenesisState, drm: &mut DrmBackend) -> bool {
     applied
 }
 
+/// Resume re-modeset: after a resume (C15 sysfs or logind
+/// PrepareForSleep(false)), panel state is not trusted — re-apply
+/// every output's current mode (`use_mode` + `reset_state`, the
+/// same pair the display-mode switch uses) so the next frame
+/// commits a full modeset, and abandon outstanding-flip pacing
+/// (a flip queued before suspend will never report a VBlank).
+/// A failure is logged and the flag still clears: retrying a
+/// modeset every round would spin, and the next hotplug/DPMS
+/// transition re-applies state anyway.
+fn apply_resume_modeset(data: &mut StandaloneLoop) {
+    if !data.state.power.resume_modeset_pending || data.drm.paused {
+        return;
+    }
+    data.state.power.resume_modeset_pending = false;
+    for device in data.drm.devices.iter_mut() {
+        for output in device.outputs.iter_mut() {
+            output.frame_pending_since = None;
+            let mode = output.mode;
+            match output.compositor.use_mode(mode) {
+                Ok(()) => {
+                    if let Err(err) = output.compositor.reset_state() {
+                        diag!(
+                            "resume modeset: reset_state failed for output {}: {err:?}",
+                            output.output.name()
+                        );
+                    } else {
+                        let (w, h) = mode.size();
+                        marker!(
+                            "RESUME MODESET name={} mode={w}x{h}@{}",
+                            output.output.name(),
+                            mode.vrefresh()
+                        );
+                    }
+                }
+                Err(err) => diag!(
+                    "resume modeset failed for output {}: {err:?}",
+                    output.output.name()
+                ),
+            }
+        }
+    }
+    data.state.needs_redraw = true;
+}
+
 /// Apply the per-round power poll: suspend when the lock grace
 /// elapsed (or the session locked), re-apply per-output DPMS on a
 /// clamshell lid transition. Called from the run callback (and from
@@ -4698,10 +4747,15 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
     // Children (the Shell, apps) connect through this socket.
     std::env::set_var("WAYLAND_DISPLAY", &socket_name);
 
+    // logind: connect before the loop data takes the state (the
+    // handshake mirrors its state into `state.logind`).
+    let mut state = state;
+    let logind = LogindClient::connect(&mut state);
     let mut loop_data = StandaloneLoop {
         state,
         display,
         bridge,
+        logind,
         drm: DrmBackend {
             session,
             devices,
@@ -4724,6 +4778,26 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         render_retry_timer_token: None,
         pacing_timer_token: None,
     };
+
+    // logind readability wakes the loop: a PrepareForSleep on an
+    // idle desktop must be handled (lock + inhibitor release)
+    // without waiting for input. The per-round poll below is the
+    // drain safety net, same as the bridge.
+    if let Some(logind_fd) = loop_data
+        .logind
+        .as_ref()
+        .and_then(|logind| logind.poll_fd())
+    {
+        loop_handle.insert_source(
+            Generic::new(logind_fd, Interest::READ, CalloopMode::Level),
+            |_, _, data: &mut StandaloneLoop| {
+                if let Some(logind) = data.logind.as_mut() {
+                    logind.poll(&mut data.state);
+                }
+                Ok(PostAction::Continue)
+            },
+        )?;
+    }
 
     // The READY marker: the socket is up and the outputs are claimed.
     let socket_up_ms = started_at.elapsed().as_millis();
@@ -4777,6 +4851,10 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         data.state.drain_client_events();
         data.state.reconcile_surfaces();
         data.state.prune_lock_surfaces();
+        if let Some(logind) = data.logind.as_mut() {
+            logind.poll(&mut data.state);
+        }
+        apply_resume_modeset(data);
         data.state.pump_idle_timers();
         // Menus (M3): open any submenu whose hover delay elapsed,
         // and arm the one-shot timer for a pending hover — the loop

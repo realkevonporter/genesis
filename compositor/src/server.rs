@@ -642,6 +642,10 @@ pub struct GenesisState {
     /// Suspend / lid state (Phase C15 — see `power.rs`): the lid
     /// policy, the lid state, the suspend phase, and the counts.
     pub power: crate::power::PowerState,
+    /// logind state (PrepareForSleep / session Lock-Unlock /
+    /// delay inhibitor — see `logind.rs`). The transport lives in
+    /// the backends; this is the mirrored pure state.
+    pub logind: crate::logind::LogindState,
     /// True on the standalone (DRM) backend, false nested. The
     /// suspend executor reads this: standalone writes the real
     /// sysfs path, nested dry-runs (see `power.rs`).
@@ -1564,6 +1568,7 @@ impl GenesisState {
             pending_dpms: Vec::new(),
             pixman_rounded_buffers: HashMap::new(),
             power: crate::power::PowerState::default(),
+            logind: crate::logind::LogindState::default(),
             standalone,
             client_events: Arc::new(Mutex::new(Vec::new())),
             adoptions: Vec::new(),
