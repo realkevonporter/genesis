@@ -29,6 +29,7 @@ use smithay::{
         compositor::{with_surface_tree_downward, SurfaceAttributes, TraversalAction},
         presentation::{PresentationFeedbackCachedState, Refresh},
         seat::WaylandFocus,
+        shell::wlr_layer::Layer as WlrLayer,
     },
 };
 
@@ -1353,6 +1354,57 @@ fn browser_surface_ids(window: &Window) -> Vec<Id> {
     ids
 }
 
+/// Element ids belonging to Top/Overlay layer surfaces on `output`
+/// (roots + subsurfaces). Generic backdrop blur must sit BELOW
+/// these (front-to-back: after them) and must not snapshot them:
+/// they are the chrome the blur sits behind (dock/top-bar once
+/// they are their own layer surfaces), so including them smears
+/// their icons/text into the blurred backdrop — the GF65 dock
+/// rainbow (2026-12-13).
+pub fn top_overlay_layer_ids(output: &smithay::output::Output) -> HashSet<Id> {
+    use smithay::wayland::compositor::get_children;
+    let layer_map = layer_map_for_output(output);
+    let mut ids = HashSet::new();
+    for layer in layer_map.layers() {
+        if !matches!(layer.layer(), WlrLayer::Top | WlrLayer::Overlay) {
+            continue;
+        }
+        let mut stack = vec![layer.wl_surface().clone()];
+        while let Some(surface) = stack.pop() {
+            ids.insert(Id::from_wayland_resource(&surface));
+            stack.extend(get_children(&surface));
+        }
+    }
+    ids
+}
+
+/// Insert generic backdrop-blur elements below the cursor, popups
+/// and Top/Overlay layers, above the rest of the scene.
+/// `protected_prefix` is how many leading elements are already
+/// known-protected (DRM: cursor + popups from `assemble_drm_scene`;
+/// nested: 0, popups are drawn separately above). Front-to-back
+/// order: a larger index is lower. The old code inserted at 0 —
+/// topmost, over dock icons and the cursor.
+pub fn insert_backdrop_blur_elements<E: Element>(
+    mut elements: Vec<E>,
+    blur: Vec<E>,
+    output: &smithay::output::Output,
+    protected_prefix: usize,
+) -> Vec<E> {
+    if blur.is_empty() {
+        return elements;
+    }
+    let protected = top_overlay_layer_ids(output);
+    let mut at = protected_prefix.min(elements.len());
+    while at < elements.len()
+        && (elements[at].kind() == Kind::Cursor || protected.contains(elements[at].id()))
+    {
+        at += 1;
+    }
+    elements.splice(at..at, blur);
+    elements
+}
+
 /// Send `wl_surface.frame` callbacks for a surface tree (copied from
 /// Smithay's `minimal` example: the compositor must send frame callbacks
 /// after presenting, or clients stall waiting for the next frame).
@@ -1440,6 +1492,46 @@ where
         + From<Wrap<WaylandSurfaceRenderElement<R>>>
         + From<CropRenderElement<WaylandSurfaceRenderElement<R>>>,
 {
+    backdrop_scene_elements_inner(state, renderer, output, scale, false)
+}
+
+/// Like [`backdrop_scene_elements`] but without Top/Overlay layer
+/// surfaces — the generic region-blur snapshot: the chrome the
+/// blur sits behind must not be baked into its own backdrop.
+pub fn backdrop_scene_elements_excluding_top_overlay<R, E>(
+    state: &GenesisState,
+    renderer: &mut R,
+    output: &smithay::output::Output,
+    scale: f64,
+) -> Result<Vec<E>, Box<dyn std::error::Error>>
+where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+    E: Element
+        + RelocateLayer
+        + From<WaylandSurfaceRenderElement<R>>
+        + From<Wrap<WaylandSurfaceRenderElement<R>>>
+        + From<CropRenderElement<WaylandSurfaceRenderElement<R>>>,
+{
+    backdrop_scene_elements_inner(state, renderer, output, scale, true)
+}
+
+fn backdrop_scene_elements_inner<R, E>(
+    state: &GenesisState,
+    renderer: &mut R,
+    output: &smithay::output::Output,
+    scale: f64,
+    exclude_top_overlay: bool,
+) -> Result<Vec<E>, Box<dyn std::error::Error>>
+where
+    R: Renderer + ImportAll,
+    R::TextureId: Clone + 'static,
+    E: Element
+        + RelocateLayer
+        + From<WaylandSurfaceRenderElement<R>>
+        + From<Wrap<WaylandSurfaceRenderElement<R>>>
+        + From<CropRenderElement<WaylandSurfaceRenderElement<R>>>,
+{
     let output_geo = state
         .space
         .output_geometry(output)
@@ -1456,6 +1548,10 @@ where
         })
         .collect();
     elements = relocate_layer_elements(elements, output, scale);
+    if exclude_top_overlay {
+        let protected = top_overlay_layer_ids(output);
+        elements.retain(|element| !protected.contains(element.id()));
+    }
     let adopted: Vec<(Window, Vec<E>)> = adopted_elements(state, renderer, scale, output_geo)
         .into_iter()
         .map(|(window, cropped)| (window, cropped.into_iter().map(E::from).collect()))

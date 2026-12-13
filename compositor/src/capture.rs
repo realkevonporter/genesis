@@ -112,7 +112,7 @@ use smithay::{
         },
     },
     desktop::layer_map_for_output,
-    utils::{Buffer, Physical, Rectangle, Size, Transform},
+    utils::{Buffer, Physical, Point, Rectangle, Size, Transform},
 };
 
 use crate::server::GenesisState;
@@ -159,6 +159,29 @@ where
     R::TextureId: 'static,
     E: RenderElement<R>,
 {
+    capture_offscreen_region(renderer, elements, size, Rectangle::from_size(size))
+}
+
+/// Like [`capture_offscreen`], but only `region` (physical px,
+/// clamped to the output) is read back. The scene still renders
+/// full-output offscreen (element locations are output-absolute),
+/// but the GPU->CPU readback — the synchronising stall — covers
+/// only the region. Generic backdrop blur uses this: dock+top-bar
+/// regions are a fraction of the frame, and a full-frame readback
+/// every refresh juddered the cursor on the GF65 (2026-12-13).
+/// The returned frame's pixels are the region, top-down.
+pub fn capture_offscreen_region<R, T, E>(
+    renderer: &mut R,
+    elements: &[E],
+    size: Size<i32, Physical>,
+    region: Rectangle<i32, Physical>,
+) -> Result<CapturedFrame, String>
+where
+    R: Renderer + Offscreen<T> + ExportMem,
+    R::Error: std::fmt::Debug,
+    R::TextureId: 'static,
+    E: RenderElement<R>,
+{
     if size.w <= 0 || size.h <= 0 {
         return Err("capture failed: output has no size".to_string());
     }
@@ -190,15 +213,21 @@ where
     // `finish` does not unbind the target, and `copy_framebuffer`
     // re-makes it current, so the readback runs on the offscreen
     // target even after the frame is done.
-    let region = Rectangle::<i32, Buffer>::from_size(buffer_size);
+    let region = region
+        .intersection(Rectangle::from_size(size))
+        .ok_or_else(|| "capture failed: readback region outside output".to_string())?;
+    let region = Rectangle::<i32, Buffer>::new(
+        Point::from((region.loc.x, region.loc.y)),
+        Size::from((region.size.w, region.size.h)),
+    );
     let mapping = renderer
         .copy_framebuffer(&target, region, Fourcc::Abgr8888)
         .map_err(|err| format!("capture failed: readback failed: {err:?}"))?;
     let bytes = renderer
         .map_texture(&mapping)
         .map_err(|err| format!("capture failed: cannot map readback: {err:?}"))?;
-    let width = size.w as usize;
-    let height = size.h as usize;
+    let width = region.size.w as usize;
+    let height = region.size.h as usize;
     // Rows are `width * 4` bytes; the stride may be wider (Pixman
     // pads rows), so it is derived from the mapping length, not
     // assumed. (GLES returns exactly `width * height * 4`.) The rows
@@ -213,8 +242,8 @@ where
         rgba.extend_from_slice(&bytes[start..start + width * 4]);
     }
     Ok(CapturedFrame {
-        width: size.w as u32,
-        height: size.h as u32,
+        width: width as u32,
+        height: height as u32,
         rgba,
     })
 }

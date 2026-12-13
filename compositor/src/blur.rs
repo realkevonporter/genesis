@@ -99,7 +99,10 @@ use smithay::{
 };
 
 use crate::{
-    capture::capture_offscreen, diag, marker, render::RelocateLayer, server::GenesisState,
+    capture::{capture_offscreen, capture_offscreen_region},
+    diag, marker,
+    render::RelocateLayer,
+    server::GenesisState,
 };
 
 /// Blur radius in logical pixels. Three box-blur passes at this
@@ -351,7 +354,8 @@ pub type BlurredBackdropCache = HashMap<String, BlurredBackdrop>;
 /// the collectors splice a blurred snapshot element above the
 /// scene at the rect. Snapshot refresh is throttled (see
 /// [`region_blur_elements`]) — CPU blur of a live scene every
-/// frame would burn a core; 10 Hz is visually live for vibrancy.
+/// frame would burn a core; 4 Hz is visually live for vibrancy
+/// and a full-frame readback at 10 Hz juddered the GF65 cursor.
 #[derive(Debug, Clone)]
 pub struct BlurRegion {
     pub id: String,
@@ -400,7 +404,7 @@ pub fn crop_and_blur(
 /// Blurred elements for every generic region on `output` (empty
 /// while locked — the lock backdrop owns that scene — or when no
 /// region targets this output). Each region snapshots the scene
-/// behind it at most every 100 ms and reuses the cached buffer
+/// behind it at most every 250 ms and reuses the cached buffer
 /// between refreshes; fail-soft per region.
 pub fn region_blur_elements<R, T, E>(
     state: &mut GenesisState,
@@ -452,18 +456,60 @@ where
     let stale = regions.iter().any(|r| {
         r.cached
             .as_ref()
-            .is_none_or(|(at, _)| now.duration_since(*at).as_millis() >= 100)
+            .is_none_or(|(at, _)| now.duration_since(*at).as_millis() >= 250)
     });
+    // Read back only the union of the regions (expanded by the
+    // largest radius so edge blur samples real neighbours): the
+    // readback is the synchronising stall, and dock+top-bar are a
+    // fraction of the frame. `frame_origin` is that union's
+    // top-left in output physical px; region rects below are
+    // made frame-relative for `crop_and_blur`.
+    let mut frame_origin = (0i32, 0i32);
     let frame = if stale {
-        let elements =
-            match crate::render::backdrop_scene_elements::<R, E>(state, renderer, output, scale) {
-                Ok(elements) => elements,
-                Err(err) => {
-                    diag!("region blur snapshot failed: {err}");
-                    return Vec::new();
+        let elements = match crate::render::backdrop_scene_elements_excluding_top_overlay::<R, E>(
+            state, renderer, output, scale,
+        ) {
+            Ok(elements) => elements,
+            Err(err) => {
+                diag!("region blur snapshot failed: {err}");
+                return Vec::new();
+            }
+        };
+        let max_radius = regions
+            .iter()
+            .map(|r| ((r.radius as f64 * scale).round() as i32).clamp(1, 64))
+            .max()
+            .unwrap_or(1);
+        let mut union: Option<Rectangle<i32, Physical>> = None;
+        for region in &regions {
+            let rect = Rectangle::new(
+                Point::from((
+                    ((region.rect.loc.x - output_geo.loc.x) as f64 * scale).round() as i32
+                        - max_radius,
+                    ((region.rect.loc.y - output_geo.loc.y) as f64 * scale).round() as i32
+                        - max_radius,
+                )),
+                Size::from((
+                    (region.rect.size.w as f64 * scale).round() as i32 + 2 * max_radius,
+                    (region.rect.size.h as f64 * scale).round() as i32 + 2 * max_radius,
+                )),
+            );
+            union = Some(match union {
+                None => rect,
+                Some(u) => {
+                    let x = u.loc.x.min(rect.loc.x);
+                    let y = u.loc.y.min(rect.loc.y);
+                    let x2 = (u.loc.x + u.size.w).max(rect.loc.x + rect.size.w);
+                    let y2 = (u.loc.y + u.size.h).max(rect.loc.y + rect.size.h);
+                    Rectangle::new(Point::from((x, y)), Size::from((x2 - x, y2 - y)))
                 }
-            };
-        match capture_offscreen::<R, T, E>(renderer, &elements, size) {
+            });
+        }
+        let union = union
+            .and_then(|u| u.intersection(Rectangle::from_size(size)))
+            .unwrap_or_else(|| Rectangle::from_size(size));
+        frame_origin = (union.loc.x, union.loc.y);
+        match capture_offscreen_region::<R, T, E>(renderer, &elements, size, union) {
             Ok(frame) => Some(frame),
             Err(err) => {
                 diag!("region blur snapshot failed: {err}");
@@ -497,8 +543,8 @@ where
                     frame.width as usize,
                     frame.height as usize,
                     (
-                        phys.0.max(0) as usize,
-                        phys.1.max(0) as usize,
+                        (phys.0 - frame_origin.0).max(0) as usize,
+                        (phys.1 - frame_origin.1).max(0) as usize,
                         phys.2 as usize,
                         phys.3 as usize,
                     ),
