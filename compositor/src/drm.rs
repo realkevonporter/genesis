@@ -1367,6 +1367,25 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
             return Ok(false);
         }
     }
+    // Lock engage / lock-surface commit / unlock (and every round
+    // a lock confirmation is still pending) owe a full-damage
+    // frame on every output: clearing the buffer ages makes the
+    // damage trackers report the whole output, so the locked
+    // scene can never be skipped as an empty frame and stall the
+    // confirmation (GF65 black-with-cursor, 2026-12-13).
+    if state.take_lock_full_damage() {
+        for device in drm.devices.iter_mut() {
+            for output in device.outputs.iter_mut() {
+                output.compositor.reset_buffer_ages();
+            }
+        }
+        if state.is_locked() {
+            marker!(
+                "LOCK FRAME backend=drm full_damage=true confirm_pending={}",
+                state.lock_confirmation_pending()
+            );
+        }
+    }
     let Some(primary_device) = drm.devices.first_mut() else {
         crate::capture::fail_pending_capture(state, "no output");
         crate::screencopy::fail_pending_screencopy(state);
@@ -1746,7 +1765,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
         send_frames(state, time);
         send_presentation_feedback(state);
     }
-    if presented_primary && state.frames_presented == 0 {
+    if presented_any && state.frames_presented == 0 {
         let first_frame_ms = state.start_time.elapsed().as_millis();
         marker!(
             "FIRST FRAME PRESENTED output={}x{} backend=drm first_frame_ms={}",
@@ -1764,11 +1783,33 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
             data.started_at.elapsed().as_millis()
         );
     }
-    if presented_primary {
+    if presented_any {
         state.frames_presented += 1;
-        // A cleared frame was just presented while locked: the pending
-        // lock confirmation may now be sent (see `session_lock.rs`).
+        // A cleared frame was just presented while locked: the
+        // pending lock confirmation may now be sent (see
+        // `session_lock.rs`). ANY output counts, not only the
+        // claim-order primary: with an external display the
+        // primary (laptop panel) may never present — lid/output
+        // correlation — while the HDMI output presents every
+        // frame, and gating confirmation on the primary left the
+        // host waiting out its lock timeout on a black screen
+        // with a moving cursor (GF65, 2026-12-13).
+        if state.lock_confirmation_pending() {
+            marker!(
+                "LOCK FRAME backend=drm presented_primary={presented_primary} presented_any=true"
+            );
+        }
         state.confirm_pending_lock();
+    } else if state.lock_confirmation_pending() {
+        // Nothing presented this round (pacing skip, disabled
+        // outputs, empty frame): the confirmation is still owed.
+        // Pacing/VBlank and output-enable re-arm the redraw; the
+        // full-damage forcing above makes the next presented
+        // round confirm. Name the wait so the log distinguishes
+        // it from a dead lock client.
+        marker!(
+            "LOCK CONFIRM WAIT backend=drm presented_primary={presented_primary} presented_any=false"
+        );
     }
     state.needs_redraw = false;
     Ok(presented_any)
@@ -1862,8 +1903,19 @@ fn vrr_wanted(state: &GenesisState, output: &DrmOutput) -> bool {
 /// * a transition away from a state Genesis itself applied
 ///   (`applied == Some(true)`, `want == false`) always writes, so
 ///   leaving fullscreen still restores fixed refresh.
-fn vrr_write_needed(capable: bool, has_prop: bool, applied: Option<bool>, want: bool) -> bool {
-    capable && has_prop && applied != Some(want) && !(applied.is_none() && !want)
+fn vrr_write_needed(
+    locked: bool,
+    capable: bool,
+    has_prop: bool,
+    applied: Option<bool>,
+    want: bool,
+) -> bool {
+    // No VRR writes while locked: a legacy `VRR_ENABLED` set is a
+    // modeset-path commit on i915, and the locked session must
+    // not poke the CRTC while its only job is presenting the
+    // lock surface (GF65 black-with-cursor, 2026-12-13). The
+    // wanted state is applied on the first unlocked frame.
+    !locked && capable && has_prop && applied != Some(want) && !(applied.is_none() && !want)
 }
 
 /// Apply any VRR state that moved since the last apply, beside
@@ -1876,6 +1928,7 @@ fn apply_pending_vrr(state: &GenesisState, device: &DrmDevice, outputs: &mut [Dr
     for output in outputs.iter_mut() {
         let want = vrr_wanted(state, output);
         if !vrr_write_needed(
+            state.is_locked(),
             output.vrr_capable,
             output.vrr_prop.is_some(),
             output.vrr_applied,
@@ -1883,7 +1936,7 @@ fn apply_pending_vrr(state: &GenesisState, device: &DrmDevice, outputs: &mut [Dr
         ) {
             // Record the unwritten baseline so a later transition
             // to `want == true` is still seen as a move.
-            if output.vrr_applied.is_none() && !want {
+            if !state.is_locked() && output.vrr_applied.is_none() && !want {
                 output.vrr_applied = Some(false);
             }
             continue;
@@ -5236,19 +5289,24 @@ mod tests {
     #[test]
     fn vrr_write_needed_skips_the_boot_poke() {
         // Boot, desktop, incapable panel with a CRTC property.
-        assert!(!vrr_write_needed(false, true, None, false));
+        assert!(!vrr_write_needed(false, false, true, None, false));
         // Boot, desktop, capable panel: still no initial write.
-        assert!(!vrr_write_needed(true, true, None, false));
+        assert!(!vrr_write_needed(false, true, true, None, false));
         // No property: never.
-        assert!(!vrr_write_needed(true, false, None, true));
+        assert!(!vrr_write_needed(false, true, false, None, true));
         // Entering fullscreen / forced on: write.
-        assert!(vrr_write_needed(true, true, None, true));
-        assert!(vrr_write_needed(true, true, Some(false), true));
+        assert!(vrr_write_needed(false, true, true, None, true));
+        assert!(vrr_write_needed(false, true, true, Some(false), true));
         // Leaving fullscreen after Genesis enabled it: write.
-        assert!(vrr_write_needed(true, true, Some(true), false));
+        assert!(vrr_write_needed(false, true, true, Some(true), false));
         // Steady state: no write.
-        assert!(!vrr_write_needed(true, true, Some(true), true));
-        assert!(!vrr_write_needed(true, true, Some(false), false));
+        assert!(!vrr_write_needed(false, true, true, Some(true), true));
+        assert!(!vrr_write_needed(false, true, true, Some(false), false));
+        // While locked: never write, even a transition Genesis
+        // owns — the CRTC is not poked until unlock.
+        assert!(!vrr_write_needed(true, true, true, None, true));
+        assert!(!vrr_write_needed(true, true, true, Some(false), true));
+        assert!(!vrr_write_needed(true, true, true, Some(true), false));
     }
 
     /// While locked the lock surface always composites — never
