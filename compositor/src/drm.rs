@@ -613,6 +613,15 @@ pub struct DrmOutput {
     /// `color-set` bridge op), so the connector property tracks the
     /// shader target.
     applied_color_state: Option<ConnectorColorState>,
+    /// Whether the connector advertises adaptive sync
+    /// (`vrr_capable`, queried at claim into `color_caps`).
+    vrr_capable: bool,
+    /// The CRTC `VRR_ENABLED` property handle, when the CRTC
+    /// exposes one. `None` means VRR can never be enabled here.
+    vrr_prop: Option<property::Handle>,
+    /// The VRR state last applied to the CRTC (`None` = never
+    /// applied / unsupported, so the first apply always writes).
+    vrr_applied: Option<bool>,
     /// Per-output frame pacing (HDMI mirror/extend decoupling):
     /// when the frame currently queued on this output was queued,
     /// awaiting its page-flip (VBlank). `None` when no flip is
@@ -1368,6 +1377,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
     // then apply any color state that moved since the last frame.
     reevaluate_hdr_signalling(state);
     apply_pending_color_states(state, &primary_device.device, &mut primary_device.outputs);
+    apply_pending_vrr(state, &primary_device.device, &mut primary_device.outputs);
     let Some((primary_output, extra_outputs)) = primary_device.outputs.split_first_mut() else {
         crate::capture::fail_pending_capture(state, "no output");
         crate::screencopy::fail_pending_screencopy(state);
@@ -1441,7 +1451,12 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                         &wl,
                         true,
                     ) {
-                        Ok(elements) => match render_output(output, &mut *renderer, &elements) {
+                        Ok(elements) => match render_output(
+                            output,
+                            &mut *renderer,
+                            &elements,
+                            state.cursor_hidden,
+                        ) {
                             Ok(true) => {
                                 presented_any = true;
                                 if is_primary {
@@ -1480,7 +1495,12 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     true,
                 ) {
                     Ok(elements) => {
-                        match render_output(primary_output, &mut *renderer, &elements) {
+                        match render_output(
+                            primary_output,
+                            &mut *renderer,
+                            &elements,
+                            state.cursor_hidden,
+                        ) {
                             Ok(true) => {
                                 presented_primary = true;
                                 presented_any = true;
@@ -1495,7 +1515,12 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                             if !state.output_enabled(&output.output) {
                                 continue;
                             }
-                            match render_output(output, &mut *renderer, &elements) {
+                            match render_output(
+                                output,
+                                &mut *renderer,
+                                &elements,
+                                state.cursor_hidden,
+                            ) {
                                 Ok(true) => presented_any = true,
                                 Ok(false) => {}
                                 Err(err) => {
@@ -1571,7 +1596,12 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                         continue;
                     }
                     match collect_drm_elements(state, &mut renderer, &wl, true) {
-                        Ok(elements) => match render_output(output, &mut renderer, &elements) {
+                        Ok(elements) => match render_output(
+                            output,
+                            &mut renderer,
+                            &elements,
+                            state.cursor_hidden,
+                        ) {
                             Ok(true) => {
                                 presented_any = true;
                                 if is_primary {
@@ -1602,7 +1632,12 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
             } else {
                 match collect_drm_elements(state, &mut renderer, &primary_wl, true) {
                     Ok(elements) => {
-                        match render_output(primary_output, &mut renderer, &elements) {
+                        match render_output(
+                            primary_output,
+                            &mut renderer,
+                            &elements,
+                            state.cursor_hidden,
+                        ) {
                             Ok(true) => {
                                 presented_primary = true;
                                 presented_any = true;
@@ -1617,7 +1652,12 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                             if !state.output_enabled(&output.output) {
                                 continue;
                             }
-                            match render_output(output, &mut renderer, &elements) {
+                            match render_output(
+                                output,
+                                &mut renderer,
+                                &elements,
+                                state.cursor_hidden,
+                            ) {
                                 Ok(true) => presented_any = true,
                                 Ok(false) => {}
                                 Err(err) => {
@@ -1767,6 +1807,76 @@ fn apply_pending_color_states(state: &GenesisState, device: &DrmDevice, outputs:
     }
 }
 
+/// The CRTC `VRR_ENABLED` property handle, when the CRTC exposes
+/// one (adaptive sync). Queried once at claim, like the connector
+/// color caps.
+fn query_vrr_prop(device: &DrmDevice, crtc_handle: crtc::Handle) -> Option<property::Handle> {
+    let properties = device.get_properties(crtc_handle).ok()?;
+    let map = properties.as_hashmap(device).ok()?;
+    map.get("VRR_ENABLED").map(|info| info.handle())
+}
+
+/// The VRR state wanted for one output: the bridge override when
+/// forced, else auto — on while any window is fullscreen (the
+/// game/video case adaptive sync exists for; a variable-refresh
+/// desktop flickers on some panels, so the desktop stays fixed).
+/// Never on for a connector that does not advertise `vrr_capable`
+/// or a CRTC without `VRR_ENABLED`.
+fn vrr_wanted(state: &GenesisState, output: &DrmOutput) -> bool {
+    if !output.vrr_capable || output.vrr_prop.is_none() {
+        return false;
+    }
+    if let Some(forced) = state.vrr_forced.get(&output.output.name()) {
+        return *forced;
+    }
+    state
+        .registry
+        .records()
+        .iter()
+        .any(|record| state.manager_is_fullscreen(record.id))
+}
+
+/// Apply any VRR state that moved since the last apply, beside
+/// `apply_pending_color_states`: the bridge `display-vrr` override
+/// and fullscreen enter/exit both land here on the next frame.
+/// Best-effort legacy property set (the DPMS pattern); a failure is
+/// logged once per transition attempt and never fatal — the frame
+/// still presents at fixed refresh.
+fn apply_pending_vrr(state: &GenesisState, device: &DrmDevice, outputs: &mut [DrmOutput]) {
+    for output in outputs.iter_mut() {
+        let want = vrr_wanted(state, output);
+        if output.vrr_applied == Some(want) {
+            continue;
+        }
+        let Some(handle) = output.vrr_prop else {
+            output.vrr_applied = Some(false);
+            continue;
+        };
+        match device.set_property(output.crtc, handle, u64::from(want)) {
+            Ok(()) => {
+                output.vrr_applied = Some(want);
+                marker!(
+                    "VRR {} output={} capable={}",
+                    if want { "enabled" } else { "disabled" },
+                    output.output.name(),
+                    output.vrr_capable
+                );
+            }
+            Err(err) => {
+                // Remember the attempt so a driver that refuses the
+                // legacy set is not spammed every frame; the next
+                // wanted-state transition retries.
+                output.vrr_applied = Some(want);
+                diag!(
+                    "VRR: cannot set VRR_ENABLED={} for {}: {err}",
+                    want,
+                    output.output.name()
+                );
+            }
+        }
+    }
+}
+
 /// Render the primary's scene on every output of one secondary
 /// device through that device's GLES renderer; returns whether any
 /// output presented a frame. The scene is collected once (for the
@@ -1783,6 +1893,7 @@ fn render_device_gles(
 ) -> bool {
     // C17: apply any color state that moved since the last frame.
     apply_pending_color_states(state, &device.device, &mut device.outputs);
+    apply_pending_vrr(state, &device.device, &mut device.outputs);
     if device.rounded_program.is_none() && !device.rounded_program_failed {
         match crate::rounded::compile_rounded_program(renderer) {
             Some(program) => device.rounded_program = Some(program),
@@ -1830,13 +1941,15 @@ fn render_device_gles(
                 &wl,
                 true,
             ) {
-                Ok(elements) => match render_output(output, renderer, &elements) {
-                    Ok(true) => presented = true,
-                    Ok(false) => {}
-                    Err(err) => {
-                        diag!("render failed on output {}: {err}", output.output.name())
+                Ok(elements) => {
+                    match render_output(output, renderer, &elements, state.cursor_hidden) {
+                        Ok(true) => presented = true,
+                        Ok(false) => {}
+                        Err(err) => {
+                            diag!("render failed on output {}: {err}", output.output.name())
+                        }
                     }
-                },
+                }
                 Err(err) => {
                     diag!(
                         "cannot collect scene for output {}: {err}",
@@ -1873,7 +1986,7 @@ fn render_device_gles(
         if !state.output_enabled(&output.output) {
             continue;
         }
-        match render_output(output, renderer, &elements) {
+        match render_output(output, renderer, &elements, state.cursor_hidden) {
             Ok(true) => presented = true,
             Ok(false) => {}
             Err(err) => diag!("render failed on output {}: {err}", output.output.name()),
@@ -1909,13 +2022,15 @@ fn render_device_pixman(
                 continue;
             }
             match collect_drm_elements(state, renderer, &wl, true) {
-                Ok(elements) => match render_output(output, renderer, &elements) {
-                    Ok(true) => presented = true,
-                    Ok(false) => {}
-                    Err(err) => {
-                        diag!("render failed on output {}: {err}", output.output.name())
+                Ok(elements) => {
+                    match render_output(output, renderer, &elements, state.cursor_hidden) {
+                        Ok(true) => presented = true,
+                        Ok(false) => {}
+                        Err(err) => {
+                            diag!("render failed on output {}: {err}", output.output.name())
+                        }
                     }
-                },
+                }
                 Err(err) => {
                     diag!(
                         "cannot collect scene for output {}: {err}",
@@ -1944,7 +2059,7 @@ fn render_device_pixman(
         if !state.output_enabled(&output.output) {
             continue;
         }
-        match render_output(output, renderer, &elements) {
+        match render_output(output, renderer, &elements, state.cursor_hidden) {
             Ok(true) => presented = true,
             Ok(false) => {}
             Err(err) => diag!("render failed on output {}: {err}", output.output.name()),
@@ -2638,6 +2753,7 @@ fn render_with<R, E>(
     compositor: &mut GenesisDrmCompositor,
     renderer: &mut R,
     elements: &[E],
+    allow_overlay_scanout: bool,
 ) -> Result<bool, Box<dyn std::error::Error>>
 where
     R: Renderer + Bind<Dmabuf> + ImportAll + ImportMem + ImportMemWl + ImportDmaWl,
@@ -2662,17 +2778,29 @@ where
     // ("last so it is topmost", painter's order), but `render_frame`
     // expects front-to-back and the damage tracker reverses the list
     // to draw, so the cursor was drawn FIRST — bottommost — and every
-    // opaque surface covered it. See `assemble_drm_scene`.) Keeping
-    // every element in the primary plane costs direct scanout for
-    // fullscreen video, but a missing pointer makes the desktop
-    // unusable. Revisit only with a cursor-plane guarantee (a
-    // proven-displaying hardware cursor plane, above every overlay
-    // plane).
+    // opaque surface covered it. See `assemble_drm_scene`.)
+    //
+    // Overlay-plane direct scanout is therefore allowed exactly
+    // when no cursor is being composited into the primary plane:
+    // the client hid it (`state.cursor_hidden` — fullscreen video
+    // and games, the direct-scanout case), so there is no pointer
+    // for an overlay-promoted window to cover. The moment the
+    // cursor reappears the flag drops and every element returns to
+    // the primary plane. Primary-plane scanout (a single fullscreen
+    // element replacing the framebuffer) is always allowed: the
+    // cursor element, when present, is part of that same scene and
+    // Smithay only takes the fast path when the whole scene is the
+    // one element.
+    let flags = if allow_overlay_scanout {
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT
+    } else {
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+    };
     let frame = compositor.render_frame(
         renderer,
         elements,
         Color32F::new(0.05, 0.05, 0.08, 1.0),
-        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT,
+        flags,
     )?;
     if frame.is_empty {
         return Ok(false);
@@ -2697,6 +2825,7 @@ fn render_output<R, E>(
     output: &mut DrmOutput,
     renderer: &mut R,
     elements: &[E],
+    allow_overlay_scanout: bool,
 ) -> Result<bool, Box<dyn std::error::Error>>
 where
     R: Renderer + Bind<Dmabuf> + ImportAll + ImportMem + ImportMemWl + ImportDmaWl,
@@ -2716,7 +2845,12 @@ where
             output.frame_pending_since = None;
         }
     }
-    let presented = render_with(&mut output.compositor, renderer, elements)?;
+    let presented = render_with(
+        &mut output.compositor,
+        renderer,
+        elements,
+        allow_overlay_scanout,
+    )?;
     if presented {
         output.frame_queued(Instant::now());
     } else {
@@ -3161,6 +3295,7 @@ impl DrmDeviceState {
                 make,
                 model,
                 serial,
+                vrr_capable: color_caps.vrr_capable,
             },
         );
         // Phase C2: advertise the head to every bound output
@@ -3208,6 +3343,9 @@ impl DrmDeviceState {
             output: wl_output,
             compositor,
             dpms_on: true,
+            vrr_capable: color_caps.vrr_capable,
+            vrr_prop: query_vrr_prop(&self.device, pick.crtc),
+            vrr_applied: None,
             color_caps,
             applied_color_state: connector_state,
             frame_pending_since: None,
@@ -4354,6 +4492,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                         make: make.clone(),
                         model: model.clone(),
                         serial: serial.clone(),
+                        vrr_capable: primary_color_caps.vrr_capable,
                     });
                 if let Some(entry) = state.output_display.get_mut(&primary_name) {
                     if entry.make.is_none() {
@@ -4361,6 +4500,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                         entry.model = model;
                         entry.serial = serial;
                     }
+                    entry.vrr_capable = primary_color_caps.vrr_capable;
                 }
             }
             if let Some(edid) = &primary_color_caps.edid {
@@ -4404,6 +4544,9 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                 output: state.output.clone(),
                 compositor,
                 dpms_on: true,
+                vrr_capable: primary_color_caps.vrr_capable,
+                vrr_prop: query_vrr_prop(&device_state.device, primary_crtc),
+                vrr_applied: None,
                 color_caps: primary_color_caps,
                 applied_color_state: state
                     .color_states

@@ -161,6 +161,10 @@ pub struct OutputDisplay {
     pub make: Option<String>,
     pub model: Option<String>,
     pub serial: Option<String>,
+    /// Whether the connector advertises adaptive sync
+    /// (`vrr_capable`); the bridge `display-status` reply reports it
+    /// and `display-vrr` refuses to force VRR on without it.
+    pub vrr_capable: bool,
 }
 
 /// Per-output runtime configuration (C2): what the

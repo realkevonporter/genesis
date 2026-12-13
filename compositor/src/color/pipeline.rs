@@ -26,12 +26,16 @@
 //!   `HDR_OUTPUT_METADATA` and `max bpc` connector properties, set with the
 //!   `drm` crate following the DPMS pattern in `drm.rs`.
 //!
-//! What v1 does NOT do (documented limits, see DESIGN.md): ICC-profiled
-//! content (rejected with `UnsupportedFeature` in `management.rs`); solid-color
+//! Tone mapping is the BT.2390 EETF (Hermite-spline knee in the PQ
+//! domain, applied to the max channel so hue is preserved), driven by
+//! the source peak (mastering / max-CLL) and the output peak.
+//!
+//! What this does NOT do (documented limits): solid-color
 //! (single-pixel) buffers (no texture to convert — the plain draw is already
-//! correct); the Pixman fallback (GLES-only, like rounding); VRR / 10-bit
-//! framebuffers; a BT.2390 EETF (v1 tone mapping is a simple Reinhard
-//! shoulder, good enough for an 8-bit SDR target).
+//! correct); the Pixman fallback (GLES-only, like rounding); 10-bit
+//! framebuffers. ICC-profiled content is handled in `icc.rs` /
+//! `management.rs`; VRR and overlay-plane direct scanout live in
+//! `drm.rs`.
 
 use smithay::{
     backend::renderer::{
@@ -166,6 +170,41 @@ pub fn hlg_eotf(v: f32, peak_cd_m2: f32) -> f32 {
 pub fn hlg_inv_eotf(y_cd_m2: f32, peak_cd_m2: f32) -> f32 {
     let gamma = 1.2 + 0.42 * (peak_cd_m2 / 1000.0).log10();
     hlg_oetf((y_cd_m2 / peak_cd_m2).powf(1.0 / gamma))
+}
+
+/// BT.2390 EETF: map a luminance in cd/m² from a source mastered at
+/// `src_peak_cd_m2` to a display peaking at `dst_peak_cd_m2`.
+///
+/// The Hermite-spline knee is computed in the PQ domain (BT.2390
+/// §5.4): below the knee start `KS = 1.5·PQ(dst) − 0.5·PQ(src)` the
+/// signal passes through unchanged (so diffuse white and shadows are
+/// untouched), above it a cubic Hermite spline rolls the source peak
+/// exactly onto the display peak with matching end slopes. Black
+/// offset is zero (the mastering/display black levels are not
+/// tracked). Identity when the source peak fits the display.
+#[allow(dead_code)]
+pub fn bt2390_eetf(l_cd_m2: f32, src_peak_cd_m2: f32, dst_peak_cd_m2: f32) -> f32 {
+    if src_peak_cd_m2 <= dst_peak_cd_m2 || l_cd_m2 <= 0.0 {
+        return l_cd_m2;
+    }
+    let src_pq = pq_inv_eotf(src_peak_cd_m2 / PQ_PEAK_CD_M2);
+    let dst_pq = pq_inv_eotf(dst_peak_cd_m2 / PQ_PEAK_CD_M2);
+    let ks = 1.5 * dst_pq - 0.5 * src_pq;
+    let x = pq_inv_eotf((l_cd_m2 / PQ_PEAK_CD_M2).min(1.0));
+    if x <= ks {
+        return l_cd_m2;
+    }
+    let t = ((x - ks) / (src_pq - ks)).clamp(0.0, 1.0);
+    // Cubic Hermite basis with end slopes m0 = 1 (identity below the
+    // knee) and m1 = 0 (flat at the display peak), in normalized
+    // knee coordinates, then rescaled to the PQ range [KS, PQ(dst)].
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h = (2.0 * t3 - 3.0 * t2 + 1.0) * 0.0
+        + (t3 - 2.0 * t2 + t) * ((src_pq - ks) / (dst_pq - ks))
+        + (-2.0 * t3 + 3.0 * t2) * 1.0;
+    let y_pq = ks + h * (dst_pq - ks);
+    pq_eotf(y_pq) * PQ_PEAK_CD_M2
 }
 
 // ---------------------------------------------------------------------------
@@ -477,8 +516,11 @@ pub struct ColorTransform {
     pub src_eotf: EotfCode,
     /// The target transfer function.
     pub dst_eotf: EotfCode,
-    /// The tone-mapping peak in cd/m² (0 = no tone mapping).
+    /// The tone-mapping target peak in cd/m² (0 = no tone mapping).
     pub tone_peak: f32,
+    /// The source (mastering) peak in cd/m² for the BT.2390 EETF
+    /// (0 = no tone mapping).
+    pub src_peak: f32,
     /// Whether the buffer is premultiplied alpha (un-premultiply before decode).
     pub premultiplied: bool,
 }
@@ -497,6 +539,7 @@ impl ColorTransform {
             Uniform::new("u_src_eotf", UniformValue::_1i(self.src_eotf as i32)),
             Uniform::new("u_dst_eotf", UniformValue::_1i(self.dst_eotf as i32)),
             Uniform::new("u_tone_peak", UniformValue::_1f(self.tone_peak)),
+            Uniform::new("u_src_peak", UniformValue::_1f(self.src_peak)),
             Uniform::new(
                 "u_premultiplied",
                 UniformValue::_1i(i32::from(self.premultiplied)),
@@ -542,6 +585,7 @@ pub fn decide_transform(
             src_eotf: EotfCode::Srgb,
             dst_eotf: EotfCode::Pq,
             tone_peak: 0.0,
+            src_peak: 0.0,
             premultiplied,
         });
     };
@@ -570,16 +614,17 @@ pub fn decide_transform(
             EotfCode::Hlg => HLG_PEAK_CD_M2 as u32,
             _ => SDR_PEAK_CD_M2 as u32,
         }) as f32;
-    let tone_peak = if src_peak > output.peak_luminance as f32 {
-        output.peak_luminance as f32
+    let (tone_peak, src_peak) = if src_peak > output.peak_luminance as f32 {
+        (output.peak_luminance as f32, src_peak)
     } else {
-        0.0
+        (0.0, 0.0)
     };
     Some(ColorTransform {
         matrix: matrix_to_column_major(conversion_matrix(&src_primaries, &output.primaries)),
         src_eotf,
         dst_eotf,
         tone_peak,
+        src_peak,
         premultiplied,
     })
 }
@@ -608,14 +653,17 @@ pub fn transform_for_surface(
 ///
 /// Linear light is absolute cd/m² throughout: PQ decodes to 0..10,000,
 /// HLG to 0..1000 (Lw = 1000), sRGB/linear to 0..100. The matrix is a
-/// linear-RGB primaries conversion. The tone map is a Reinhard shoulder
-/// to `u_tone_peak` (0 = off). Out-of-gamut negative linear values clamp
-/// to black (v1; a desaturating gamut map is a follow-up).
+/// linear-RGB primaries conversion. The tone map is the BT.2390 EETF
+/// from `u_src_peak` to `u_tone_peak` (0 = off), applied as a scale on
+/// the max channel so hue is preserved — the GLSL mirror of
+/// [`bt2390_eetf`]. Out-of-gamut negative linear values clamp
+/// to black (a desaturating gamut map is a follow-up).
 pub const COLOR_GLSL_SNIPPET: &str = r#"
 uniform mat3 u_matrix;
 uniform int u_src_eotf;
 uniform int u_dst_eotf;
 uniform float u_tone_peak;
+uniform float u_src_peak;
 uniform int u_premultiplied;
 
 float pq_eotf_f(float v) {
@@ -673,7 +721,24 @@ vec4 color_convert(vec4 c) {
     vec3 linear = decode_eotf(rgb, u_src_eotf);
     linear = u_matrix * linear;
     linear = max(linear, 0.0);
-    if (u_tone_peak > 0.0) linear = linear / (1.0 + linear / u_tone_peak);
+    if (u_tone_peak > 0.0 && u_src_peak > u_tone_peak) {
+        float m = max(max(linear.r, linear.g), linear.b);
+        if (m > 0.0) {
+            float src_pq = pq_inv_eotf_f(u_src_peak / 10000.0);
+            float dst_pq = pq_inv_eotf_f(u_tone_peak / 10000.0);
+            float ks = 1.5 * dst_pq - 0.5 * src_pq;
+            float x = pq_inv_eotf_f(min(m, 10000.0) / 10000.0);
+            if (x > ks) {
+                float t = clamp((x - ks) / (src_pq - ks), 0.0, 1.0);
+                float t2 = t * t;
+                float t3 = t2 * t;
+                float h = (t3 - 2.0 * t2 + t) * ((src_pq - ks) / (dst_pq - ks))
+                    + (-2.0 * t3 + 3.0 * t2);
+                float y = pq_eotf_f(ks + h * (dst_pq - ks)) * 10000.0;
+                linear *= y / m;
+            }
+        }
+    }
     rgb = encode_eotf(linear, u_dst_eotf);
     if (u_premultiplied == 1 && a > 0.0) rgb *= a;
     return vec4(rgb, a);
@@ -766,12 +831,13 @@ pub fn rounded_color_frag() -> Option<String> {
 }
 
 /// The additional uniforms the color programs declare, in declaration order.
-pub fn color_uniform_names() -> [UniformName<'static>; 5] {
+pub fn color_uniform_names() -> [UniformName<'static>; 6] {
     [
         UniformName::new("u_matrix", UniformType::Matrix3x3),
         UniformName::new("u_src_eotf", UniformType::_1i),
         UniformName::new("u_dst_eotf", UniformType::_1i),
         UniformName::new("u_tone_peak", UniformType::_1f),
+        UniformName::new("u_src_peak", UniformType::_1f),
         UniformName::new("u_premultiplied", UniformType::_1i),
     ]
 }
@@ -945,7 +1011,7 @@ pub fn compile_color_program(renderer: &mut GlesRenderer) -> Option<GlesTexProgr
 
 /// Compile the rounded+color program on this renderer, or `None` on failure
 /// (or when the rounded shader's markers drifted — see `rounded_color_frag`).
-/// The program must declare every uniform the shader uses: the five color
+/// The program must declare every uniform the shader uses: the six color
 /// uniforms AND the rounded shader's `u_size` / `u_radius` — the combined
 /// shader declares both sets, and a draw that sets an undeclared uniform
 /// fails with `UnknownUniform` (the capture path surfaces that as a failed
@@ -960,6 +1026,7 @@ pub fn compile_rounded_color_program(renderer: &mut GlesRenderer) -> Option<Gles
         UniformName::new("u_src_eotf", UniformType::_1i),
         UniformName::new("u_dst_eotf", UniformType::_1i),
         UniformName::new("u_tone_peak", UniformType::_1f),
+        UniformName::new("u_src_peak", UniformType::_1f),
         UniformName::new("u_premultiplied", UniformType::_1i),
         UniformName::new("u_size", UniformType::_2f),
         UniformName::new("u_radius", UniformType::_1f),
@@ -1022,6 +1089,10 @@ pub struct ConnectorColorCaps {
     /// The display's parsed EDID, when the connector exposes an EDID
     /// blob and it parses — the HDR capability source (see `edid.rs`).
     pub edid: Option<crate::color::edid::Edid>,
+    /// Whether the connector advertises `vrr_capable` (adaptive
+    /// sync). The CRTC side (`VRR_ENABLED`) is queried in `drm.rs`;
+    /// both must hold before VRR is ever enabled.
+    pub vrr_capable: bool,
 }
 
 /// Query a connector's color capabilities from its property set, following the
@@ -1051,6 +1122,15 @@ pub fn query_connector_color_caps(
     }
     if let Some(info) = map.get("HDR_OUTPUT_METADATA") {
         caps.hdr_metadata = Some(info.handle());
+    }
+    if map.contains_key("vrr_capable") {
+        // The property's current value rides the parallel value set
+        // (same pattern as the EDID blob id below).
+        let handle = map["vrr_capable"].handle();
+        let (handles, values) = properties.as_props_and_values();
+        if let Some(pos) = handles.iter().position(|h| *h == handle) {
+            caps.vrr_capable = values[pos] != 0;
+        }
     }
     if let Some(info) = map.get("max bpc") {
         if let property::ValueType::UnsignedRange(min, max) = info.value_type() {
@@ -1283,6 +1363,7 @@ mod tests {
             luminances: Some((5, 1000, 100)),
             windows_scrgb: false,
             windows_bt2100: false,
+            from_icc: false,
         }
     }
 
@@ -1316,9 +1397,39 @@ mod tests {
         assert_eq!(t.src_eotf, EotfCode::Pq);
         assert_eq!(t.dst_eotf, EotfCode::Srgb);
         assert_eq!(t.tone_peak, 100.0);
+        assert_eq!(t.src_peak, 1000.0);
         assert!(t.premultiplied);
         // The matrix is the BT.2020 -> BT.709 one.
         assert!(approx(t.matrix[0], 1.6605, 1e-3));
+    }
+
+    #[test]
+    fn bt2390_identity_below_knee_and_at_fit() {
+        // Source fits the display: identity everywhere.
+        assert_eq!(bt2390_eetf(500.0, 1000.0, 1000.0), 500.0);
+        assert_eq!(bt2390_eetf(80.0, 100.0, 1000.0), 80.0);
+        // 1000 -> 100: levels below the knee are untouched.
+        // KS in PQ is 1.5*PQ(100)-0.5*PQ(1000) ~ 0.386, i.e. ~12 cd/m².
+        assert!(approx(bt2390_eetf(5.0, 1000.0, 100.0), 5.0, 0.01));
+        assert!(approx(bt2390_eetf(10.0, 1000.0, 100.0), 10.0, 0.01));
+        // Above the knee the roll-off is gentle at first: 40 cd/m²
+        // maps down but stays in the same neighbourhood.
+        let y = bt2390_eetf(40.0, 1000.0, 100.0);
+        assert!(y > 25.0 && y < 40.0, "y={y}");
+    }
+
+    #[test]
+    fn bt2390_maps_source_peak_to_display_peak_monotonically() {
+        assert!(approx(bt2390_eetf(1000.0, 1000.0, 100.0), 100.0, 0.5));
+        assert!(approx(bt2390_eetf(4000.0, 4000.0, 1000.0), 1000.0, 2.0));
+        let mut prev = 0.0;
+        for l in [0.0, 1.0, 10.0, 50.0, 100.0, 200.0, 500.0, 1000.0] {
+            let y = bt2390_eetf(l, 1000.0, 100.0);
+            assert!(y >= prev && y <= 100.5, "l={l} y={y}");
+            prev = y;
+        }
+        // Above the mastering peak clamps at the display peak.
+        assert!(bt2390_eetf(10000.0, 1000.0, 100.0) <= 100.5);
     }
 
     #[test]
@@ -1439,10 +1550,11 @@ mod tests {
                 "u_src_eotf",
                 "u_dst_eotf",
                 "u_tone_peak",
+                "u_src_peak",
                 "u_premultiplied"
             ]
         );
-        assert_eq!(uniforms.len(), 5);
+        assert_eq!(uniforms.len(), 6);
         for (uniform, name) in uniforms.iter().zip(names.iter()) {
             assert_eq!(uniform.name.as_ref(), *name);
         }

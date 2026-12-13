@@ -322,6 +322,11 @@ pub struct GenesisState {
     /// default in `add_output`; the DRM claim path replaces it from the
     /// connector's EDID. The render path reads it per frame.
     pub color_states: HashMap<String, OutputColorState>,
+    /// Per-output VRR override from the bridge `display-vrr` op,
+    /// keyed by output name: `Some(true)` forces adaptive sync on,
+    /// `Some(false)` forces it off, absent is auto (on while a
+    /// fullscreen window is present — see `drm.rs::apply_pending_vrr`).
+    pub vrr_forced: HashMap<String, bool>,
     /// Deferred `wp_image_description_info_v1` sends (C17): the
     /// `schedule_image_description_info` handler queues here, and
     /// `drain_client_events` sends them after the current dispatch
@@ -1268,8 +1273,8 @@ impl GenesisState {
         // (`wp_color_manager_v1` v3 + `wp_color_representation_manager_v1`).
         // v1 advertises the parametric transfer functions the shader can
         // convert (PQ + BT.2020 are the HDR pair) and the parametric
-        // features; ICC-file descriptions are rejected with
-        // `unsupported_feature` (see `management.rs`). Every client may
+        // features, plus ICC-file descriptions (matrix/TRC profiles
+        // reduced by `icc.rs`). Every client may
         // bind them — the color clients are same-uid platform processes,
         // like every other client here; the filter is the open one, not a
         // restriction.
@@ -1308,6 +1313,7 @@ impl GenesisState {
                 Feature::ExtendedTargetVolume,
                 Feature::WindowsScrgb,
                 Feature::WindowsBt2100,
+                Feature::IccV2V4,
             ],
             [
                 RenderIntent::Perceptual,
@@ -1497,6 +1503,7 @@ impl GenesisState {
             color_management_state,
             color_representation_state,
             color_states,
+            vrr_forced: HashMap::new(),
             pending_image_description_info: Vec::new(),
             tablet: TabletState::default(),
             accessibility: crate::accessibility::AccessibilityState::default(),
@@ -2394,6 +2401,7 @@ impl ColorManagementHandler for GenesisState {
                 luminances: Some((0, u32::from(state.peak_luminance), 100)),
                 windows_scrgb: false,
                 windows_bt2100: false,
+                from_icc: false,
             },
             _ => ImageDescription::SRGB,
         }

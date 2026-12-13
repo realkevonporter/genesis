@@ -377,6 +377,12 @@ struct DisplayStatusOutput {
     /// Every mode the output reports (empty in nested mode — no
     /// DRM output is claimed there, so there is no mode list).
     modes: Vec<DisplayStatusMode>,
+    /// Whether the connector advertises adaptive sync.
+    vrr_capable: bool,
+    /// The VRR override in effect: `true`/`false` when forced via
+    /// `display-vrr`, absent when auto (fullscreen-driven).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vrr_forced: Option<bool>,
 }
 
 /// One reported mode in a `display-status` reply.
@@ -2000,7 +2006,14 @@ fn handle_bridge_request(
                                 .unwrap_or((geo.size.w as u16, geo.size.h as u16, 0, Vec::new()))
                         }
                     };
+                    let vrr_capable = state
+                        .output_display
+                        .get(output.name().as_str())
+                        .map(|e| e.vrr_capable)
+                        .unwrap_or(false);
                     DisplayStatusOutput {
+                        vrr_capable,
+                        vrr_forced: state.vrr_forced.get(&output.name()).copied(),
                         name: output.name(),
                         x: geo.loc.x,
                         y: geo.loc.y,
@@ -2065,6 +2078,47 @@ fn handle_bridge_request(
             Some(BridgeResponse::color_ok(
                 "color-set",
                 color_states_json(state),
+            ))
+        }
+        // Adaptive sync override (`{"v":1,"op":"display-vrr",
+        // "output":"SEVYN-1","enabled":true}`; `"auto":true` clears
+        // the override back to fullscreen-driven). Refused for an
+        // unknown output, a malformed request, and forcing VRR on a
+        // connector that does not advertise `vrr_capable`. The DRM
+        // render path applies the CRTC `VRR_ENABLED` property on its
+        // next frame (see `drm.rs::apply_pending_vrr`).
+        "display-vrr" => {
+            let Some(output_name) = request.output.as_deref() else {
+                return Some(BridgeResponse::err("display-vrr", "malformed request"));
+            };
+            if !state.outputs.iter().any(|o| o.name() == output_name) {
+                return Some(BridgeResponse::err("display-vrr", "unknown output"));
+            }
+            if request.auto == Some(true) {
+                state.vrr_forced.remove(output_name);
+            } else if let Some(enabled) = request.enabled {
+                let capable = state
+                    .output_display
+                    .get(output_name)
+                    .map(|e| e.vrr_capable)
+                    .unwrap_or(false);
+                if enabled && !capable {
+                    return Some(BridgeResponse::err(
+                        "display-vrr",
+                        "output is not VRR-capable",
+                    ));
+                }
+                state.vrr_forced.insert(output_name.to_string(), enabled);
+            } else {
+                return Some(BridgeResponse::err("display-vrr", "malformed request"));
+            }
+            state.needs_redraw = true;
+            let side = state.display_mode.side().map(|s| s.as_str());
+            Some(BridgeResponse::display_ok(
+                "display-vrr",
+                state.display_mode.as_str(),
+                side,
+                None,
             ))
         }
         // C18: the keyboard layout query — the current selection
@@ -3219,6 +3273,7 @@ mod tests {
                 make: Some("SAM".to_string()),
                 model: Some("Odyssey G9".to_string()),
                 serial: Some("H4ZN300123".to_string()),
+                vrr_capable: true,
             },
         );
         state.output_display.insert(
@@ -3234,6 +3289,7 @@ mod tests {
                 make: None,
                 model: None,
                 serial: None,
+                vrr_capable: false,
             },
         );
         (display, state)
@@ -3768,6 +3824,55 @@ mod tests {
         let response = bridge(&mut state, r#"{"v":1,"op":"display-status"}"#);
         assert_eq!(response.mode.as_deref(), Some("extend"));
         assert_eq!(response.side.as_deref(), Some("left"));
+    }
+
+    #[test]
+    fn display_vrr_force_auto_and_refusals() {
+        let (_display, mut state) = two_output_state();
+        // SEVYN-1 is VRR-capable in the fixture, SEVYN-2 is not.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-vrr","output":"SEVYN-1","enabled":true}"#,
+        );
+        assert!(response.ok);
+        assert_eq!(state.vrr_forced.get("SEVYN-1"), Some(&true));
+        // Status reports capability + the override.
+        let response = bridge(&mut state, r#"{"v":1,"op":"display-status"}"#);
+        let outputs = response.outputs.as_ref().unwrap();
+        assert!(outputs[0].vrr_capable);
+        assert_eq!(outputs[0].vrr_forced, Some(true));
+        assert!(!outputs[1].vrr_capable);
+        assert_eq!(outputs[1].vrr_forced, None);
+        // Forcing on a non-capable output is refused.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-vrr","output":"SEVYN-2","enabled":true}"#,
+        );
+        assert!(!response.ok);
+        // Forcing off a non-capable output is fine (it is off anyway).
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-vrr","output":"SEVYN-2","enabled":false}"#,
+        );
+        assert!(response.ok);
+        // Auto clears the override.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-vrr","output":"SEVYN-1","auto":true}"#,
+        );
+        assert!(response.ok);
+        assert!(!state.vrr_forced.contains_key("SEVYN-1"));
+        // Unknown output and malformed requests are errors.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-vrr","output":"SEVYN-9","enabled":true}"#,
+        );
+        assert!(!response.ok);
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"display-vrr","output":"SEVYN-1"}"#,
+        );
+        assert!(!response.ok);
     }
 
     #[test]
