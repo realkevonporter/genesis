@@ -19,18 +19,17 @@
 //! RGBA is written into the client's shm buffer with an R↔B swizzle
 //! into the advertised `Argb8888` layout.
 //!
-//! ## Buffers: shm only
+//! ## Buffers: shm + linear dmabuf
 //!
-//! Genesis advertises only the `wl_shm` buffer event (`wlr`) / the
-//! `shm_format` constraint (`ext`), both `Argb8888`. No
-//! `linux_dmabuf` / `dmabuf_format` event is sent: the protocols make
-//! dmabuf optional, and a dmabuf capture is a follow-up (C16's
-//! remote-desktop work can add it). A non-shm buffer is refused
-//! (`InvalidBuffer` for `wlr`, `failed(buffer_constraints)` for
-//! `ext`). The buffer is validated at `copy` / `attach_buffer` time
-//! (format, exact size, stride, pool size) and re-checked at resolve
-//! time, so a client that shrinks its pool between the two cannot
-//! corrupt memory.
+//! Genesis advertises the `wl_shm` buffer event (`wlr`) /
+//! `shm_format` constraint (`ext`), both `Argb8888`, plus
+//! `linux_dmabuf` (wlr v3) / `dmabuf_format` + `dmabuf_device`
+//! (ext) for `ARGB8888`/`XRGB8888` with a linear (or implicit)
+//! modifier — the CPU-mappable set the readback write path can
+//! fill via `Dmabuf::map_plane`. Tiled-modifier dmabufs are
+//! refused (`InvalidBuffer` / `failed(buffer_constraints)`), as
+//! are other formats/sizes. Buffers are validated at `copy` /
+//! `attach_buffer` time and re-checked at resolve time.
 //!
 //! ## Permission: the bridge capture's refusal
 //!
@@ -85,7 +84,6 @@
 //! * `ext-foreign-toplevel-image-capture-source-v1` (per-toplevel
 //!   sources): needs a different element path — a toplevel's scene
 //!   is not an output's scene.
-//! * dmabuf capture (no `dmabuf_format` event is sent).
 //! * Output removal mid-session: `output_removed` (called from
 //!   `GenesisState::remove_output`) sends `stopped` to the affected
 //!   `ext` sessions and fails their frames, so a removed output never
@@ -217,6 +215,100 @@ fn validate_shm_buffer(buffer: &WlBuffer, width: u32, height: u32) -> Result<Buf
         }
         Err(err) => Err(format!("cannot access shm buffer: {err:?}")),
     }
+}
+
+/// A validated capture buffer: shm, or a linear dmabuf (stride of
+/// its single plane).
+#[derive(Clone, Copy)]
+enum CaptureBuffer {
+    Shm,
+    Dmabuf,
+}
+
+/// Validate a linux-dmabuf buffer: ARGB/XRGB8888, exact size,
+/// single plane, linear/implicit modifier (CPU-mappable), stride
+/// fits a row.
+fn validate_dmabuf_buffer(
+    buffer: &WlBuffer,
+    width: u32,
+    height: u32,
+) -> Result<CaptureBuffer, String> {
+    use smithay::backend::allocator::{dmabuf::Dmabuf, Buffer as _, Fourcc, Modifier};
+    let dmabuf: &Dmabuf = smithay::wayland::dmabuf::get_dmabuf(buffer)
+        .map_err(|_| "buffer is neither wl_shm nor linux-dmabuf".to_string())?;
+    if !matches!(dmabuf.format().code, Fourcc::Argb8888 | Fourcc::Xrgb8888) {
+        return Err(format!(
+            "dmabuf format {:?} is not ARGB/XRGB8888",
+            dmabuf.format().code
+        ));
+    }
+    if dmabuf.format().modifier != Modifier::Linear && dmabuf.format().modifier != Modifier::Invalid
+    {
+        return Err("dmabuf modifier is not linear".to_string());
+    }
+    if dmabuf.width() != width || dmabuf.height() != height {
+        return Err(format!(
+            "dmabuf size {}x{} does not match frame {width}x{height}",
+            dmabuf.width(),
+            dmabuf.height()
+        ));
+    }
+    let strides: Vec<u32> = dmabuf.strides().collect();
+    if strides.len() != 1 || strides[0] < width * 4 {
+        return Err("dmabuf must have one plane with stride >= width*4".to_string());
+    }
+    Ok(CaptureBuffer::Dmabuf)
+}
+
+/// Validate either buffer kind.
+fn validate_capture_buffer(
+    buffer: &WlBuffer,
+    width: u32,
+    height: u32,
+) -> Result<CaptureBuffer, String> {
+    match validate_shm_buffer(buffer, width, height) {
+        Ok(_) => Ok(CaptureBuffer::Shm),
+        Err(shm_err) => validate_dmabuf_buffer(buffer, width, height)
+            .map_err(|dmabuf_err| format!("{shm_err}; {dmabuf_err}")),
+    }
+}
+
+/// Write a captured frame into a linear dmabuf via CPU mapping
+/// (same swizzle as shm; stride from validation, re-read here).
+fn write_frame_to_dmabuf(
+    buffer: &WlBuffer,
+    captured: &CapturedFrame,
+    region: Option<Rectangle<i32, Buffer>>,
+) -> Result<(), String> {
+    use smithay::backend::allocator::{
+        dmabuf::{DmabufMappingMode, DmabufSyncFlags},
+        Buffer as _,
+    };
+    let dmabuf = smithay::wayland::dmabuf::get_dmabuf(buffer)
+        .map_err(|_| "buffer is not linux-dmabuf".to_string())?
+        .clone();
+    let stride = dmabuf.strides().next().ok_or("dmabuf has no plane")? as i32;
+    let data = BufferData {
+        offset: 0,
+        width: dmabuf.width() as i32,
+        height: dmabuf.height() as i32,
+        stride,
+        format: SCREENSHOT_FORMAT,
+    };
+    dmabuf
+        .sync_plane(0, DmabufSyncFlags::START | DmabufSyncFlags::WRITE)
+        .map_err(|err| format!("dmabuf sync start failed: {err:?}"))?;
+    let result = (|| {
+        let mapping = dmabuf
+            .map_plane(0, DmabufMappingMode::WRITE)
+            .map_err(|err| format!("dmabuf map failed: {err:?}"))?;
+        // SAFETY: mapping is valid for its length while alive.
+        let buf =
+            unsafe { std::slice::from_raw_parts_mut(mapping.ptr() as *mut u8, mapping.length()) };
+        write_frame_to_shm(buf, &data, captured, region)
+    })();
+    let _ = dmabuf.sync_plane(0, DmabufSyncFlags::END | DmabufSyncFlags::WRITE);
+    result
 }
 
 /// Map a `wlr` region (output-logical coordinates) into the captured
@@ -399,7 +491,7 @@ struct WlrFrame {
     /// attached and the frame is pending resolution.
     used: bool,
     buffer: Option<WlBuffer>,
-    buffer_data: Option<BufferData>,
+    buffer_data: Option<CaptureBuffer>,
 }
 
 /// One `ext` session (output source), from `create_session` until it
@@ -424,7 +516,7 @@ struct ExtFrame {
     frame: Weak<ExtImageCopyCaptureFrameV1>,
     overlay_cursor: bool,
     buffer: Option<WlBuffer>,
-    buffer_data: Option<BufferData>,
+    buffer_data: Option<CaptureBuffer>,
     /// Client-reported damage (recorded; the capture always covers
     /// the whole output — the protocol lets the compositor ignore it).
     damage: Vec<Rectangle<i32, Buffer>>,
@@ -469,6 +561,9 @@ pub struct ScreencopyState {
     ext_sessions: Vec<ExtSession>,
     ext_frames: Vec<ExtFrame>,
     cursor_sessions: Vec<CursorSession>,
+    /// DRM device (dev_t) for ext `dmabuf_device`, set by the
+    /// standalone backend's dmabuf-feedback rebuild.
+    pub dmabuf_device: Option<u64>,
 }
 
 impl ScreencopyState {
@@ -494,6 +589,7 @@ impl ScreencopyState {
             ext_sessions: Vec::new(),
             ext_frames: Vec::new(),
             cursor_sessions: Vec::new(),
+            dmabuf_device: None,
         }
     }
 
@@ -507,9 +603,24 @@ impl ScreencopyState {
     /// output's physical size, or the cursor image's size for a
     /// cursor session), the one shm format, and `done`. No
     /// `dmabuf_format` / `dmabuf_device` is sent (shm only, C1).
-    fn send_ext_constraints(session: &ExtImageCopyCaptureSessionV1, width: u32, height: u32) {
+    fn send_ext_constraints(
+        session: &ExtImageCopyCaptureSessionV1,
+        width: u32,
+        height: u32,
+        dmabuf_device: Option<u64>,
+    ) {
         session.buffer_size(width, height);
         session.shm_format(SCREENSHOT_FORMAT);
+        if let Some(device) = dmabuf_device {
+            session.dmabuf_device(device.to_ne_bytes().to_vec());
+        }
+        // ARGB8888 + XRGB8888, linear/implicit modifiers only.
+        for fourcc in [0x34325241u32, 0x34325258] {
+            let mut modifiers = Vec::new();
+            modifiers.extend_from_slice(&0u64.to_ne_bytes());
+            modifiers.extend_from_slice(&u64::MAX.to_ne_bytes());
+            session.dmabuf_format(fourcc, modifiers);
+        }
         session.done();
     }
 
@@ -758,7 +869,12 @@ impl ScreencopyState {
                         .find(|entry| entry.id == capture_id)
                         .and_then(|entry| entry.session.upgrade().ok())
                     {
-                        Self::send_ext_constraints(&capture, cursor_size.0, cursor_size.1);
+                        Self::send_ext_constraints(
+                            &capture,
+                            cursor_size.0,
+                            cursor_size.1,
+                            sc.dmabuf_device,
+                        );
                     }
                 }
             }
@@ -851,6 +967,8 @@ impl ScreencopyState {
             buffer_data: None,
         });
         resource.buffer(SCREENSHOT_FORMAT, frame_w, frame_h, frame_w * 4);
+        resource.linux_dmabuf(0x34325241, frame_w, frame_h);
+        resource.linux_dmabuf(0x34325258, frame_w, frame_h);
         resource.buffer_done();
         marker!("SCREENCOPY WLR FRAME id={id} size={frame_w}x{frame_h} region={region:?}");
     }
@@ -894,7 +1012,7 @@ impl ScreencopyState {
                 (width, height)
             }
         };
-        let validated = validate_shm_buffer(&buffer, size.0, size.1);
+        let validated = validate_capture_buffer(&buffer, size.0, size.1);
         let sc = &mut state.screencopy_state;
         let Some(frame) = sc.wlr_frames.iter_mut().find(|frame| frame.id == id) else {
             return;
@@ -978,7 +1096,12 @@ impl ScreencopyState {
             "ext_image_copy_capture_session_v1",
         );
         state.remote_set_kill_target(client, crate::remote::KillTarget::Capture(resource.clone()));
-        Self::send_ext_constraints(&resource, width, height);
+        Self::send_ext_constraints(
+            &resource,
+            width,
+            height,
+            state.screencopy_state.dmabuf_device,
+        );
         marker!("SCREENCOPY EXT SESSION id={id} size={width}x{height}");
     }
 
@@ -1060,7 +1183,7 @@ impl ScreencopyState {
                 }
             }
         };
-        let validated = validate_shm_buffer(&buffer, size.0, size.1);
+        let validated = validate_capture_buffer(&buffer, size.0, size.1);
         let sc = &mut state.screencopy_state;
         let Some(frame) = sc.ext_frames.iter_mut().find(|frame| frame.id == id) else {
             return;
@@ -1537,7 +1660,12 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64, GenesisState> for Screenc
                     client,
                     crate::remote::KillTarget::Capture(capture.clone()),
                 );
-                Self::send_ext_constraints(&capture, width, height);
+                Self::send_ext_constraints(
+                    &capture,
+                    width,
+                    height,
+                    state.screencopy_state.dmabuf_device,
+                );
                 if let Some(cursor_session) = state
                     .screencopy_state
                     .cursor_sessions
@@ -1665,6 +1793,23 @@ impl Dispatch<ExtImageCaptureSourceV1, Output, GenesisState> for ScreencopyState
     }
 }
 
+fn write_capture_buffer(
+    buffer: &WlBuffer,
+    kind: Option<CaptureBuffer>,
+    captured: &CapturedFrame,
+    region: Option<Rectangle<i32, Buffer>>,
+) -> Result<(), String> {
+    match kind {
+        Some(CaptureBuffer::Dmabuf) => write_frame_to_dmabuf(buffer, captured, region),
+        _ => with_buffer_contents_mut(buffer, |ptr, len, data| {
+            // SAFETY: valid for `len` bytes during the closure.
+            let buf = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+            write_frame_to_shm(buf, &data, captured, region)
+        })
+        .map_err(|err| format!("shm access {err:?}"))?,
+    }
+}
+
 /// Resolve one `wlr` frame from a captured frame: crop the region
 /// (if any), write the pixels into the client's shm buffer, and send
 /// `ready` (with the current time). On any failure, send `failed`.
@@ -1699,15 +1844,9 @@ fn resolve_wlr_frame(frame: &WlrFrame, captured: &CapturedFrame, output: &Output
         }
         None => None,
     };
-    let written = with_buffer_contents_mut(buffer, |ptr, len, data| {
-        // SAFETY: the pointer is valid for `len` bytes for the
-        // duration of the closure (the `with_buffer_contents_mut`
-        // contract).
-        let buf = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-        write_frame_to_shm(buf, &data, captured, region)
-    });
+    let written = write_capture_buffer(buffer, frame.buffer_data, captured, region);
     match written {
-        Ok(Ok(())) => {
+        Ok(()) => {
             let (hi, lo, nsec) = now_timespec();
             resource.ready(hi, lo, nsec);
             marker!(
@@ -1717,12 +1856,8 @@ fn resolve_wlr_frame(frame: &WlrFrame, captured: &CapturedFrame, output: &Output
                 captured.height
             );
         }
-        Ok(Err(err)) => {
-            marker!("SCREENCOPY FAILED reason={err}");
-            resource.failed();
-        }
         Err(err) => {
-            marker!("SCREENCOPY FAILED reason=shm access {err:?}");
+            marker!("SCREENCOPY FAILED reason={err}");
             resource.failed();
         }
     }
@@ -1745,13 +1880,9 @@ fn resolve_ext_frame(
     let Some(buffer) = frame.buffer.as_ref() else {
         return;
     };
-    let written = with_buffer_contents_mut(buffer, |ptr, len, data| {
-        // SAFETY: as in `resolve_wlr_frame`.
-        let buf = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-        write_frame_to_shm(buf, &data, captured, region)
-    });
+    let written = write_capture_buffer(buffer, frame.buffer_data, captured, region);
     match written {
-        Ok(Ok(())) => {
+        Ok(()) => {
             let (width, height) = match region {
                 Some(rect) => (rect.size.w as u32, rect.size.h as u32),
                 None => (captured.width, captured.height),
@@ -1763,12 +1894,8 @@ fn resolve_ext_frame(
             resource.ready();
             marker!("SCREENCOPY EXT READY id={} size={width}x{height}", frame.id);
         }
-        Ok(Err(err)) => {
-            marker!("SCREENCOPY FAILED reason={err}");
-            resource.failed(ext_image_copy_capture_frame_v1::FailureReason::Unknown);
-        }
         Err(err) => {
-            marker!("SCREENCOPY FAILED reason=shm access {err:?}");
+            marker!("SCREENCOPY FAILED reason={err}");
             resource.failed(ext_image_copy_capture_frame_v1::FailureReason::Unknown);
         }
     }

@@ -322,7 +322,17 @@ static void wlr_frame_damage(void *data, struct zwlr_screencopy_frame_v1 *frame,
     (void)height;
 }
 
+static void wlr_frame_linux_dmabuf(void *data, struct zwlr_screencopy_frame_v1 *frame,
+                                   uint32_t format, uint32_t width, uint32_t height) {
+    (void)data;
+    (void)frame;
+    (void)format;
+    (void)width;
+    (void)height;
+}
+
 static const struct zwlr_screencopy_frame_v1_listener wlr_frame_listener = {
+    .linux_dmabuf = wlr_frame_linux_dmabuf,
     .buffer = wlr_frame_buffer,
     .buffer_done = wlr_frame_buffer_done,
     .flags = wlr_frame_flags,

@@ -399,6 +399,7 @@ fn rebuild_dmabuf_feedback(
         .device_fd
         .dev_id()
         .map_err(|err| format!("cannot read DRM device id: {err}"))?;
+    state.screencopy_state.dmabuf_device = Some(main_device);
     let Some(primary_renderer) = state.drm_renderer.as_ref() else {
         return Err("no primary DRM renderer".to_string());
     };
@@ -699,10 +700,11 @@ impl DrmBackend {
     /// hotplug event. `(0, 0)` when there is no primary output —
     /// it matches no real mode, so a join with it falls back to the
     /// connector's native mode.
-    fn mirror_mode_size(&self) -> (u16, u16) {
+    fn mirror_mode_size(&self, primary_name: &str) -> (u16, u16) {
         self.devices
-            .first()
-            .and_then(|device| device.outputs.first())
+            .iter()
+            .flat_map(|device| device.outputs.iter())
+            .find(|output| output.output.name() == primary_name)
             .map(|output| output.mode.size())
             .unwrap_or((0, 0))
     }
@@ -2008,6 +2010,18 @@ fn collect_drm_elements(
             elements.push(DrmRenderElements::Memory(backdrop));
         }
     }
+    // Generic backdrop-blur regions (bridge `backdrop-blur`).
+    {
+        let scale = state.output_scale_for(output);
+        for blur in crate::blur::region_blur_elements::<
+            PixmanRenderer,
+            pixman::Image<'static, 'static>,
+            DrmRenderElements<PixmanRenderer>,
+        >(state, renderer, output, scale)
+        {
+            elements.insert(0, DrmRenderElements::Memory(blur));
+        }
+    }
     // C18: Pixman rounding — swap roundable Wrapped roots for
     // rounded memory elements (fail-soft to square per window).
     // The swap is the same shape as the GLES path's
@@ -2109,6 +2123,17 @@ fn collect_drm_elements_gles(
         >(state, renderer, output, scale)
         {
             elements.push(DrmGlesRenderElements::Memory(backdrop));
+        }
+    }
+    // Generic backdrop-blur regions (bridge `backdrop-blur`).
+    {
+        let scale = state.output_scale_for(output);
+        for blur in
+            crate::blur::region_blur_elements::<GlesRenderer, GlesTexture, DrmGlesRenderElements>(
+                state, renderer, output, scale,
+            )
+        {
+            elements.insert(0, DrmGlesRenderElements::Memory(blur));
         }
     }
     if let Some(program) = rounded_program {
@@ -2765,6 +2790,13 @@ impl DrmDeviceState {
         // mode, reported modes) in the state, so the bridge
         // `display-output` / `display-status` ops can read it
         // without the DRM devices.
+        // EDID identity before the head is advertised, so
+        // make/model/serial ride the first head description.
+        let color_caps = query_connector_color_caps(&self.device, pick.connector);
+        let (make, model, serial) = match &color_caps.edid {
+            Some(edid) => (Some(edid.make()), Some(edid.model()), edid.serial_text()),
+            None => (None, None, None),
+        };
         let modes: Vec<ModeInfo> = pick.modes.iter().map(mode_info).collect();
         state.output_display.insert(
             name.to_string(),
@@ -2772,6 +2804,9 @@ impl DrmDeviceState {
                 connector: conn_name.clone(),
                 mode: mode_info(&pick.mode),
                 modes: dedup_modes(&modes),
+                make,
+                model,
+                serial,
             },
         );
         // Phase C2: advertise the head to every bound output
@@ -2779,13 +2814,9 @@ impl DrmDeviceState {
         // the mode list (above) both exist, so the head's modes
         // are the full reported list.
         crate::output_management::OutputManagementState::head_added(state, dh, name);
-        // C17: query the connector's color capabilities (Colorspace
-        // enum, HDR metadata handle, max-bpc range, EDID) and derive
-        // the output's color state from its EDID — an HDR-capable
-        // display starts HDR-signalled, an SDR one starts SDR (see
-        // `OutputColorState::from_edid`). The connector state is
-        // applied now, before the first modeset.
-        let color_caps = query_connector_color_caps(&self.device, pick.connector);
+        // C17: derive the output's color state from its EDID
+        // (queried above for identity) — an HDR-capable display
+        // starts HDR-signalled, an SDR one starts SDR.
         if let Some(edid) = &color_caps.edid {
             let output_state = OutputColorState::from_edid(edid);
             // The output starts SDR; HDR is signalled later, once HDR
@@ -2892,6 +2923,8 @@ fn location_for_pick(
     match side {
         crate::display::DisplaySide::Right => Point::from((union.loc.x + union.size.w, 0)),
         crate::display::DisplaySide::Left => Point::from((union.loc.x - secondary.w, 0)),
+        crate::display::DisplaySide::Below => Point::from((0, union.loc.y + union.size.h)),
+        crate::display::DisplaySide::Above => Point::from((0, union.loc.y - secondary.h)),
     }
 }
 
@@ -3383,10 +3416,12 @@ type MovedOutput = (Rectangle<i32, Logical>, Rectangle<i32, Logical>, Output);
 /// `reprobe_device`).
 fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
     let new_mode = state.display_mode;
+    let primary_name = state.output.name();
     let primary_mode_size = drm
         .devices
-        .first()
-        .and_then(|device| device.outputs.first())
+        .iter()
+        .flat_map(|device| device.outputs.iter())
+        .find(|output| output.output.name() == primary_name)
         .map(|output| output.mode.size())
         .unwrap_or((0, 0));
     // Phase C2: whether any output's effective state diverged from
@@ -3442,8 +3477,8 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
     // one that is already unmapped, needs no call.
     let mut dpms_actions: Vec<(usize, connector::Handle, bool)> = Vec::new();
     for (dev_idx, device) in drm.devices.iter().enumerate() {
-        for (out_idx, output) in device.outputs.iter().enumerate() {
-            if dev_idx == 0 && out_idx == 0 {
+        for output in device.outputs.iter() {
+            if output.output.name() == primary_name {
                 continue;
             }
             let enabled = state.output_enabled(&output.output);
@@ -3463,9 +3498,9 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
         }
     }
 
-    for (dev_idx, device) in drm.devices.iter_mut().enumerate() {
-        for (out_idx, output) in device.outputs.iter_mut().enumerate() {
-            if dev_idx == 0 && out_idx == 0 {
+    for device in drm.devices.iter_mut() {
+        for output in device.outputs.iter_mut() {
+            if output.output.name() == primary_name {
                 continue;
             }
             let wl = output.output.clone();
@@ -3574,6 +3609,8 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
                     match side {
                         DisplaySide::Right => Point::from((union.loc.x + union.size.w, 0)),
                         DisplaySide::Left => Point::from((union.loc.x - logical.w, 0)),
+                        DisplaySide::Below => Point::from((0, union.loc.y + union.size.h)),
+                        DisplaySide::Above => Point::from((0, union.loc.y - logical.h)),
                     }
                 }
                 None => Point::from((0, 0)),
@@ -3930,6 +3967,32 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
             let primary_name = state.output.name();
             let primary_color_caps =
                 query_connector_color_caps(&device_state.device, primary_connector);
+            {
+                let (make, model, serial) = match &primary_color_caps.edid {
+                    Some(edid) => (Some(edid.make()), Some(edid.model()), edid.serial_text()),
+                    None => (None, None, None),
+                };
+                state
+                    .output_display
+                    .entry(primary_name.clone())
+                    .or_insert_with(|| OutputDisplay {
+                        connector: connector_name(&device_state.device, primary_connector),
+                        mode: mode_info(&primary_mode),
+                        modes: dedup_modes(
+                            &primary_modes.iter().map(mode_info).collect::<Vec<_>>(),
+                        ),
+                        make: make.clone(),
+                        model: model.clone(),
+                        serial: serial.clone(),
+                    });
+                if let Some(entry) = state.output_display.get_mut(&primary_name) {
+                    if entry.make.is_none() {
+                        entry.make = make;
+                        entry.model = model;
+                        entry.serial = serial;
+                    }
+                }
+            }
             if let Some(edid) = &primary_color_caps.edid {
                 let output_state = OutputColorState::from_edid(edid);
                 // The output starts SDR; HDR is signalled later, once
@@ -4093,7 +4156,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                 let dh = data.display.handle();
                 // Computed before the mutable borrows below: the
                 // mirror size is a value, copied out here.
-                let mirror_size = data.drm.mirror_mode_size();
+                let mirror_size = data.drm.mirror_mode_size(&data.state.output.name());
                 let devices_before = data.drm.devices.len();
                 claim_new_device(
                     &mut data.drm.session,
@@ -4133,7 +4196,7 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     .and_then(|device| device.outputs.first())
                     .map(|output| output.connector);
                 // Computed before the mutable device borrow below.
-                let mirror_size = data.drm.mirror_mode_size();
+                let mirror_size = data.drm.mirror_mode_size(&data.state.output.name());
                 let Some(device_state) = data.drm.device_mut(device_id) else {
                     // Never claimed: the device was skipped at
                     // startup (or on `Added`) for having no
