@@ -15,9 +15,11 @@
 //! the pre-suspend work (lock request, DPMS off, DRM pause) happens
 //! before it and the post-resume work (DRM activate, DPMS on,
 //! `resumed` event) after it returns. No D-Bus, no new dependency,
-//! no spawned process — logind integration is the follow-up, and the
-//! executor is one function (`execute_suspend`), so the swap is
-//! local.
+//! no spawned process. logind integration for suspends Genesis
+//! does not initiate (`PrepareForSleep`, session Lock/Unlock,
+//! delay inhibitors) lives in `logind.rs`; the executor here is
+//! still one function (`execute_suspend`), so routing our own
+//! suspend through logind later remains a local swap.
 //!
 //! Structure, deliberately split for testability (no unit test in
 //! this tree constructs a full `GenesisState`):
@@ -176,6 +178,12 @@ pub struct PowerState {
     /// Test-only external-display override, set by `lid-simulate`
     /// (see the bridge op); `None` in production.
     pub simulated_external: Option<bool>,
+    /// A resume happened and the outputs have not been re-modeset
+    /// yet: panel state after a real resume is not trusted, so the
+    /// DRM backend re-applies every output's current mode
+    /// (`use_mode` + `reset_state`) on its next round and clears
+    /// this. Nested mode just clears it (no modeset exists there).
+    pub resume_modeset_pending: bool,
 }
 
 impl Default for PowerState {
@@ -189,6 +197,7 @@ impl Default for PowerState {
             internal_panel_off: false,
             dpms_dirty: false,
             simulated_external: None,
+            resume_modeset_pending: false,
         }
     }
 }
@@ -324,6 +333,12 @@ pub struct PowerStateJson {
     pub dpms_on: bool,
     pub has_external: bool,
     pub internal_panel_off: bool,
+    /// logind transport connected (see `logind.rs`).
+    pub logind_connected: bool,
+    /// A logind sleep delay inhibitor is currently held.
+    pub logind_inhibitor_held: bool,
+    /// A resume re-modeset is armed and not yet applied.
+    pub resume_modeset_pending: bool,
 }
 
 /// Build the `power-state` reply body from the state.
@@ -337,6 +352,9 @@ pub fn power_json(state: &GenesisState) -> PowerStateJson {
         dpms_on: !state.dpms_off,
         has_external: state.has_external_output(),
         internal_panel_off: state.power.internal_panel_off,
+        logind_connected: state.logind.connected,
+        logind_inhibitor_held: state.logind.inhibitor_held,
+        resume_modeset_pending: state.power.resume_modeset_pending,
     }
 }
 
@@ -526,6 +544,9 @@ impl GenesisState {
     /// re-requests a lock when still unlocked.
     pub fn finish_resume(&mut self) {
         self.power.finish_resume();
+        // Panel state after a real resume is not trusted: arm the
+        // re-modeset the DRM backend applies next round.
+        self.power.resume_modeset_pending = true;
         self.dpms_off = false;
         self.wants_dpms = Some(true);
         // C18: a resume is a system wake — every output powers on.

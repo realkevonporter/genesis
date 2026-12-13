@@ -592,11 +592,11 @@ impl BridgeResponse {
         }
     }
 
-    fn lock_status_ok(locked: bool) -> Self {
+    fn lock_status_ok(op: &str, locked: bool) -> Self {
         Self {
             v: BRIDGE_PROTOCOL_VERSION,
             ok: true,
-            op: "lock-status".to_string(),
+            op: op.to_string(),
             session: None,
             error: None,
             width: None,
@@ -1654,7 +1654,27 @@ fn handle_bridge_request(
     }
     match request.op.as_str() {
         "ping" => Some(BridgeResponse::ok("ping", None)),
-        "lock-status" => Some(BridgeResponse::lock_status_ok(state.is_locked())),
+        "lock-status" => Some(BridgeResponse::lock_status_ok(
+            "lock-status",
+            state.is_locked(),
+        )),
+        // Lock-state subscription (see `session_lock.rs`): the
+        // reply carries the current state, a `reason: "snapshot"`
+        // event follows on the unsolicited stream, and every later
+        // `locked` / `unlocked` event arrives unsolicited — the
+        // Shell subscribes once instead of polling `lock-status`.
+        // (The snapshot is opt-in, not sent at accept: bridge
+        // clients that read one reply line must not meet an
+        // unsolicited event first.)
+        "lock-subscribe" => {
+            state
+                .pending_bridge_events
+                .push(state.lock_state_snapshot_event());
+            Some(BridgeResponse::lock_status_ok(
+                "lock-subscribe",
+                state.is_locked(),
+            ))
+        }
         // OSK summon (Phase C12, see `input_method.rs`):
         // `{"v": 1, "op": "osk-show"}` records the summon, `osk-hide`
         // clears it, `osk-state` reports it. The compositor never
@@ -2845,6 +2865,33 @@ fn handle_bridge_request(
             state.power.simulated_external = None;
             Some(BridgeResponse::power_ok(
                 "lid-simulate",
+                crate::power::power_json(state),
+            ))
+        }
+        // logind (see `logind.rs`): `logind-simulate`
+        // (`"reason": "prepare-sleep" | "resumed" | "session-lock"
+        // | "session-unlock"`) injects a logind signal through the
+        // same handlers the transport drives — test only, gated on
+        // `SEVYN_TEST_LOGIND=1`, so the check can prove the
+        // lock-before-sleep / resume / unlock-request wiring
+        // without a system bus.
+        "logind-simulate" => {
+            if std::env::var(crate::logind::LOGIND_SIMULATE_ENV).as_deref() != Ok("1") {
+                return Some(BridgeResponse::err(
+                    "logind-simulate",
+                    "logind-simulate unavailable (SEVYN_TEST_LOGIND=1 not set)",
+                ));
+            }
+            let Some(event) = request
+                .reason
+                .as_deref()
+                .and_then(crate::logind::LogindEvent::parse)
+            else {
+                return Some(BridgeResponse::err("logind-simulate", "malformed request"));
+            };
+            state.on_logind_event(event);
+            Some(BridgeResponse::power_ok(
+                "logind-simulate",
                 crate::power::power_json(state),
             ))
         }

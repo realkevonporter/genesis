@@ -13,9 +13,10 @@
 //! adoption is compositor-internal scene placement, owned by the
 //! adoption track, and no manager request can place a surface.
 //!
-//! What the manager offers (protocol version 2, per the plan — the
-//! upstream XML declares version 3, but v3 only adds the `parent`
-//! event, which Genesis does not send):
+//! What the manager offers (protocol version 3 — v3 adds the
+//! `parent` event, sent to v3 handles whenever a toplevel's
+//! `xdg_toplevel.set_parent` parent changes, including to null
+//! when the parent closes or is unset):
 //!
 //! * On bind, a `toplevel` event for every currently open toplevel,
 //!   each followed by its `title`, `app_id`, `output_enter` (the one
@@ -113,11 +114,16 @@ use crate::{
     server::{maximized_content_size, surface_location_for_frame_origin, GenesisState},
 };
 
-/// The advertised `zwlr_foreign_toplevel_manager_v1` version: 2, per
-/// the plan ("protocol version 2 in wlroots"). The upstream XML
-/// declares version 3, but v3 only adds the `parent` event, which
-/// Genesis never sends, so advertising 2 is the honest version.
-pub const MANAGER_VERSION: u32 = 2;
+/// The advertised `zwlr_foreign_toplevel_manager_v1` version: 3.
+/// v3 adds the `parent` event; Genesis sends it (see
+/// `sync_foreign_toplevels`), to v3 handles only — a client that
+/// bound v2 never sees an event its version does not define.
+pub const MANAGER_VERSION: u32 = 3;
+
+/// Whether a handle may receive the v3 `parent` event.
+fn parent_event_allowed(handle_version: u32) -> bool {
+    handle_version >= 3
+}
 
 /// Global data for the manager global. There is no filter: every
 /// client may bind the manager (the Shell is the intended client, and
@@ -388,6 +394,13 @@ struct ManagedToplevel {
     /// remapped stays always-on-top. The Shell reads it through the
     /// bridge `window-status` op.
     always_on_top: bool,
+    /// The surface id of this toplevel's `set_parent` parent, as
+    /// last reported to manager clients (`None` = no parent, or a
+    /// parent Genesis has no toplevel record for). The sync
+    /// resolves the live parent each round and sends the v3
+    /// `parent` event when this changes — including when the
+    /// parent closes, which resolves to `None` again.
+    parent_id: Option<u64>,
 }
 
 /// The manager global's state, owned by [`GenesisState`].
@@ -865,6 +878,72 @@ impl GenesisState {
         }
     }
 
+    /// The surface id of a toplevel's `set_parent` parent, resolved
+    /// through the registry. `None` when the toplevel has no
+    /// parent, is its own parent (a client error Genesis reports
+    /// as no parent rather than a self-loop), or the parent is not
+    /// a live toplevel Genesis knows (closed, or never registered).
+    fn parent_surface_id(&self, surface_id: u64) -> Option<u64> {
+        let parent_surface = self.registry.get(surface_id)?.toplevel.parent()?;
+        let parent_id = self
+            .registry
+            .records()
+            .iter()
+            .find(|record| record.wl_surface() == &parent_surface)
+            .map(|record| record.id)?;
+        (parent_id != surface_id).then_some(parent_id)
+    }
+
+    /// The parent toplevel's handle *for the same manager client*
+    /// as `child_handle`: the `parent` event names a handle
+    /// resource, and a handle belonging to another client would be
+    /// a protocol error on the wire. `None` when the parent has no
+    /// handle for this client yet (announced later — the sync
+    /// re-sends `parent` once it does, because the resolved parent
+    /// id is already recorded and the handle appearing is not a
+    /// parent change... so announce order matters: parents are
+    /// announced before children in `manager_bind`'s registry
+    /// order in practice, and a child announced first gets its
+    /// parent event from the next sync's handle check below).
+    fn parent_handle_for(
+        &self,
+        child_handle: &ZwlrForeignToplevelHandleV1,
+        parent_id: u64,
+    ) -> Option<ZwlrForeignToplevelHandleV1> {
+        let client_id = child_handle.client()?.id();
+        self.manager_handles(parent_id)
+            .into_iter()
+            .find(|handle| handle.client().map(|client| client.id()) == Some(client_id.clone()))
+    }
+
+    /// Send the v3 `parent` event for one toplevel to every v3
+    /// manager handle holding it, resolving the parent handle per
+    /// client. Returns true when at least one handle was sent the
+    /// event with a resolvable parent (or a null parent, which
+    /// always resolves).
+    fn send_parent_event(&self, surface_id: u64, parent_id: Option<u64>) -> bool {
+        let mut delivered = parent_id.is_none();
+        for handle in self.manager_handles(surface_id) {
+            if !parent_event_allowed(handle.version()) {
+                continue;
+            }
+            match parent_id {
+                Some(parent_id) => match self.parent_handle_for(&handle, parent_id) {
+                    Some(parent_handle) => {
+                        handle.parent(Some(&parent_handle));
+                        delivered = true;
+                    }
+                    // The parent exists but this client has no
+                    // handle for it yet: sending null would lie.
+                    // Skip; the sync retries next round.
+                    None => continue,
+                },
+                None => handle.parent(None),
+            }
+        }
+        delivered
+    }
+
     /// A client bound the manager global: register it, then send it
     /// a `toplevel` event (with title / app_id / output_enter /
     /// state / done) for every currently open toplevel.
@@ -993,6 +1072,7 @@ impl GenesisState {
                 workspace_location,
                 urgent: false,
                 always_on_top,
+                parent_id: None,
             });
         let mut announced_state = state_bytes.to_vec();
         if let Some(retained) = retained {
@@ -1159,10 +1239,25 @@ impl GenesisState {
             handle.output_enter(&output);
         }
         handle.state(state_bytes.to_vec());
-        handle.done();
         if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
             entry.handles.push(handle.downgrade());
         }
+        // v3: the parent, when there is one, rides the announcement
+        // (before `done`, like title/app_id/state). A parent this
+        // client has no handle for yet is left to the sync, which
+        // retries until it can be named — `parent_id` on the entry
+        // is only recorded once delivered (see the sync).
+        if parent_event_allowed(handle.version()) {
+            if let Some(parent_id) = self.parent_surface_id(surface_id) {
+                if let Some(parent_handle) = self.parent_handle_for(&handle, parent_id) {
+                    handle.parent(Some(&parent_handle));
+                    if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
+                        entry.parent_id = Some(parent_id);
+                    }
+                }
+            }
+        }
+        handle.done();
     }
 
     /// The toplevel is gone: send `closed` to every manager client
@@ -1245,8 +1340,12 @@ impl GenesisState {
             if created {
                 continue;
             }
-            // The entry exists: send whatever changed.
-            let (title_changed, app_id_changed, state_changed) = {
+            // The entry exists: send whatever changed. The parent
+            // is resolved live each round: `set_parent`, unset, and
+            // a parent closing (resolves to None) all surface here
+            // as a change against the last reported parent.
+            let parent_id = self.parent_surface_id(*id);
+            let (title_changed, app_id_changed, state_changed, parent_changed) = {
                 let Some(entry) = self.foreign_toplevel_manager_state.entry(*id) else {
                     continue;
                 };
@@ -1254,9 +1353,10 @@ impl GenesisState {
                     entry.title != *title,
                     entry.app_id != *app_id,
                     entry.state != *state_bytes,
+                    entry.parent_id != parent_id,
                 )
             };
-            if !title_changed && !app_id_changed && !state_changed {
+            if !title_changed && !app_id_changed && !state_changed && !parent_changed {
                 continue;
             }
             let handles = self.manager_handles(*id);
@@ -1280,6 +1380,36 @@ impl GenesisState {
                     handle.state(state_bytes.clone());
                 }
                 handle.done();
+            }
+            if parent_changed {
+                // Record the new parent only once it was actually
+                // delivered to a v3 handle (or is null): a parent
+                // whose handle does not exist for a client yet is
+                // retried next round instead of being forgotten.
+                // With no v3 handles at all there is nobody to
+                // deliver to, and recording it is correct — a v3
+                // manager binding later gets the parent in its
+                // announcement.
+                let has_v3_handle = handles
+                    .iter()
+                    .any(|handle| parent_event_allowed(handle.version()));
+                let delivered = self.send_parent_event(*id, parent_id);
+                if delivered || !has_v3_handle {
+                    if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(*id) {
+                        entry.parent_id = parent_id;
+                    }
+                    for handle in &handles {
+                        if parent_event_allowed(handle.version()) {
+                            handle.done();
+                        }
+                    }
+                    marker!(
+                        "MANAGER PARENT id={id} parent={}",
+                        parent_id
+                            .map(|parent| parent.to_string())
+                            .unwrap_or_else(|| "(none)".to_string())
+                    );
+                }
             }
             if let Some(list_handle) = list_handle {
                 if title_changed {
@@ -1877,6 +2007,17 @@ mod tests {
     /// The `state` event array is one little-endian u32 per flag, in
     /// the XML enum's order (maximized 0, minimized 1, activated 2,
     /// fullscreen 3).
+    /// v3 is advertised and the `parent` event is gated on the
+    /// handle's bound version: a v2 client must never receive an
+    /// event its version does not define.
+    #[test]
+    fn parent_event_is_v3_only() {
+        assert_eq!(MANAGER_VERSION, 3);
+        assert!(!parent_event_allowed(1));
+        assert!(!parent_event_allowed(2));
+        assert!(parent_event_allowed(3));
+    }
+
     #[test]
     fn state_array_encodes_xml_values() {
         let flags = vec![
@@ -1931,6 +2072,7 @@ mod tests {
                 workspace_location: None,
                 urgent: false,
                 always_on_top: false,
+                parent_id: None,
             }
         }
         // Plain windowed: nothing to restore.

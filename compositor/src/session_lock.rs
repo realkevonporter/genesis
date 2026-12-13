@@ -11,8 +11,12 @@
 //! * the locked render list (only lock surfaces render while locked),
 //! * locked input routing (all input to the lock surface; toplevel
 //!   activation refused while locked),
-//! * the `SEVYN LOCK` / `SEVYN UNLOCK` markers and the bridge
-//!   `lock-status` op (see `runtime_bridge.rs`).
+//! * the `SEVYN LOCK` / `SEVYN UNLOCK` markers, the bridge
+//!   `lock-status` op, and the unsolicited `locked` / `unlocked`
+//!   bridge events the Shell subscribes to (see `runtime_bridge.rs`:
+//!   every bridge connection receives them, and the
+//!   `lock-subscribe` op returns the current state plus a snapshot
+//!   event, so a subscriber never has to poll `lock-status`).
 //!
 //! ## Protocol shape (verified against Smithay 0.7.0, not assumed)
 //!
@@ -117,6 +121,64 @@ pub fn lock_requested_event() -> String {
     .to_string()
 }
 
+/// Why a lock-state bridge event fired. The Shell keys its lock UI
+/// off `locked`; `reason` distinguishes a normal unlock from the
+/// supervisor recovery and from the fail-closed dead-client state,
+/// where the session is still locked but no lock surface exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockStateReason {
+    /// A lock client engaged the lock (`manager.lock`).
+    Locked,
+    /// The lock client unlocked (`unlock_and_destroy`).
+    Unlocked,
+    /// The supervisor recovered a dead lock client (A3).
+    SupervisorUnlock,
+    /// The lock client died while locked; still locked, no surface.
+    LockClientDied,
+    /// Current-state snapshot sent to a new bridge connection.
+    Snapshot,
+}
+
+impl LockStateReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            LockStateReason::Locked => "locked",
+            LockStateReason::Unlocked => "unlocked",
+            LockStateReason::SupervisorUnlock => "supervisor-unlock",
+            LockStateReason::LockClientDied => "lock-client-died",
+            LockStateReason::Snapshot => "snapshot",
+        }
+    }
+}
+
+/// Bridge event: the session lock state changed (or, with
+/// `reason: "snapshot"`, the current state for a new subscriber).
+/// `event` is `"locked"` / `"unlocked"` so a subscriber can match
+/// either the event name or the `locked` boolean; both always agree.
+pub fn lock_state_changed_event(locked: bool, reason: LockStateReason) -> String {
+    serde_json::json!({
+        "v": 1,
+        "event": if locked { "locked" } else { "unlocked" },
+        "locked": locked,
+        "reason": reason.name(),
+    })
+    .to_string()
+}
+
+/// Bridge event: something outside the lock client asked for an
+/// unlock (logind `Session.Unlock`, see `logind.rs`). This is a
+/// *request* to the Shell's lock client, never an unlock by itself:
+/// Genesis cannot release an `ext-session-lock-v1` lock, and the
+/// lock client still decides (its own auth policy applies).
+pub fn unlock_requested_event(source: &str) -> String {
+    serde_json::json!({
+        "v": 1,
+        "event": "unlock-requested",
+        "source": source,
+    })
+    .to_string()
+}
+
 /// The lock surface's identity string, where a name is needed (see the
 /// module docs — the session-lock surface itself has no layer
 /// namespace, so this is a label, not a protocol field).
@@ -165,6 +227,23 @@ impl GenesisState {
         self.pending_bridge_events.push(lock_requested_event());
     }
 
+    /// Queue a `locked` / `unlocked` bridge event for every bridge
+    /// subscriber, and record the logind locked-hint to publish
+    /// (see `logind.rs` — the transport sends `SetLockedHint` on
+    /// its next poll; with no logind the hint is simply dropped).
+    pub fn queue_lock_state_changed_event(&mut self, reason: LockStateReason) {
+        let locked = self.session_lock.locked;
+        self.pending_bridge_events
+            .push(lock_state_changed_event(locked, reason));
+        self.logind.pending_locked_hint = Some(locked);
+    }
+
+    /// The current lock state as a snapshot event, for the
+    /// `lock-subscribe` bridge op (see `runtime_bridge.rs`).
+    pub fn lock_state_snapshot_event(&self) -> String {
+        lock_state_changed_event(self.session_lock.locked, LockStateReason::Snapshot)
+    }
+
     /// The live lock surfaces' `WlSurface`s, for render / frame /
     /// presentation gating (see `render.rs`).
     pub fn lock_surfaces(&self) -> Vec<WlSurface> {
@@ -201,6 +280,11 @@ impl GenesisState {
                 self.session_lock.surfaces.len()
             );
             if self.session_lock.locked && self.session_lock.surfaces.is_empty() {
+                // Fail-closed, and say so on the bridge: subscribers
+                // must learn the lock screen is gone while the
+                // session stays locked (the supervisor recovery is
+                // the only way out from here).
+                self.queue_lock_state_changed_event(LockStateReason::LockClientDied);
                 let serial = self.next_serial();
                 let keyboard = self.keyboard.clone();
                 keyboard.set_focus(self, None, serial);
@@ -252,7 +336,7 @@ impl GenesisState {
     /// `unlock`). The caller is responsible for the gating: the
     /// client path is the protocol's own `unlock`, and the supervisor
     /// path is gated in [`GenesisState::supervisor_unlock`].
-    fn unlock_locked_session(&mut self) {
+    fn unlock_locked_session(&mut self, reason: LockStateReason) {
         // The client asked to unlock before the cleared frame was
         // presented (a ~one-frame race): confirm first, so the pending
         // confirmation is not dropped into a `finished` for a client
@@ -267,6 +351,7 @@ impl GenesisState {
         self.session_lock.blurred_backdrops.clear();
         self.needs_redraw = true;
         marker!("SEVYN UNLOCK");
+        self.queue_lock_state_changed_event(reason);
         // Focus returns to the topmost window, exactly like a focused
         // toplevel going away (see `reconcile_surfaces`).
         let topmost = self.space.elements().next_back().cloned();
@@ -311,7 +396,7 @@ impl GenesisState {
             return Err("lock client alive");
         }
         marker!("SEVYN SUPERVISOR UNLOCK");
-        self.unlock_locked_session();
+        self.unlock_locked_session(LockStateReason::SupervisorUnlock);
         Ok(())
     }
 }
@@ -355,10 +440,11 @@ impl SessionLockHandler for GenesisState {
         self.overview_close();
         self.needs_redraw = true;
         marker!("SEVYN LOCK");
+        self.queue_lock_state_changed_event(LockStateReason::Locked);
     }
 
     fn unlock(&mut self) {
-        self.unlock_locked_session();
+        self.unlock_locked_session(LockStateReason::Unlocked);
     }
 
     fn new_surface(&mut self, surface: LockSurface, _output: WlOutput) {
@@ -377,5 +463,60 @@ impl SessionLockHandler for GenesisState {
             size.h
         );
         self.needs_redraw = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(event: &str) -> serde_json::Value {
+        serde_json::from_str(event).unwrap()
+    }
+
+    #[test]
+    fn locked_event_shape() {
+        let event = parse(&lock_state_changed_event(true, LockStateReason::Locked));
+        assert_eq!(event["v"], 1);
+        assert_eq!(event["event"], "locked");
+        assert_eq!(event["locked"], true);
+        assert_eq!(event["reason"], "locked");
+    }
+
+    #[test]
+    fn unlocked_event_shape() {
+        let event = parse(&lock_state_changed_event(false, LockStateReason::Unlocked));
+        assert_eq!(event["event"], "unlocked");
+        assert_eq!(event["locked"], false);
+        assert_eq!(event["reason"], "unlocked");
+    }
+
+    #[test]
+    fn supervisor_and_dead_client_reasons_are_distinct() {
+        let supervisor = parse(&lock_state_changed_event(
+            false,
+            LockStateReason::SupervisorUnlock,
+        ));
+        assert_eq!(supervisor["event"], "unlocked");
+        assert_eq!(supervisor["reason"], "supervisor-unlock");
+        // The dead-client event must still report locked: the
+        // session did not unlock, only its surface went away.
+        let died = parse(&lock_state_changed_event(
+            true,
+            LockStateReason::LockClientDied,
+        ));
+        assert_eq!(died["event"], "locked");
+        assert_eq!(died["locked"], true);
+        assert_eq!(died["reason"], "lock-client-died");
+        let snapshot = parse(&lock_state_changed_event(false, LockStateReason::Snapshot));
+        assert_eq!(snapshot["reason"], "snapshot");
+    }
+
+    #[test]
+    fn unlock_requested_is_a_request_not_an_unlock() {
+        let event = parse(&unlock_requested_event("logind"));
+        assert_eq!(event["event"], "unlock-requested");
+        assert_eq!(event["source"], "logind");
+        assert!(event.get("locked").is_none());
     }
 }
