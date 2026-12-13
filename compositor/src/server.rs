@@ -1910,6 +1910,15 @@ impl GenesisState {
                 marker!("SURFACE COMMITTED id={id} size={}x{}", size.0, size.1);
                 self.needs_redraw = true;
                 if was_empty {
+                    // Persistent tiling: a window opening into a
+                    // tiling workspace takes its cell at once
+                    // (the grid re-tiles around it, eased). The
+                    // Open animation then stands down for it —
+                    // `start_open_animation` refuses to cancel a
+                    // geometry ease already in flight.
+                    if self.window_is_tiled(id) {
+                        self.retile_current_workspace();
+                    }
                     self.start_open_animation(id);
                 }
             }
@@ -2111,6 +2120,10 @@ impl GenesisState {
                     && !self.manager_is_maximized(id)
                     && !self.manager_is_fullscreen(id)
                     && !self.manager_is_minimized(id)
+                    // Persistent tiling: a managed window's cell
+                    // is its placement — a remembered floating
+                    // location must not pull it out of the grid.
+                    && !self.window_is_tiled(id)
                 {
                     let siblings = self
                         .registry

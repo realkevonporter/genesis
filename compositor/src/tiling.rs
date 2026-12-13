@@ -41,11 +41,13 @@
 //!   clears it without restoring; minimizing keeps it (restore
 //!   returns to the snapped rect); workspace switches keep it (the
 //!   workspace location save/restore is orthogonal).
-//! * Tiling is a one-shot layout op, not a persistent tiled mode: it
-//!   arranges the current workspace's visible windows in a grid
-//!   filling the work area, and new windows do not auto-tile.
+//! * `window-tile` on a floating workspace is the one-shot layout
+//!   op it always was; on a tiling workspace it re-joins every
+//!   floating exception and re-tiles. Persistent mode is the
+//!   per-workspace flag above, not a second layout engine — both
+//!   paths share `layout_current_workspace`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use smithay::{
@@ -63,6 +65,7 @@ use smithay::{
 };
 
 use crate::{
+    animation::AnimationKind,
     frame::rounded_rect_cov,
     marker,
     server::{maximized_content_size, surface_location_for_frame_origin, GenesisState},
@@ -252,11 +255,36 @@ pub struct SnapPreview {
     pub rect: Rectangle<i32, Logical>,
 }
 
+/// The tiling-mode state a `tiling-mode` / `tiling-state` bridge
+/// reply carries: the mode for one workspace plus its windows'
+/// resulting states, in workspace order.
+#[derive(Debug, Clone)]
+pub struct TilingStatus {
+    pub enabled: bool,
+    pub workspace: usize,
+    pub windows: Vec<WindowStatus>,
+}
+
 /// The tiling state, owned by `GenesisState`.
 #[derive(Debug, Default)]
 pub struct TilingState {
     /// Snapped windows, by registry id.
     pub snaps: HashMap<u64, SnapRecord>,
+    /// Floating exceptions: windows in a tiling workspace that
+    /// are NOT managed by the grid (see the module docs).
+    pub floating: HashSet<u64>,
+    /// Each managed window's pre-tile geometry (surface location
+    /// and content size, captured when it joined the grid) — the
+    /// restore point when tiling mode turns off. An explicit
+    /// float drops the entry: a floated window keeps the geometry
+    /// the user gave it, it is not yanked back on toggle-off.
+    pub pre_tile: HashMap<u64, Rectangle<i32, Logical>>,
+    /// The work areas at the last re-tile, by output name — a
+    /// change (output resize, top-bar exclusive zone, display
+    /// arrangement) re-tiles the current tiling workspace from
+    /// `reconcile_tiling`, the one place that runs every loop
+    /// round regardless of which backend moved the output.
+    pub last_work_areas: Vec<(String, Rectangle<i32, Logical>)>,
     /// The live drag preview, if the pointer is in a snap zone.
     pub preview: Option<SnapPreview>,
     /// Rasterized preview buffers, keyed by (width, height, raster
@@ -319,13 +347,19 @@ impl GenesisState {
 
     /// Apply a FRAME rect to a window: configure the content size
     /// (the frame rect minus the insets) and map the surface to the
-    /// frame origin + insets. The client acks and commits the size;
-    /// the location takes effect at once.
-    fn apply_window_rect(&mut self, surface_id: u64, frame_rect: Rectangle<i32, Logical>) {
+    /// frame origin + insets, easing through the geometry
+    /// animation `kind` when animations are on.
+    fn apply_window_rect(
+        &mut self,
+        surface_id: u64,
+        frame_rect: Rectangle<i32, Logical>,
+        kind: Option<AnimationKind>,
+    ) {
         self.apply_surface_rect(
             surface_id,
             surface_location_for_frame_origin(frame_rect.loc),
             maximized_content_size(frame_rect.size),
+            kind,
         );
     }
 
@@ -341,20 +375,120 @@ impl GenesisState {
         surface_id: u64,
         location: Point<i32, Logical>,
         content: Size<i32, Logical>,
+        kind: Option<AnimationKind>,
     ) {
         let Some(record) = self.registry.get(surface_id) else {
             return;
         };
         let toplevel = record.toplevel.clone();
         let window = record.window.clone();
-        // C9: a snap/tile/unsnap wins over any in-flight animation.
-        // The clones above drop the registry borrow first — the
-        // cancel needs `&mut self`.
+        let mapped = self.space.element_location(&window).is_some();
+        // Animated: the geometry animation's ticks send the
+        // intermediate configures + moves and its completion the
+        // final one (see `animation.rs`). It chains from an
+        // in-flight geometry animation's current rect, so a
+        // re-tile mid-ease never jumps. `try_start_*` refuses
+        // when animations are off, while locked, when unmapped,
+        // or when already there — those land instantly below.
+        if let Some(kind) = kind {
+            let target = Rectangle::new(location, content);
+            if self.try_start_geometry_animation(kind, surface_id, target) {
+                return;
+            }
+        }
+        // Instant: a snap/tile/unsnap wins over any in-flight
+        // animation. The clones above drop the registry borrow
+        // first — the cancel needs `&mut self`.
         self.cancel_animation(surface_id);
         toplevel.with_pending_state(|pending| pending.size = Some(content));
         toplevel.send_configure();
-        self.space.map_element(window, location, false);
+        // An unmapped window (minimized, or on a hidden workspace
+        // whose tiling mode just turned off) takes the configure
+        // only — mapping it here would pop it into the scene.
+        // The caller retargets its saved location instead.
+        if mapped {
+            self.space.map_element(window, location, false);
+        }
         self.needs_redraw = true;
+    }
+
+    /// Whether persistent tiling mode is on for the workspace a
+    /// window lives in.
+    pub(crate) fn tiling_enabled_for_window(&self, surface_id: u64) -> bool {
+        self.workspace_of(surface_id)
+            .map(|index| self.workspaces.tiling_at(index))
+            .unwrap_or(false)
+    }
+
+    /// Whether a window is managed by its workspace's tiling grid
+    /// right now: the workspace tiles, the window is not a
+    /// floating exception, and it is not adopted (adopted
+    /// surfaces are placed by the adoption track). Minimized /
+    /// maximized / fullscreen managed windows stay managed —
+    /// they are excluded from the grid while in that state and
+    /// re-join on the way out.
+    pub(crate) fn window_is_tiled(&self, surface_id: u64) -> bool {
+        self.registry.get(surface_id).is_some()
+            && !self.is_adopted(surface_id)
+            && !self.tiling.floating.contains(&surface_id)
+            && self.tiling_enabled_for_window(surface_id)
+    }
+
+    /// Capture a window's pre-tile geometry when it joins the
+    /// grid (a no-op when one is already captured, or when the
+    /// window has no committed geometry yet — a hidden
+    /// workspace's window captures on the switch that shows it,
+    /// before the re-tile moves it).
+    fn capture_pre_tile(&mut self, surface_id: u64) {
+        if self.tiling.pre_tile.contains_key(&surface_id) {
+            return;
+        }
+        if let Some(rect) = self.window_committed_rect(surface_id) {
+            if rect.size.w > 0 && rect.size.h > 0 {
+                self.tiling.pre_tile.insert(surface_id, rect);
+            }
+        }
+    }
+
+    /// Make a managed window a floating exception (an explicit
+    /// geometry op or drag takes it out of the grid). Drops its
+    /// pre-tile restore point — see `TilingState::pre_tile`.
+    /// Returns whether it was managed. The caller re-tiles the
+    /// rest after applying its own geometry.
+    pub(crate) fn float_for_geometry_op(&mut self, surface_id: u64) -> bool {
+        if !self.window_is_tiled(surface_id) {
+            return false;
+        }
+        self.tiling.floating.insert(surface_id);
+        self.tiling.pre_tile.remove(&surface_id);
+        marker!("WINDOW FLOAT id={surface_id} floating=true");
+        true
+    }
+
+    /// A move drag starting on a managed window: float it and
+    /// restore its pre-tile geometry instantly (the drag proceeds
+    /// from the floating rect, exactly like un-snapping), then
+    /// re-tile the rest. Returns the restored rect — the drag's
+    /// snap restore point. `None` when the window is not managed.
+    pub(crate) fn float_for_move_grab(
+        &mut self,
+        surface_id: u64,
+    ) -> Option<Rectangle<i32, Logical>> {
+        if !self.window_is_tiled(surface_id) {
+            return None;
+        }
+        let rect = self
+            .tiling
+            .pre_tile
+            .get(&surface_id)
+            .copied()
+            .or_else(|| self.window_committed_rect(surface_id))?;
+        self.tiling.floating.insert(surface_id);
+        self.tiling.pre_tile.remove(&surface_id);
+        marker!("WINDOW FLOAT id={surface_id} floating=true");
+        self.apply_surface_rect(surface_id, rect.loc, rect.size, None);
+        self.retile_current_workspace();
+        Some(rect)
     }
 
     /// Snap a window to `zone` (bridge `window-snap`, and the move
@@ -383,6 +517,14 @@ impl GenesisState {
         if self.manager_is_fullscreen(surface_id) {
             return Err("window fullscreen");
         }
+        // Persistent tiling: snapping a managed window floats it
+        // (the snap rect is the user's explicit geometry; the
+        // grid closes the gap behind it). The un-snap restore
+        // point is its pre-tile geometry, captured before the
+        // float drops it. Float before unminimizing, so the
+        // unminimize re-tile does not pull it back into a cell.
+        let pre_tile = self.tiling.pre_tile.get(&surface_id).copied();
+        let floated = self.float_for_geometry_op(surface_id);
         if self.manager_is_minimized(surface_id) {
             self.manager_set_minimized(surface_id, false);
         }
@@ -393,6 +535,10 @@ impl GenesisState {
         let restore = match (pre_snap, self.tiling.snaps.get(&surface_id)) {
             (Some(rect), _) => rect,
             (None, Some(record)) => record.pre_snap,
+            (None, None) if floated => pre_tile.unwrap_or_else(|| {
+                self.window_committed_rect(surface_id)
+                    .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), window.geometry().size))
+            }),
             // The committed geometry (see `window_committed_rect`):
             // while a geometry animation is in flight the space
             // location is a transient intermediate, and capturing
@@ -402,7 +548,7 @@ impl GenesisState {
                 .window_committed_rect(surface_id)
                 .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), window.geometry().size)),
         };
-        self.apply_window_rect(surface_id, frame_rect);
+        self.apply_window_rect(surface_id, frame_rect, Some(AnimationKind::Snap));
         self.tiling.snaps.insert(
             surface_id,
             SnapRecord {
@@ -411,6 +557,9 @@ impl GenesisState {
             },
         );
         marker!("WINDOW SNAP id={surface_id} zone={}", zone.as_str());
+        if floated {
+            self.retile_current_workspace();
+        }
         self.window_status(surface_id)
     }
 
@@ -424,15 +573,39 @@ impl GenesisState {
         self.window_snap_with_restore(surface_id, zone, None)
     }
 
-    /// Un-snap a window (bridge `window-unsnap`, and the move grab's
-    /// start): restore the pre-snap geometry and clear the record.
-    /// A window that is not snapped is an ok no-op.
+    /// Un-snap a window (bridge `window-unsnap`): ease back to
+    /// the pre-snap geometry and clear the record. A window that
+    /// is not snapped is an ok no-op. In a tiling workspace the
+    /// window stays a floating exception at its pre-snap rect —
+    /// `window-float` with `floating: false` re-joins the grid.
     pub(crate) fn window_unsnap(&mut self, surface_id: u64) -> Result<WindowStatus, &'static str> {
+        self.window_unsnap_kind(surface_id, Some(AnimationKind::Unsnap))
+    }
+
+    /// Un-snap instantly (the move grab's start): the drag must
+    /// proceed from the restored rect at once, not chase an
+    /// easing window.
+    pub(crate) fn window_unsnap_instant(
+        &mut self,
+        surface_id: u64,
+    ) -> Result<WindowStatus, &'static str> {
+        self.window_unsnap_kind(surface_id, None)
+    }
+
+    fn window_unsnap_kind(
+        &mut self,
+        surface_id: u64,
+        kind: Option<AnimationKind>,
+    ) -> Result<WindowStatus, &'static str> {
         let _window = self.op_window(surface_id)?;
         if let Some(record) = self.tiling.snaps.remove(&surface_id) {
             // The record stores a surface rect — apply it as one
-            // (see `apply_surface_rect`).
-            self.apply_surface_rect(surface_id, record.pre_snap.loc, record.pre_snap.size);
+            // (see `apply_surface_rect`). A minimized window
+            // stays unmapped; its restore location retargets.
+            if self.manager_is_minimized(surface_id) {
+                self.manager_set_minimized_location(surface_id, record.pre_snap.loc);
+            }
+            self.apply_surface_rect(surface_id, record.pre_snap.loc, record.pre_snap.size, kind);
             marker!(
                 "WINDOW UNSNAP id={surface_id} zone={}",
                 record.zone.as_str()
@@ -442,24 +615,76 @@ impl GenesisState {
     }
 
     /// Tile the current workspace (bridge `window-tile`): arrange
-    /// its visible windows in a grid filling the work area, one
-    /// output at a time (a window tiles into the work area of the
-    /// output its centre is on — in extend mode each output tiles
-    /// its own windows). Minimized and adopted windows are skipped;
-    /// maximized/fullscreen windows are restored first (C5
-    /// precedent), then tiled. Returns the tiled windows' statuses,
-    /// in workspace order. No windows → an empty list.
+    /// its visible windows in a grid filling the work area. On a
+    /// floating workspace this is the one-shot op: minimized and
+    /// adopted windows are skipped, maximized/fullscreen windows
+    /// are restored first (C5 precedent), then tiled. On a tiling
+    /// workspace it re-joins every floating exception to the grid
+    /// and re-tiles. Returns the tiled windows' statuses, in
+    /// workspace order. No windows → an empty list.
     pub(crate) fn window_tile(&mut self) -> Vec<WindowStatus> {
+        if self.workspaces.current_tiling() {
+            let ids: Vec<u64> = self.workspaces.current_windows().to_vec();
+            for id in ids {
+                self.tiling.floating.remove(&id);
+                self.tiling.snaps.remove(&id);
+            }
+            return self.retile_current_workspace();
+        }
+        self.layout_current_workspace(true, true)
+    }
+
+    /// Re-tile the current workspace when persistent tiling mode
+    /// is on: every managed visible window takes its grid cell
+    /// (eased). A no-op returning an empty list on a floating
+    /// workspace, so every lifecycle hook (open / close /
+    /// minimize / maximize / workspace switch / work-area change)
+    /// can call it unconditionally.
+    pub(crate) fn retile_current_workspace(&mut self) -> Vec<WindowStatus> {
+        if !self.workspaces.current_tiling() {
+            return Vec::new();
+        }
+        self.tiling.last_work_areas = self
+            .outputs
+            .iter()
+            .map(|output| (output.name(), self.work_area_for(output)))
+            .collect();
+        self.layout_current_workspace(false, false)
+    }
+
+    /// The shared grid layout: arrange the current workspace's
+    /// eligible windows in `tile_layout` cells, one output at a
+    /// time (a window tiles into the work area of the output its
+    /// centre is on — in extend mode each output tiles its own
+    /// windows), easing each into its cell. Minimized and adopted
+    /// windows are always skipped. `include_floating` admits
+    /// floating exceptions (the one-shot op); `restore_expanded`
+    /// restores maximized/fullscreen windows into the grid (the
+    /// one-shot op) instead of excluding them while expanded
+    /// (persistent mode). A window already exactly in its cell
+    /// is left alone — no configure, no animation restart — so
+    /// re-tiles triggered by unrelated lifecycle events do not
+    /// churn every window.
+    fn layout_current_workspace(
+        &mut self,
+        include_floating: bool,
+        restore_expanded: bool,
+    ) -> Vec<WindowStatus> {
         let ids: Vec<u64> = self.workspaces.current_windows().to_vec();
         let mut targets: Vec<u64> = Vec::new();
         for id in ids {
             let Some(record) = self.registry.get(id) else {
                 continue;
             };
-            if self.is_adopted(id) {
+            if self.is_adopted(id) || self.manager_is_minimized(id) {
                 continue;
             }
-            if self.manager_is_minimized(id) {
+            if !include_floating && self.tiling.floating.contains(&id) {
+                continue;
+            }
+            if !restore_expanded
+                && (self.manager_is_maximized(id) || self.manager_is_fullscreen(id))
+            {
                 continue;
             }
             if self.space.element_location(&record.window).is_none() {
@@ -490,15 +715,28 @@ impl GenesisState {
             let work_area = self.work_area_for(&output);
             let cells = tile_layout(group.len(), work_area);
             for (id, cell) in group.into_iter().zip(cells) {
-                if self.manager_is_maximized(id) {
-                    self.manager_set_maximized(id, false);
-                }
-                if self.manager_is_fullscreen(id) {
-                    self.manager_set_fullscreen(id, false);
+                if restore_expanded {
+                    if self.manager_is_maximized(id) {
+                        self.manager_set_maximized(id, false);
+                    }
+                    if self.manager_is_fullscreen(id) {
+                        self.manager_set_fullscreen(id, false);
+                    }
                 }
                 self.tiling.snaps.remove(&id);
-                self.apply_window_rect(id, cell);
-                marker!("WINDOW TILE id={id}");
+                if self.workspaces.current_tiling() {
+                    // Joining (or already in) the grid: remember
+                    // where it floated, for toggle-off.
+                    self.capture_pre_tile(id);
+                }
+                let target = Rectangle::new(
+                    surface_location_for_frame_origin(cell.loc),
+                    maximized_content_size(cell.size),
+                );
+                if self.window_committed_rect(id) != Some(target) {
+                    self.apply_window_rect(id, cell, Some(AnimationKind::Tile));
+                    marker!("WINDOW TILE id={id}");
+                }
                 if let Ok(status) = self.window_status(id) {
                     statuses.push(status);
                 }
@@ -508,15 +746,173 @@ impl GenesisState {
         statuses
     }
 
-    /// Drop snap records for windows that are no longer in the
-    /// registry. Called from `reconcile_surfaces` (see `server.rs`),
-    /// next to `reconcile_workspaces`. The live preview is owned by
-    /// the move grab, which clears it on release / unset — it is not
+    /// The tiling-mode state of the workspace at `index` (bridge
+    /// `tiling-state`): the flag plus its windows' states. An
+    /// index past the end reads as a floating empty workspace.
+    pub(crate) fn tiling_status(&self, index: usize) -> TilingStatus {
+        let windows = self
+            .workspaces
+            .workspaces
+            .get(index)
+            .map(|workspace| workspace.windows.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|id| self.window_status(id).ok())
+            .collect();
+        TilingStatus {
+            enabled: self.workspaces.tiling_at(index),
+            workspace: index,
+            windows,
+        }
+    }
+
+    /// Set / toggle persistent tiling mode on the workspace at
+    /// `index` (bridge `tiling-mode`, Super+T for the current
+    /// workspace). `enabled: None` toggles. Turning on: every
+    /// window joins the grid (floating exceptions and snap
+    /// records clear, pre-tile geometry captures) and the
+    /// workspace re-tiles when it is the visible one — a hidden
+    /// workspace tiles on the switch that shows it. Turning off:
+    /// every managed window eases back to its pre-tile geometry;
+    /// floating exceptions, snapped, maximized, and fullscreen
+    /// windows keep theirs (a minimized managed window's restore
+    /// location retargets instead of unmapping anything).
+    pub(crate) fn set_tiling_mode(&mut self, index: usize, enabled: Option<bool>) -> TilingStatus {
+        let enabled = enabled.unwrap_or(!self.workspaces.tiling_at(index));
+        let previous = self.workspaces.set_tiling(index, enabled);
+        let ids: Vec<u64> = self
+            .workspaces
+            .workspaces
+            .get(index)
+            .map(|workspace| workspace.windows.clone())
+            .unwrap_or_default();
+        if enabled {
+            for id in &ids {
+                self.tiling.floating.remove(id);
+                self.tiling.snaps.remove(id);
+                if !self.is_adopted(*id) {
+                    self.capture_pre_tile(*id);
+                }
+            }
+            if index == self.workspaces.current {
+                self.retile_current_workspace();
+            }
+        } else if previous {
+            for id in &ids {
+                if self.tiling.floating.remove(id) {
+                    self.tiling.pre_tile.remove(id);
+                    continue;
+                }
+                let Some(rect) = self.tiling.pre_tile.remove(id) else {
+                    continue;
+                };
+                if self.is_adopted(*id)
+                    || self.manager_is_maximized(*id)
+                    || self.manager_is_fullscreen(*id)
+                {
+                    continue;
+                }
+                if self.manager_is_minimized(*id) {
+                    self.manager_set_minimized_location(*id, rect.loc);
+                }
+                if index != self.workspaces.current {
+                    self.manager_save_workspace_location(*id, rect.loc);
+                }
+                self.apply_surface_rect(*id, rect.loc, rect.size, Some(AnimationKind::Tile));
+            }
+            self.needs_redraw = true;
+        }
+        marker!("TILING MODE workspace={index} enabled={enabled}");
+        self.tiling_status(index)
+    }
+
+    /// Float a window out of its workspace's tiling grid, or
+    /// re-join it (bridge `window-float`). Floating keeps the
+    /// window's current geometry and re-tiles the rest;
+    /// re-joining captures the current geometry as the pre-tile
+    /// restore point, clears any snap, restores a minimized
+    /// window first, and re-tiles. A maximized/fullscreen window
+    /// refuses to float (restore first — the snap precedent);
+    /// on a floating workspace both directions are ok no-ops
+    /// beyond recording the exception.
+    pub(crate) fn window_float(
+        &mut self,
+        surface_id: u64,
+        floating: bool,
+    ) -> Result<WindowStatus, &'static str> {
+        self.op_window(surface_id)?;
+        if floating {
+            if self.manager_is_maximized(surface_id) {
+                return Err("window maximized");
+            }
+            if self.manager_is_fullscreen(surface_id) {
+                return Err("window fullscreen");
+            }
+            self.tiling.floating.insert(surface_id);
+            self.tiling.pre_tile.remove(&surface_id);
+            marker!("WINDOW FLOAT id={surface_id} floating=true");
+            self.retile_current_workspace();
+        } else {
+            self.tiling.floating.remove(&surface_id);
+            self.tiling.snaps.remove(&surface_id);
+            marker!("WINDOW FLOAT id={surface_id} floating=false");
+            if self.manager_is_minimized(surface_id) {
+                // The unminimize hook re-tiles, this window
+                // included.
+                self.manager_set_minimized(surface_id, false);
+            }
+            self.capture_pre_tile(surface_id);
+            self.retile_current_workspace();
+        }
+        self.window_status(surface_id)
+    }
+
+    /// Drop tiling records for windows that are no longer in the
+    /// registry, re-tile when a managed window died (the grid
+    /// closes the gap), and re-tile when a work area changed
+    /// under the current tiling workspace (output resize, top
+    /// bar, display arrangement). Called from
+    /// `reconcile_surfaces` (see `server.rs`), next to
+    /// `reconcile_workspaces`. The live preview is owned by the
+    /// move grab, which clears it on release / unset — it is not
     /// pruned here.
     pub(crate) fn reconcile_tiling(&mut self) {
+        let mut died_managed = false;
+        for map_id in self
+            .tiling
+            .pre_tile
+            .keys()
+            .chain(self.tiling.floating.iter())
+            .copied()
+            .collect::<Vec<u64>>()
+        {
+            if self.registry.get(map_id).is_none() {
+                died_managed = true;
+            }
+        }
         self.tiling
             .snaps
             .retain(|id, _| self.registry.get(*id).is_some());
+        self.tiling
+            .floating
+            .retain(|id| self.registry.get(*id).is_some());
+        self.tiling
+            .pre_tile
+            .retain(|id, _| self.registry.get(*id).is_some());
+        if !self.workspaces.current_tiling() {
+            return;
+        }
+        let work_areas: Vec<(String, Rectangle<i32, Logical>)> = self
+            .outputs
+            .iter()
+            .map(|output| (output.name(), self.work_area_for(output)))
+            .collect();
+        if died_managed
+            || (!self.tiling.last_work_areas.is_empty()
+                && work_areas != self.tiling.last_work_areas)
+        {
+            self.retile_current_workspace();
+        }
     }
 }
 
@@ -905,6 +1301,44 @@ mod tests {
         let bottom_left = snap_frame_rect(SnapZone::BottomLeft, work);
         assert_eq!(top_left.size.h + bottom_left.size.h, 801);
         assert_eq!(top_left.loc.y + top_left.size.h, bottom_left.loc.y);
+    }
+
+    fn test_state() -> GenesisState {
+        use smithay::reexports::wayland_server::Display;
+        let display = Display::<GenesisState>::new().expect("wayland display");
+        GenesisState::new(display.handle(), Size::from((1280, 800)))
+    }
+
+    #[test]
+    fn tiling_mode_toggles_per_workspace_and_retile_is_a_floating_no_op() {
+        let mut state = test_state();
+        assert!(!state.tiling_status(0).enabled);
+        assert!(state.retile_current_workspace().is_empty());
+        let status = state.set_tiling_mode(0, None);
+        assert!(status.enabled);
+        assert_eq!(status.workspace, 0);
+        assert!(status.windows.is_empty());
+        // A named hidden workspace tiles independently.
+        assert!(state.set_tiling_mode(1, Some(true)).enabled);
+        assert!(state.workspaces.tiling_at(0));
+        assert!(state.workspaces.tiling_at(1));
+        assert!(!state.set_tiling_mode(0, None).enabled);
+        assert!(state.workspaces.tiling_at(1));
+        // Past-the-end state reads floating and empty.
+        let status = state.tiling_status(99);
+        assert!(!status.enabled);
+        assert!(status.windows.is_empty());
+    }
+
+    #[test]
+    fn window_float_unknown_window_is_unknown_window() {
+        let mut state = test_state();
+        state.set_tiling_mode(0, Some(true));
+        assert_eq!(state.window_float(99, true).err(), Some("unknown window"));
+        assert_eq!(state.window_float(99, false).err(), Some("unknown window"));
+        assert!(!state.window_is_tiled(99));
+        assert!(!state.float_for_geometry_op(99));
+        assert!(state.float_for_move_grab(99).is_none());
     }
 
     #[test]

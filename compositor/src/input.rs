@@ -1736,6 +1736,15 @@ fn handle_global_key(
             }
             GlobalKey::Swallowed
         }
+        KeyAction::TilingToggle => {
+            let current = state.workspaces.current;
+            let status = state.set_tiling_mode(current, None);
+            marker!(
+                "TILING TOGGLE key=super+t workspace={current} enabled={}",
+                status.enabled
+            );
+            GlobalKey::Swallowed
+        }
         KeyAction::Overview => {
             state.overview_open();
             GlobalKey::Swallowed

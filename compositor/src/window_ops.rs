@@ -79,6 +79,7 @@ use smithay::{
 };
 
 use crate::{
+    animation::AnimationKind,
     display::MIN_VISIBLE_PX,
     grabs::{MIN_RESIZE_H, MIN_RESIZE_W},
     marker,
@@ -198,6 +199,15 @@ pub struct WindowStatus {
     /// reported as `maximized` instead).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snap: Option<String>,
+    /// Whether persistent tiling mode is on for the window's
+    /// workspace.
+    pub tiling: bool,
+    /// Whether the window is managed by that tiling grid (false
+    /// for a floating exception or an adopted surface).
+    pub tiled: bool,
+    /// Whether the window is a floating exception in a tiling
+    /// workspace.
+    pub floating: bool,
 }
 
 impl GenesisState {
@@ -286,6 +296,10 @@ impl GenesisState {
         if self.manager_is_fullscreen(surface_id) {
             return Err("window fullscreen");
         }
+        // Persistent tiling: an explicit move floats a managed
+        // window (before unminimizing, so the unminimize re-tile
+        // does not pull it into a cell); the grid closes the gap.
+        let floated = self.float_for_geometry_op(surface_id);
         if self.manager_is_minimized(surface_id) {
             self.manager_set_minimized(surface_id, false);
         }
@@ -293,17 +307,30 @@ impl GenesisState {
         // (the window keeps its new geometry; it is no longer
         // snapped).
         self.clear_snap(surface_id);
-        // C9: the direct move wins over any in-flight animation.
-        self.cancel_animation(surface_id);
-        let size = window.geometry().size;
+        let size = self
+            .window_committed_rect(surface_id)
+            .map(|rect| rect.size)
+            .unwrap_or_else(|| window.geometry().size);
         let location = clamp_window_move(Point::from((x, y)), size, self.union_rect());
-        self.space.map_element(window, location, false);
+        // The move eases (geometry animation, chaining from any
+        // in-flight ease); instant when animations are off.
+        if !self.try_start_geometry_animation(
+            AnimationKind::Move,
+            surface_id,
+            Rectangle::new(location, size),
+        ) {
+            self.cancel_animation(surface_id);
+            self.space.map_element(window, location, false);
+        }
         self.needs_redraw = true;
         marker!(
             "WINDOW MOVE id={surface_id} x={} y={}",
             location.x,
             location.y
         );
+        if floated {
+            self.retile_current_workspace();
+        }
         self.window_status(surface_id)
     }
 
@@ -325,14 +352,13 @@ impl GenesisState {
         if self.manager_is_fullscreen(surface_id) {
             return Err("window fullscreen");
         }
+        let floated = self.float_for_geometry_op(surface_id);
         if self.manager_is_minimized(surface_id) {
             self.manager_set_minimized(surface_id, false);
         }
         // C7: a resize leaves the snap rect — the snap record goes
         // (see `window_move`).
         self.clear_snap(surface_id);
-        // C9: the direct resize wins over any in-flight animation.
-        self.cancel_animation(surface_id);
         let Some(toplevel) = self
             .registry
             .get(surface_id)
@@ -341,10 +367,27 @@ impl GenesisState {
             return Err("unknown window");
         };
         let size = clamp_window_resize(Size::from((w, h)), self.union_rect());
-        toplevel.with_pending_state(|pending| pending.size = Some(size));
-        toplevel.send_configure();
+        // The resize eases from the committed location; instant
+        // (a bare configure) when animations are off or the
+        // window is unmapped.
+        let location = self
+            .window_committed_rect(surface_id)
+            .map(|rect| rect.loc)
+            .unwrap_or(Point::from((0, 0)));
+        if !self.try_start_geometry_animation(
+            AnimationKind::Resize,
+            surface_id,
+            Rectangle::new(location, size),
+        ) {
+            self.cancel_animation(surface_id);
+            toplevel.with_pending_state(|pending| pending.size = Some(size));
+            toplevel.send_configure();
+        }
         self.needs_redraw = true;
         marker!("WINDOW RESIZE id={surface_id} w={} h={}", size.w, size.h);
+        if floated {
+            self.retile_current_workspace();
+        }
         self.window_status(surface_id)
     }
 
@@ -361,22 +404,36 @@ impl GenesisState {
         if self.manager_is_fullscreen(surface_id) {
             return Err("window fullscreen");
         }
+        let floated = self.float_for_geometry_op(surface_id);
         if self.manager_is_minimized(surface_id) {
             self.manager_set_minimized(surface_id, false);
         }
         self.clear_snap(surface_id);
-        self.cancel_animation(surface_id);
         let output = self.output_for_window(&window);
         let work = self.work_area_for(&output);
-        let frame_size = crate::server::frame_size_for_client(window.geometry().size);
+        let size = self
+            .window_committed_rect(surface_id)
+            .map(|rect| rect.size)
+            .unwrap_or_else(|| window.geometry().size);
+        let frame_size = crate::server::frame_size_for_client(size);
         let location = crate::server::centered_location(work, frame_size);
-        self.space.map_element(window, location, false);
+        if !self.try_start_geometry_animation(
+            AnimationKind::Move,
+            surface_id,
+            Rectangle::new(location, size),
+        ) {
+            self.cancel_animation(surface_id);
+            self.space.map_element(window, location, false);
+        }
         self.needs_redraw = true;
         marker!(
             "WINDOW CENTER id={surface_id} x={} y={}",
             location.x,
             location.y
         );
+        if floated {
+            self.retile_current_workspace();
+        }
         self.window_status(surface_id)
     }
 
@@ -519,6 +576,9 @@ impl GenesisState {
                 .snaps
                 .get(&surface_id)
                 .map(|record| record.zone.as_str().to_string()),
+            tiling: self.tiling_enabled_for_window(surface_id),
+            tiled: self.window_is_tiled(surface_id),
+            floating: self.tiling.floating.contains(&surface_id),
         })
     }
 

@@ -188,7 +188,12 @@ jobs:
       # (halves, quarters, top maximizes, the malformed-request /
       # unknown-window / maximized refusals), and `window-tile`
       # arranging three windows two-over-one while skipping a
-      # minimized one. No new dependencies: the check reuses the
+      # minimized one, and persistent per-workspace tiling mode
+      # (tiling-mode / tiling-state / window-float: auto re-tile
+      # on minimize/restore/open/close, floating exceptions via
+      # explicit move/resize/snap, pre-tile restore on disable)
+      # with eased snap/unsnap/move/resize/tile animations. No
+      # new dependencies: the check reuses the
       # window-ops client and drives the pointer with xdotool.
       - name: Run the tiling check
         run: compositor/tests/tiling-check.sh

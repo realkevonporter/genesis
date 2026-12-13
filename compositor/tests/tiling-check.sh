@@ -38,6 +38,15 @@
 #                    quarter, B right quarter, C full-width bottom);
 #                    a minimized window is skipped (tile again with C
 #                    minimized: A left half, B right half).
+#   6. tiling-mode     persistent per-workspace tiling: enabling
+#                    re-tiles all three (eased — ANIMATION START
+#                    kind=tile), minimizing/restoring re-tiles
+#                    automatically, window-float takes a window
+#                    out and back, an explicit move/resize/snap
+#                    floats its window (kind=move/resize/snap
+#                    markers) while the rest close the gap, a new
+#                    window auto-tiles and its close re-tiles, and
+#                    disabling restores pre-tile geometry.
 #
 # Coordinates: the holder is the first window, its client at (1,41);
 # later windows cascade by 48. xdotool coordinates are X coordinates;
@@ -665,6 +674,110 @@ REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-restore\", \"session\": \"$HOLDER_
 check_eq "$(jget "$REPLY" ok)" "true" "window-tile" "restore C ok"
 check_eq "$(jget "$REPLY" window minimized)" "false" "window-tile" "C unminimized flag"
 end_case "window-tile"
+
+# --- 6. persistent tiling mode + snap/move/resize animations ----------------
+# State here: A left half, B right half, C restored at the bottom
+# cell (1,441 1278x358). Enabling tiling captures those as the
+# pre-tile geometry and re-tiles three two-over-one.
+begin_case
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"tiling-state\"}")"
+check_eq "$(jget "$REPLY" tiling)" "false" "tiling-mode" "starts floating"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"tiling-mode\", \"enabled\": true}")"
+check_eq "$(jget "$REPLY" ok)" "true" "tiling-mode" "enable ok"
+check_eq "$(jget "$REPLY" tiling)" "true" "tiling-mode" "enabled"
+check_eq "$(jget "$REPLY" windows)" "3" "tiling-mode" "three windows reported"
+check_eq "$(jget "$REPLY" windows 0 tiled)" "true" "tiling-mode" "A tiled"
+check_eq "$(jget "$REPLY" windows 0 tiling)" "true" "tiling-mode" "A workspace tiling"
+check_eq "$(jget "$REPLY" windows 0 h)" "358" "tiling-mode" "A back to quarter height"
+check_eq "$(jget "$REPLY" windows 2 w)" "1278" "tiling-mode" "C full-width bottom"
+check_contains "$COMPOSITOR_LOG1" "TILING MODE workspace=0 enabled=true" "tiling-mode" "mode marker"
+check_contains "$COMPOSITOR_LOG1" "ANIMATION START kind=tile" "tiling-mode" "tile eases"
+sleep 1
+# Minimizing re-tiles automatically — no window-tile call.
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-minimize\", \"session\": \"$HOLDER_C_SESSION\"}")"
+check_eq "$(jget "$REPLY" ok)" "true" "tiling-mode" "minimize C ok"
+sleep 1
+REPLY="$(wstatus1 "\"session\": \"$HOLDER_SESSION\"")"
+check_eq "$(jget "$REPLY" window h)" "758" "tiling-mode" "A expands to half on minimize"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-restore\", \"session\": \"$HOLDER_C_SESSION\"}")"
+check_eq "$(jget "$REPLY" ok)" "true" "tiling-mode" "restore C ok"
+sleep 1
+REPLY="$(wstatus1 "\"session\": \"$HOLDER_SESSION\"")"
+check_eq "$(jget "$REPLY" window h)" "358" "tiling-mode" "A back to quarter on restore"
+# window-float takes A out (B/C halves), and back in.
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-float\", \"session\": \"$HOLDER_SESSION\", \"floating\": true}")"
+check_eq "$(jget "$REPLY" ok)" "true" "tiling-mode" "float A ok"
+check_eq "$(jget "$REPLY" window tiled)" "false" "tiling-mode" "A no longer tiled"
+check_eq "$(jget "$REPLY" window floating)" "true" "tiling-mode" "A floating exception"
+sleep 1
+REPLY="$(wstatus1 "\"session\": \"$HOLDER_B_SESSION\"")"
+check_eq "$(jget "$REPLY" window x)" "1" "tiling-mode" "B takes left half"
+check_eq "$(jget "$REPLY" window h)" "758" "tiling-mode" "B half height"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-float\", \"session\": \"$HOLDER_SESSION\", \"floating\": false}")"
+check_eq "$(jget "$REPLY" window tiled)" "true" "tiling-mode" "A re-joins"
+sleep 1
+REPLY="$(wstatus1 "\"session\": \"$HOLDER_B_SESSION\"")"
+check_eq "$(jget "$REPLY" window x)" "641" "tiling-mode" "B back to right quarter"
+# An explicit move floats B (eased); A/C close the gap in halves.
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-move\", \"session\": \"$HOLDER_B_SESSION\", \"x\": 200, \"y\": 150}")"
+check_eq "$(jget "$REPLY" ok)" "true" "tiling-mode" "move B ok"
+check_eq "$(jget "$REPLY" window x)" "200" "tiling-mode" "B moved x"
+check_eq "$(jget "$REPLY" window floating)" "true" "tiling-mode" "move floats B"
+check_contains "$COMPOSITOR_LOG1" "ANIMATION START kind=move" "tiling-mode" "move eases"
+sleep 1
+REPLY="$(wstatus1 "\"session\": \"$HOLDER_SESSION\"")"
+check_eq "$(jget "$REPLY" window h)" "758" "tiling-mode" "A half after B floats"
+# Resize and snap ease too; unsnap returns to the moved geometry.
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-resize\", \"session\": \"$HOLDER_B_SESSION\", \"w\": 800, \"h\": 600}")"
+check_eq "$(jget "$REPLY" window w)" "800" "tiling-mode" "B resized"
+check_contains "$COMPOSITOR_LOG1" "ANIMATION START kind=resize" "tiling-mode" "resize eases"
+sleep 1
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-snap\", \"session\": \"$HOLDER_B_SESSION\", \"direction\": \"left\"}")"
+check_eq "$(jget "$REPLY" window snap)" "left" "tiling-mode" "B snapped left"
+check_contains "$COMPOSITOR_LOG1" "ANIMATION START kind=snap" "tiling-mode" "snap eases"
+sleep 1
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-unsnap\", \"session\": \"$HOLDER_B_SESSION\"}")"
+check_eq "$(jget "$REPLY" window x)" "200" "tiling-mode" "unsnap restores moved x"
+check_eq "$(jget "$REPLY" window w)" "800" "tiling-mode" "unsnap restores resized w"
+check_contains "$COMPOSITOR_LOG1" "ANIMATION START kind=unsnap" "tiling-mode" "unsnap eases"
+sleep 1
+# A new window auto-tiles (A/C/B-floating + D managed = A, C, D in
+# workspace order: A left quarter, C right quarter, D bottom), and
+# its close re-tiles back to halves.
+HOLDER_D_LOG="$WORK/boot1/holder-d.log"
+WAYLAND_DISPLAY=sevyn-nested-test "$WORK/sevyn-window-ops-client" holder-close \
+    >"$HOLDER_D_LOG" 2>&1 &
+HOLDER_D_PID=$!
+echo "$HOLDER_D_PID" >"$WORK/boot1/holder-d.pid"
+wait_for "$HOLDER_D_LOG" "WINDOW-OPS READY pid=$HOLDER_D_PID" "holder D READY"
+HOLDER_D_SESSION="runtime:$HOLDER_D_PID"
+sleep 1
+REPLY="$(wstatus1 "\"session\": \"$HOLDER_D_SESSION\"")"
+check_eq "$(jget "$REPLY" window tiled)" "true" "tiling-mode" "new window auto-tiles"
+check_eq "$(jget "$REPLY" window y)" "441" "tiling-mode" "D bottom cell"
+check_eq "$(jget "$REPLY" window w)" "1278" "tiling-mode" "D full-width bottom"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"close\", \"session\": \"$HOLDER_D_SESSION\"}")"
+check_eq "$(jget "$REPLY" ok)" "true" "tiling-mode" "close D ok"
+sleep 2
+REPLY="$(wstatus1 "\"session\": \"$HOLDER_SESSION\"")"
+check_eq "$(jget "$REPLY" window h)" "758" "tiling-mode" "A half again after D closes"
+# Disabling restores managed pre-tile geometry (A left half, C
+# bottom cell); B keeps the floating geometry the user gave it.
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"tiling-mode\", \"enabled\": false}")"
+check_eq "$(jget "$REPLY" tiling)" "false" "tiling-mode" "disabled"
+sleep 1
+REPLY="$(wstatus1 "\"session\": \"$HOLDER_C_SESSION\"")"
+check_eq "$(jget "$REPLY" window y)" "441" "tiling-mode" "C pre-tile y restored"
+check_eq "$(jget "$REPLY" window w)" "1278" "tiling-mode" "C pre-tile width restored"
+check_eq "$(jget "$REPLY" window tiling)" "false" "tiling-mode" "workspace floating again"
+REPLY="$(wstatus1 "\"session\": \"$HOLDER_B_SESSION\"")"
+check_eq "$(jget "$REPLY" window x)" "200" "tiling-mode" "B keeps floating geometry"
+# Errors: negative index, missing floating field.
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"tiling-mode\", \"index\": -1}")"
+check_eq "$(jget "$REPLY" error)" "malformed request" "tiling-mode" "negative index refused"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"window-float\", \"session\": \"$HOLDER_SESSION\"}")"
+check_eq "$(jget "$REPLY" error)" "malformed request" "tiling-mode" "missing floating refused"
+end_case "tiling-mode"
 
 # --- Shutdown ---------------------------------------------------------------
 stop_stack "$WORK/boot1"
