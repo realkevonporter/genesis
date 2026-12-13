@@ -44,7 +44,7 @@ pub struct ShortcutMods {
 }
 
 impl ShortcutMods {
-    fn matches(&self, modifiers: &ModifiersState) -> bool {
+    pub(crate) fn matches(&self, modifiers: &ModifiersState) -> bool {
         self.ctrl == modifiers.ctrl
             && self.alt == modifiers.alt
             && self.shift == modifiers.shift

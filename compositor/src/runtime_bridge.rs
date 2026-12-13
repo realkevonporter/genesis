@@ -332,8 +332,17 @@ struct BridgeRequest {
     /// omitted keeps the current value.
     repeat_delay_ms: Option<i32>,
     /// Blur region id / radius, for `backdrop-blur` only.
+    /// Also the shortcut id, for `global-shortcuts-unbind` only
+    /// (absent unbinds the session's whole set).
     id: Option<String>,
     radius: Option<f32>,
+    /// The shortcuts to bind, for `global-shortcuts-bind` only
+    /// (portal shape — see `global_shortcuts.rs`).
+    shortcuts: Option<Vec<crate::global_shortcuts::ShortcutRequest>>,
+    /// The warp aim, for `pointer-warp` only (`"focused-window"` /
+    /// `"primary-output"`; absent aims by `x`/`y`, `surface_id` /
+    /// `session`, or `output` — see `pointer_warp.rs`).
+    target: Option<String>,
 }
 
 /// One output in a `display-status` reply.
@@ -495,6 +504,14 @@ struct BridgeResponse {
     /// (Phase C18): the global timeout + one entry per output.
     #[serde(skip_serializing_if = "Option::is_none")]
     idle: Option<crate::idle::IdleStateJson>,
+    /// The shortcut results / bindings, for the
+    /// `global-shortcuts-*` ops only (see `global_shortcuts.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shortcuts: Option<Vec<crate::global_shortcuts::ShortcutJson>>,
+    /// Where the pointer is / landed, for `pointer-warp` /
+    /// `pointer-state` only (see `pointer_warp.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pointer: Option<crate::pointer_warp::PointerJson>,
 }
 
 /// The animation config, for `animation-config` replies (C9): the
@@ -537,6 +554,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -568,6 +587,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -599,6 +620,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -630,6 +653,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -672,6 +697,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -709,6 +736,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -742,6 +771,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -775,6 +806,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -808,6 +841,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -848,6 +883,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -879,6 +916,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -910,6 +949,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -941,6 +982,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -972,6 +1015,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -1003,6 +1048,8 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -1036,6 +1083,8 @@ impl BridgeResponse {
             color: Some(color),
             xkb: None,
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -1069,6 +1118,8 @@ impl BridgeResponse {
             color: None,
             xkb: Some(xkb),
             idle: None,
+            shortcuts: None,
+            pointer: None,
         }
     }
 
@@ -1103,7 +1154,30 @@ impl BridgeResponse {
             color: None,
             xkb: None,
             idle: Some(idle),
+            shortcuts: None,
+            pointer: None,
         }
+    }
+}
+
+impl BridgeResponse {
+    /// The `global-shortcuts-*` reply: per-shortcut results for
+    /// bind, the live bindings for list/unbind.
+    fn shortcuts_ok(
+        op: &str,
+        session: Option<String>,
+        shortcuts: Vec<crate::global_shortcuts::ShortcutJson>,
+    ) -> Self {
+        let mut response = Self::ok(op, session);
+        response.shortcuts = Some(shortcuts);
+        response
+    }
+
+    /// The `pointer-warp` / `pointer-state` reply.
+    fn pointer_ok(op: &str, pointer: crate::pointer_warp::PointerJson) -> Self {
+        let mut response = Self::ok(op, None);
+        response.pointer = Some(pointer);
+        response
     }
 }
 
@@ -1454,6 +1528,11 @@ impl BridgeServer {
                         .as_ref()
                         .is_some_and(|open| open.session == session);
                 state.clear_session_menus(&session);
+                // Its global shortcuts go with it too (a session
+                // named for this connection's pid; bindings the
+                // Shell named for app sessions are cleared when
+                // the last connection drops, below).
+                state.unbind_global_shortcuts(&session.0, None);
                 if had_menus {
                     state.needs_redraw = true;
                 }
@@ -1469,6 +1548,13 @@ impl BridgeServer {
         // re-registers (see `poll`'s doc comment) — a degraded state,
         // marked, not a silent hang.
         if self.connections.is_empty() && self.had_connection && !state.runtime_degraded {
+            // Nobody can receive shortcut activations now: drop
+            // every app binding so no stale chord keeps swallowing
+            // keys (see `global_shortcuts.rs`).
+            let cleared = state.global_shortcuts.clear_all();
+            if cleared > 0 {
+                crate::marker!("GLOBAL SHORTCUTS CLEARED removed={cleared} bridge dropped");
+            }
             state.runtime_degraded = true;
             crate::marker!(
                 "RUNTIME DISCONNECTED degraded: refusing new adoptions until the Runtime reconnects"
@@ -2782,6 +2868,102 @@ fn handle_bridge_request(
                 Err(error) => Some(BridgeResponse::err("remote-revoke", &error)),
             }
         }
+        // App global shortcuts (Wave 2, see `global_shortcuts.rs`):
+        // portal-style bind/list/unbind. Bind replaces the
+        // session's set and replies per-shortcut (bound or the
+        // refusal reason — system chords are reserved, one owner
+        // per trigger); activations ride the unsolicited-event
+        // pattern as `global-shortcut-activated` / `-deactivated`.
+        "global-shortcuts-bind" => {
+            let (Some(session), Some(shortcuts)) = (request.session, request.shortcuts) else {
+                return Some(BridgeResponse::err(
+                    "global-shortcuts-bind",
+                    "malformed request",
+                ));
+            };
+            if shortcuts.len() > crate::global_shortcuts::MAX_SHORTCUTS_PER_BIND {
+                return Some(BridgeResponse::err(
+                    "global-shortcuts-bind",
+                    "too many shortcuts",
+                ));
+            }
+            let results = state.bind_global_shortcuts(&session, &shortcuts);
+            Some(BridgeResponse::shortcuts_ok(
+                "global-shortcuts-bind",
+                Some(session),
+                results,
+            ))
+        }
+        "global-shortcuts-list" => Some(BridgeResponse::shortcuts_ok(
+            "global-shortcuts-list",
+            request.session.clone(),
+            state.global_shortcuts.list(request.session.as_deref()),
+        )),
+        "global-shortcuts-unbind" => {
+            let Some(session) = request.session else {
+                return Some(BridgeResponse::err(
+                    "global-shortcuts-unbind",
+                    "malformed request",
+                ));
+            };
+            state.unbind_global_shortcuts(&session, request.id.as_deref());
+            Some(BridgeResponse::shortcuts_ok(
+                "global-shortcuts-unbind",
+                Some(session.clone()),
+                state.global_shortcuts.list(Some(&session)),
+            ))
+        }
+        // Pointer warp (Wave 2, see `pointer_warp.rs`): aim by
+        // point (`x`/`y`), window (`surface_id` / `session`, or
+        // `target: "focused-window"`), or output (`output`, or
+        // `target: "primary-output"`). Exactly one aim — a request
+        // naming two is malformed, never guessed. The reply
+        // reports the actual landing and whether it clamped;
+        // locked / pointer-locked / grabbed refuse and move
+        // nothing.
+        "pointer-state" => Some(BridgeResponse::pointer_ok(
+            "pointer-state",
+            state.pointer_state_json(),
+        )),
+        "pointer-warp" => {
+            use smithay::utils::{Logical, Point};
+            let aim: Result<(Point<f64, Logical>, &'static str), &'static str> = match request
+                .target
+                .as_deref()
+            {
+                Some("focused-window") => match state.keyboard_focus_id {
+                    Some(id) => state.window_center_point(id).map(|p| (p, "focused-window")),
+                    None => Err("no focused window"),
+                },
+                Some("primary-output") => state.output_center(None).map(|p| (p, "primary-output")),
+                Some(_) => Err("malformed request"),
+                None => {
+                    let aims = usize::from(request.x.is_some() || request.y.is_some())
+                        + usize::from(request.surface_id.is_some() || request.session.is_some())
+                        + usize::from(request.output.is_some());
+                    if aims != 1 {
+                        Err("malformed request")
+                    } else if let (Some(x), Some(y)) = (request.x, request.y) {
+                        Ok((Point::from((x as f64, y as f64)), "point"))
+                    } else if request.output.is_some() {
+                        state
+                            .output_center(request.output.as_deref())
+                            .map(|p| (p, "output"))
+                    } else if request.x.is_some() || request.y.is_some() {
+                        Err("malformed request")
+                    } else {
+                        match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                            Ok(id) => state.window_center_point(id).map(|p| (p, "window")),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+            };
+            match aim.and_then(|(point, target)| state.warp_pointer(point, target)) {
+                Ok(pointer) => Some(BridgeResponse::pointer_ok("pointer-warp", pointer)),
+                Err(error) => Some(BridgeResponse::err("pointer-warp", error)),
+            }
+        }
         _ => Some(BridgeResponse::err(&request.op, "unknown op")),
     }
 }
@@ -3019,6 +3201,95 @@ mod tests {
 
     /// Run one bridge line as a peer pid against a runtime pid
     /// (for the supervisor-gated ops).
+
+    #[test]
+    fn global_shortcuts_bind_list_unbind_over_the_bridge() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"global-shortcuts-bind","session":"runtime:4242","shortcuts":[{"id":"talk","description":"Push to talk","preferred_trigger":"F9"},{"id":"lock-steal","description":"Nope","preferred_trigger":"LOGO+l"}]}"#,
+        );
+        assert!(response.ok);
+        let shortcuts = response.shortcuts.expect("shortcut results");
+        assert!(shortcuts[0].bound);
+        assert_eq!(shortcuts[0].trigger, "F9");
+        assert!(!shortcuts[1].bound);
+        assert_eq!(
+            shortcuts[1].error.as_deref(),
+            Some("reserved by system shortcut super+l")
+        );
+        // List sees the bound one; another session cannot take F9.
+        let response = bridge(&mut state, r#"{"v":1,"op":"global-shortcuts-list"}"#);
+        assert_eq!(response.shortcuts.expect("list").len(), 1);
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"global-shortcuts-bind","session":"runtime:7","shortcuts":[{"id":"talk","description":"Mine","trigger":"F9"}]}"#,
+        );
+        assert!(!response.shortcuts.expect("results")[0].bound);
+        // Unbind frees it.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"global-shortcuts-unbind","session":"runtime:4242","id":"talk"}"#,
+        );
+        assert!(response.ok);
+        assert!(response.shortcuts.expect("remaining").is_empty());
+        // Malformed: no session / no shortcuts.
+        for line in [
+            r#"{"v":1,"op":"global-shortcuts-bind","shortcuts":[]}"#,
+            r#"{"v":1,"op":"global-shortcuts-bind","session":"runtime:1"}"#,
+            r#"{"v":1,"op":"global-shortcuts-unbind"}"#,
+        ] {
+            assert!(!bridge(&mut state, line).ok, "line {line} must fail");
+        }
+    }
+
+    #[test]
+    fn pointer_warp_and_state_over_the_bridge() {
+        let (_display, mut state) = two_output_state();
+        let response = bridge(&mut state, r#"{"v":1,"op":"pointer-warp","x":100,"y":120}"#);
+        assert!(response.ok);
+        let pointer = response.pointer.expect("pointer");
+        assert_eq!((pointer.x, pointer.y), (100.0, 120.0));
+        assert!(!pointer.clamped);
+        assert_eq!(state.pointer_location.x, 100.0);
+        let response = bridge(&mut state, r#"{"v":1,"op":"pointer-state"}"#);
+        assert_eq!(response.pointer.expect("pointer").y, 120.0);
+        // Off the union: clamped, and the reply says so.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"pointer-warp","x":99999,"y":-50}"#,
+        );
+        let pointer = response.pointer.expect("pointer");
+        assert!(pointer.clamped);
+        assert_eq!(pointer.requested_x, 99999.0);
+        // Output centre by name and primary target.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"pointer-warp","output":"SEVYN-1"}"#,
+        );
+        assert!(response.ok);
+        assert_eq!(response.pointer.expect("pointer").target, "output");
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"pointer-warp","target":"primary-output"}"#,
+        );
+        assert!(response.ok);
+        // Ambiguous / unknown aims refuse and move nothing.
+        let before = state.pointer_location;
+        for line in [
+            r#"{"v":1,"op":"pointer-warp"}"#,
+            r#"{"v":1,"op":"pointer-warp","x":10}"#,
+            r#"{"v":1,"op":"pointer-warp","x":10,"y":10,"output":"SEVYN-1"}"#,
+            r#"{"v":1,"op":"pointer-warp","output":"SEVYN-99"}"#,
+            r#"{"v":1,"op":"pointer-warp","surface_id":99}"#,
+            r#"{"v":1,"op":"pointer-warp","target":"focused-window"}"#,
+            r#"{"v":1,"op":"pointer-warp","target":"moon"}"#,
+        ] {
+            assert!(!bridge(&mut state, line).ok, "line {line} must fail");
+        }
+        assert_eq!(state.pointer_location, before);
+    }
+
     fn bridge_as(
         state: &mut GenesisState,
         line: &str,
