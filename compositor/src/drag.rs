@@ -22,18 +22,19 @@
 //!   are refused (see `drag_target_for_hit`).
 //! * Markers: `DRAG STARTED` / `DRAG TARGET` / `DRAG DROPPED`.
 //!
-//! Two things are deliberately NOT here. Server-initiated drags
-//! (`start_dnd` — the compositor dragging an item OUT, e.g. the
-//! Shell dragging from the dock) stay on the empty defaults: they
-//! need a bridge op to start a server drag plus the `send` data
-//! path, and no Shell caller exists yet. And there is no bridge op
-//! for a drag in flight: the Shell learns about a drag the same way
-//! every client does, from the data-device events on its own
-//! surfaces.
+//! Server-initiated drags (`start_dnd` — the compositor dragging
+//! an item OUT, e.g. the Shell dragging a file from the dock into
+//! an app) run through the bridge `drag-start` op: the Shell
+//! calls it while its pointer/touch press is still held, Genesis
+//! owns the payload and serves it on `send`, and the outcome
+//! returns as unsolicited `drag-*` bridge events. The same
+//! eligibility policy and drop highlight apply — a server drag is
+//! a drag, only the source differs.
 
 use std::collections::HashMap;
 
 use smithay::{
+    backend::input::TouchSlot,
     backend::{
         allocator::Fourcc,
         renderer::{
@@ -46,13 +47,18 @@ use smithay::{
         },
     },
     desktop::layer_map_for_output,
+    input::{
+        pointer::GrabStartData as PointerGrabStartData, touch::GrabStartData as TouchGrabStartData,
+    },
     reexports::wayland_server::{
-        protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
+        protocol::{
+            wl_data_device_manager::DndAction, wl_data_source::WlDataSource, wl_surface::WlSurface,
+        },
         Resource,
     },
     utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transform},
     wayland::selection::data_device::{
-        with_source_metadata, ClientDndGrabHandler, ServerDndGrabHandler,
+        start_dnd, with_source_metadata, ClientDndGrabHandler, ServerDndGrabHandler, SourceMetadata,
     },
 };
 
@@ -116,7 +122,122 @@ pub struct DragTarget {
 #[derive(Debug, Default)]
 pub struct DragState {
     pub active: Option<Drag>,
+    /// The live server-initiated drag's payload, if any. Kept
+    /// after `dropped` until `finished`/`cancelled` — the target
+    /// reads the data after the drop, not during it.
+    pub server: Option<ServerDrag>,
+    /// The pointer press currently held, if any — the anchor a
+    /// server drag starts from. Tracked here because a press on a
+    /// layer surface (the Shell dock) sets no Smithay grab, so
+    /// `grab_start_data` alone would refuse every real Shell
+    /// drag-out. Recorded on press, cleared on release.
+    pub pointer_press: Option<PointerGrabStartData<GenesisState>>,
+    /// The first touch point currently held, same role for touch.
+    pub touch_press: Option<TouchGrabStartData<GenesisState>>,
     highlight_buffers: HashMap<(i32, i32, i32), MemoryRenderBuffer>,
+}
+
+/// One representation in a server drag: a MIME type and its bytes
+/// (text-shaped — `text/plain`, `text/uri-list`, an app id; the
+/// bridge line cap bounds the total, see `validate_server_drag`).
+#[derive(Debug, Clone)]
+pub struct ServerDragItem {
+    pub mime: String,
+    pub data: String,
+}
+
+/// A server-initiated drag in flight (bridge `drag-start`).
+#[derive(Debug)]
+pub struct ServerDrag {
+    pub items: Vec<ServerDragItem>,
+    /// The MIME type the current target accepted, if any.
+    pub accepted: Option<String>,
+    /// The action the current target chose.
+    pub action: DndAction,
+}
+
+/// Payload bounds for a server drag: the bridge line cap is 4 KB,
+/// so the payload must leave room for the JSON around it.
+pub const MAX_SERVER_DRAG_ITEMS: usize = 8;
+pub const MAX_SERVER_DRAG_BYTES: usize = 3072;
+
+/// Validate a server-drag payload + action names. Pure, so the
+/// bridge op's refusals are unit-tested without a seat. MIME types
+/// must be `type/subtype` tokens (they ride markers and bridge
+/// events unescaped); actions are `copy` / `move` / `ask`.
+pub fn validate_server_drag(
+    items: &[ServerDragItem],
+    actions: &[String],
+) -> Result<DndAction, &'static str> {
+    if items.is_empty() || items.len() > MAX_SERVER_DRAG_ITEMS {
+        return Err("malformed request");
+    }
+    let mut total = 0usize;
+    for item in items {
+        total += item.mime.len() + item.data.len();
+        let (ty, sub) = item.mime.split_once('/').ok_or("malformed request")?;
+        let token = |t: &str| {
+            !t.is_empty()
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "!#$&^_.+-".contains(c))
+        };
+        if !token(ty) || !token(sub) || item.data.is_empty() {
+            return Err("malformed request");
+        }
+    }
+    if total > MAX_SERVER_DRAG_BYTES {
+        return Err("drag payload too large");
+    }
+    if actions.is_empty() {
+        return Err("malformed request");
+    }
+    let mut action = DndAction::empty();
+    for name in actions {
+        action |= match name.as_str() {
+            "copy" => DndAction::Copy,
+            "move" => DndAction::Move,
+            "ask" => DndAction::Ask,
+            _ => return Err("malformed request"),
+        };
+    }
+    Ok(action)
+}
+
+/// The bridge `drag-start` payload:
+/// `{"items":[{"mime":"text/uri-list","data":"file:///…\r\n"}],
+///   "actions":["copy","move"]}`.
+#[derive(Debug, serde::Deserialize)]
+pub struct ServerDragRequest {
+    pub items: Vec<ServerDragItemJson>,
+    pub actions: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ServerDragItemJson {
+    pub mime: String,
+    pub data: String,
+}
+
+/// The `drag-state` reply shape.
+#[derive(Debug, serde::Serialize)]
+pub struct DragStateJson {
+    pub active: bool,
+    pub server: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<String>,
+    pub action: String,
+}
+
+fn action_name(action: DndAction) -> &'static str {
+    if action.contains(DndAction::Copy) {
+        "copy"
+    } else if action.contains(DndAction::Move) {
+        "move"
+    } else if action.contains(DndAction::Ask) {
+        "ask"
+    } else {
+        "none"
+    }
 }
 
 /// Whether two targets are the same drop (surface + rect): the
@@ -244,6 +365,150 @@ impl GenesisState {
             .active
             .as_ref()
             .is_some_and(|drag| drag.icon.is_some())
+    }
+
+    /// Record a pointer press as the held-press anchor for a
+    /// possible server drag; a release of that button clears it.
+    pub fn note_pointer_button(
+        &mut self,
+        button: u32,
+        pressed: bool,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+    ) {
+        if pressed {
+            self.drag.pointer_press = Some(PointerGrabStartData {
+                focus,
+                button,
+                location: self.pointer_location,
+            });
+        } else if self
+            .drag
+            .pointer_press
+            .as_ref()
+            .is_some_and(|press| press.button == button)
+        {
+            self.drag.pointer_press = None;
+        }
+    }
+
+    /// Record the first held touch point as the touch anchor; its
+    /// release (or a cancel) clears it.
+    pub fn note_touch_down(
+        &mut self,
+        slot: TouchSlot,
+        location: Point<f64, Logical>,
+        focus: Option<(WlSurface, Point<f64, Logical>)>,
+    ) {
+        if self.drag.touch_press.is_none() {
+            self.drag.touch_press = Some(TouchGrabStartData {
+                focus,
+                slot,
+                location,
+            });
+        }
+    }
+
+    pub fn note_touch_up(&mut self, slot: TouchSlot) {
+        if self
+            .drag
+            .touch_press
+            .as_ref()
+            .is_some_and(|press| press.slot == slot)
+        {
+            self.drag.touch_press = None;
+        }
+    }
+
+    /// Start a server-initiated drag (bridge `drag-start`): the
+    /// Shell drags an item OUT of its own surface into a client.
+    /// The press that began the drag must still be held — the
+    /// tracked held press (`drag.pointer_press` / `touch_press`),
+    /// pointer first, then touch — so a drag can never start from
+    /// thin air, only from a real press the user is holding. Refused while
+    /// locked, while any drag is already in flight, or with no
+    /// press held. The payload is served by `ServerDndGrabHandler
+    /// ::send`; the outcome rides `pending_bridge_events`.
+    pub fn start_server_drag(
+        &mut self,
+        items: Vec<ServerDragItem>,
+        actions: &[String],
+    ) -> Result<(), &'static str> {
+        let action = validate_server_drag(&items, actions)?;
+        if self.is_locked() {
+            return Err("refused: locked");
+        }
+        if self.drag.active.is_some() || self.drag.server.is_some() {
+            return Err("drag already in progress");
+        }
+        let pointer_start = self
+            .drag
+            .pointer_press
+            .clone()
+            .or_else(|| self.pointer.grab_start_data());
+        let touch_start = if pointer_start.is_none() {
+            self.drag
+                .touch_press
+                .clone()
+                .or_else(|| self.touch.grab_start_data())
+        } else {
+            None
+        };
+        if pointer_start.is_none() && touch_start.is_none() {
+            return Err("no press held");
+        }
+        let mime_types: Vec<String> = items.iter().map(|item| item.mime.clone()).collect();
+        self.drag.server = Some(ServerDrag {
+            items,
+            accepted: None,
+            action: DndAction::empty(),
+        });
+        self.drag.active = Some(Drag {
+            icon: None,
+            target: None,
+            position: self.pointer_location,
+        });
+        marker!(
+            "SERVER DRAG STARTED mime={} actions={}",
+            mime_types.join(","),
+            actions.join(",")
+        );
+        let serial = self.next_serial();
+        let dh = self.dh.clone();
+        let seat = self.seat.clone();
+        start_dnd(
+            &dh,
+            &seat,
+            self,
+            serial,
+            pointer_start,
+            touch_start,
+            SourceMetadata {
+                mime_types,
+                dnd_action: action,
+            },
+        );
+        self.needs_redraw = true;
+        Ok(())
+    }
+
+    pub fn drag_state_json(&self) -> DragStateJson {
+        DragStateJson {
+            active: self.drag.active.is_some(),
+            server: self.drag.server.is_some(),
+            accepted: self.drag.server.as_ref().and_then(|s| s.accepted.clone()),
+            action: action_name(
+                self.drag
+                    .server
+                    .as_ref()
+                    .map(|s| s.action)
+                    .unwrap_or(DndAction::empty()),
+            )
+            .to_string(),
+        }
+    }
+
+    fn queue_drag_event(&mut self, event: String) {
+        self.pending_bridge_events.push(event);
     }
 
     /// The drop target for a hit, if the hit is an eligible surface:
@@ -507,11 +772,109 @@ impl ClientDndGrabHandler for GenesisState {
     }
 }
 
-/// Server-initiated drags (`start_dnd`) are not this piece: the
-/// compositor never starts a drag itself yet (dragging OUT of the
-/// dock/Files needs a bridge op + the `send` data path). The empty
-/// defaults stay, documented — not a silent gap.
-impl ServerDndGrabHandler for GenesisState {}
+/// Server-initiated drags: Genesis owns the payload (bridge
+/// `drag-start`), serves it on `send`, and reports the negotiation
+/// and outcome to the Shell as unsolicited bridge events —
+/// `drag-accepted` / `drag-action` / `drag-dropped` /
+/// `drag-cancelled` / `drag-finished`. Payload bytes are never
+/// logged (MIME types only, the clipboard rule).
+impl ServerDndGrabHandler for GenesisState {
+    fn accept(&mut self, mime_type: Option<String>, _seat: smithay::input::Seat<Self>) {
+        if let Some(server) = &mut self.drag.server {
+            server.accepted = mime_type.clone();
+        }
+        let mime = mime_type.as_deref().unwrap_or("(none)");
+        marker!("SERVER DRAG ACCEPTED mime={mime}");
+        self.queue_drag_event(format!(
+            "{{\"v\":1,\"event\":\"drag-accepted\",\"mime\":{}}}",
+            mime_type
+                .as_deref()
+                .map(|m| format!("\"{m}\""))
+                .unwrap_or_else(|| "null".to_string())
+        ));
+    }
+
+    fn action(&mut self, action: DndAction, _seat: smithay::input::Seat<Self>) {
+        if let Some(server) = &mut self.drag.server {
+            server.action = action;
+        }
+        marker!("SERVER DRAG ACTION {}", action_name(action));
+        self.queue_drag_event(format!(
+            "{{\"v\":1,\"event\":\"drag-action\",\"action\":\"{}\"}}",
+            action_name(action)
+        ));
+    }
+
+    fn dropped(&mut self, _seat: smithay::input::Seat<Self>) {
+        // The highlight/icon tracking ends at the drop; the payload
+        // stays until finished/cancelled (the target reads after).
+        let label = DragTarget::label(&self.drag.active.as_ref().and_then(|d| d.target.clone()));
+        self.drag.active = None;
+        let (accepted, action) = self
+            .drag
+            .server
+            .as_ref()
+            .map(|s| (s.accepted.clone(), s.action))
+            .unwrap_or((None, DndAction::empty()));
+        marker!(
+            "SERVER DRAG DROPPED target={label} mime={} action={}",
+            accepted.as_deref().unwrap_or("(none)"),
+            action_name(action)
+        );
+        self.queue_drag_event(format!(
+            "{{\"v\":1,\"event\":\"drag-dropped\",\"mime\":{},\"action\":\"{}\"}}",
+            accepted
+                .as_deref()
+                .map(|m| format!("\"{m}\""))
+                .unwrap_or_else(|| "null".to_string()),
+            action_name(action)
+        ));
+        self.needs_redraw = true;
+    }
+
+    fn cancelled(&mut self, _seat: smithay::input::Seat<Self>) {
+        self.drag.active = None;
+        self.drag.server = None;
+        marker!("SERVER DRAG CANCELLED");
+        self.queue_drag_event("{\"v\":1,\"event\":\"drag-cancelled\"}".to_string());
+        self.needs_redraw = true;
+    }
+
+    fn send(
+        &mut self,
+        mime_type: String,
+        fd: std::os::unix::io::OwnedFd,
+        _seat: smithay::input::Seat<Self>,
+    ) {
+        use std::io::Write;
+        let data = self.drag.server.as_ref().and_then(|server| {
+            server
+                .items
+                .iter()
+                .find(|item| item.mime == mime_type)
+                .map(|item| item.data.clone())
+        });
+        match data {
+            Some(data) => {
+                marker!("SERVER DRAG SEND mime={mime_type} bytes={}", data.len());
+                // Bounded payload (<= 3 KB) fits the pipe buffer;
+                // a failed write is the target's problem, never a
+                // compositor stall.
+                let mut file = std::fs::File::from(fd);
+                let _ = file.write_all(data.as_bytes());
+            }
+            None => marker!("SERVER DRAG SEND REFUSED mime={mime_type}"),
+        }
+    }
+
+    fn finished(&mut self, _seat: smithay::input::Seat<Self>) {
+        self.drag.active = None;
+        self.drag.server = None;
+        marker!("SERVER DRAG FINISHED");
+        self.queue_drag_event("{\"v\":1,\"event\":\"drag-finished\"}".to_string());
+        self.needs_redraw = true;
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -536,6 +899,32 @@ mod tests {
         // Outside the rounded corner: transparent.
         let off = (0 * 100 + 0) * 4;
         assert_eq!(pixels[off + 3], 0);
+    }
+
+    #[test]
+    fn server_drag_validation() {
+        let item = |mime: &str, data: &str| ServerDragItem {
+            mime: mime.to_string(),
+            data: data.to_string(),
+        };
+        let copy = vec!["copy".to_string()];
+        assert!(validate_server_drag(&[item("text/uri-list", "file:///a\r\n")], &copy).is_ok());
+        assert!(validate_server_drag(&[item("text/plain;charset=utf-8", "hi")], &copy).is_err());
+        assert!(validate_server_drag(&[item("text/plain", "")], &copy).is_err());
+        assert!(validate_server_drag(&[], &copy).is_err());
+        assert!(validate_server_drag(&[item("text/plain", "hi")], &[]).is_err());
+        assert!(validate_server_drag(&[item("text/plain", "hi")], &["link".to_string()]).is_err());
+        let big = "x".repeat(MAX_SERVER_DRAG_BYTES);
+        assert_eq!(
+            validate_server_drag(&[item("text/plain", &big)], &copy),
+            Err("drag payload too large")
+        );
+        let action = validate_server_drag(
+            &[item("text/plain", "hi")],
+            &["copy".to_string(), "move".to_string()],
+        )
+        .unwrap();
+        assert!(action.contains(DndAction::Copy) && action.contains(DndAction::Move));
     }
 
     #[test]

@@ -345,6 +345,9 @@ struct BridgeRequest {
     /// `"primary-output"`; absent aims by `x`/`y`, `surface_id` /
     /// `session`, or `output` — see `pointer_warp.rs`).
     target: Option<String>,
+    /// The server-drag payload, for `drag-start` only (see
+    /// `drag.rs`).
+    drag: Option<crate::drag::ServerDragRequest>,
 }
 
 /// One output in a `display-status` reply.
@@ -525,6 +528,10 @@ struct BridgeResponse {
     /// the workspace index and `windows` its windows' states.
     #[serde(skip_serializing_if = "Option::is_none")]
     tiling: Option<bool>,
+    /// The drag state, for `drag-start` / `drag-state` only (see
+    /// `drag.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drag: Option<crate::drag::DragStateJson>,
 }
 
 /// The animation config, for `animation-config` replies (C9): the
@@ -570,6 +577,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -604,6 +612,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -638,6 +647,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -672,6 +682,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -717,6 +728,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -757,6 +769,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -793,6 +806,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -830,6 +844,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: Some(status.enabled),
+            drag: None,
         }
     }
 
@@ -866,6 +881,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -902,6 +918,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -945,6 +962,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -979,6 +997,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -1013,6 +1032,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -1047,6 +1067,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -1081,6 +1102,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -1115,6 +1137,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -1151,6 +1174,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -1187,6 +1211,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 
@@ -1224,6 +1249,7 @@ impl BridgeResponse {
             shortcuts: None,
             pointer: None,
             tiling: None,
+            drag: None,
         }
     }
 }
@@ -1245,6 +1271,12 @@ impl BridgeResponse {
     fn pointer_ok(op: &str, pointer: crate::pointer_warp::PointerJson) -> Self {
         let mut response = Self::ok(op, None);
         response.pointer = Some(pointer);
+        response
+    }
+
+    fn drag_ok(op: &str, drag: crate::drag::DragStateJson) -> Self {
+        let mut response = Self::ok(op, None);
+        response.drag = Some(drag);
         response
     }
 }
@@ -3185,6 +3217,39 @@ fn handle_bridge_request(
                 Err(error) => Some(BridgeResponse::err("pointer-warp", error)),
             }
         }
+        // Server-initiated drag-and-drop (see `drag.rs`): the Shell
+        // drags an item OUT of its own surface while its press is
+        // held — `{"v":1,"op":"drag-start","drag":{"items":
+        // [{"mime":"text/uri-list","data":"file:///…\r\n"}],
+        // "actions":["copy"]}}`. Genesis owns the payload, serves
+        // it on the target's `receive`, and reports the outcome as
+        // unsolicited `drag-accepted` / `drag-action` /
+        // `drag-dropped` / `drag-cancelled` / `drag-finished`
+        // events. `drag-state` is the read-only query.
+        "drag-start" => {
+            let Some(drag) = request.drag else {
+                return Some(BridgeResponse::err("drag-start", "malformed request"));
+            };
+            let items = drag
+                .items
+                .into_iter()
+                .map(|item| crate::drag::ServerDragItem {
+                    mime: item.mime,
+                    data: item.data,
+                })
+                .collect();
+            match state.start_server_drag(items, &drag.actions) {
+                Ok(()) => Some(BridgeResponse::drag_ok(
+                    "drag-start",
+                    state.drag_state_json(),
+                )),
+                Err(error) => Some(BridgeResponse::err("drag-start", error)),
+            }
+        }
+        "drag-state" => Some(BridgeResponse::drag_ok(
+            "drag-state",
+            state.drag_state_json(),
+        )),
         _ => Some(BridgeResponse::err(&request.op, "unknown op")),
     }
 }

@@ -735,10 +735,10 @@ pub struct GenesisState {
     /// name (at most the open overview's buffer — see
     /// `insert_overview_elements` in `overview.rs`).
     pub overview_buffers: HashMap<String, crate::overview::CachedOverviewBuffer>,
-    /// The three-finger swipe-up tracker (see `overview.rs`): the
-    /// input path feeds it touch events, and it reports when the
-    /// gesture fires.
-    pub swipe_tracker: crate::overview::TouchSwipeTracker,
+    /// The multi-touch gesture recognizer (see
+    /// `touch_gestures.rs`): the input path feeds it touch events
+    /// and acts on the gesture it returns.
+    pub touch_gestures: crate::touch_gestures::TouchGestureRecognizer,
 
     // --- Phase C11: drag-and-drop (see `drag.rs`).
     /// The live drag, if any, plus the rasterized drop-highlight
@@ -1596,7 +1596,7 @@ impl GenesisState {
             overview: None,
             switcher_buffers: HashMap::new(),
             overview_buffers: HashMap::new(),
-            swipe_tracker: crate::overview::TouchSwipeTracker::default(),
+            touch_gestures: crate::touch_gestures::TouchGestureRecognizer::default(),
             drag: crate::drag::DragState::default(),
             tiling: crate::tiling::TilingState::default(),
             animations: crate::animation::AnimationState::default(),
