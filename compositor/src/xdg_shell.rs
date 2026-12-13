@@ -21,7 +21,7 @@ use smithay::{
         protocol::{wl_output::WlOutput, wl_seat::WlSeat},
         Resource,
     },
-    utils::Serial,
+    utils::{Logical, Point, Rectangle, Serial},
     wayland::{
         compositor::with_states,
         shell::xdg::{
@@ -216,7 +216,7 @@ impl XdgShellHandler for GenesisState {
         self.manager_set_fullscreen(id, false);
     }
 
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         if let Err(err) = self
             .popup_manager
             .track_popup(PopupKind::Xdg(surface.clone()))
@@ -224,6 +224,14 @@ impl XdgShellHandler for GenesisState {
             marker!("POPUP TRACK FAILED error={err:?}");
             return;
         }
+        // Gap fill 3: the positioner's geometry, constrained to
+        // the output union — a popup anchored near an edge is
+        // pulled back on-screen instead of hanging off it.
+        let geometry = self.constrain_popup(&surface, &positioner);
+        surface.with_pending_state(|state| {
+            state.geometry = geometry;
+            state.positioner = positioner;
+        });
         if let Err(err) = surface.send_configure() {
             marker!("POPUP CONFIGURE FAILED error={err:?}");
         }
@@ -260,14 +268,34 @@ impl XdgShellHandler for GenesisState {
 
     fn reposition_request(
         &mut self,
-        _surface: PopupSurface,
-        _positioner: PositionerState,
-        _token: u32,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
     ) {
-        // Stage 2 has no repositioning policy: popups stay where the
-        // compositor first placed them. A reposition request is
-        // acknowledged implicitly by not sending a new configure — the
-        // client keeps the last configure it received.
+        // Gap fill 3: a real reposition. The new positioner's
+        // geometry (constrained to the output union, like
+        // `new_popup`) becomes the pending state and
+        // `send_repositioned` confirms it with the client's token
+        // — the configure + `repositioned` pair the protocol
+        // requires before the new position takes effect. Before
+        // this the request was silently dropped and the popup
+        // stayed where it first landed.
+        let geometry = self.constrain_popup(&surface, &positioner);
+        surface.with_pending_state(|state| {
+            state.geometry = geometry;
+            state.positioner = positioner;
+        });
+        match surface.send_repositioned(token) {
+            Ok(_) => marker!(
+                "POPUP REPOSITIONED x={} y={} w={} h={}",
+                geometry.loc.x,
+                geometry.loc.y,
+                geometry.size.w,
+                geometry.size.h
+            ),
+            Err(err) => marker!("POPUP REPOSITION FAILED error={err:?}"),
+        }
+        self.needs_redraw = true;
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
@@ -321,5 +349,99 @@ impl GenesisState {
                 }
             );
         }
+    }
+}
+
+/// Clamp a popup geometry (parent-relative) so the popup sits
+/// inside the output union (global), given the parent's global
+/// location. A popup larger than the union pins to the union's
+/// top-left. Pure, so the constraint is unit-testable without a
+/// client.
+pub fn constrain_popup_geometry(
+    geometry: Rectangle<i32, Logical>,
+    parent_location: Point<i32, Logical>,
+    union: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let global = Point::from((
+        parent_location.x + geometry.loc.x,
+        parent_location.y + geometry.loc.y,
+    ));
+    let max_x = (union.loc.x + union.size.w - geometry.size.w).max(union.loc.x);
+    let max_y = (union.loc.y + union.size.h - geometry.size.h).max(union.loc.y);
+    let clamped = Point::from((
+        global.x.clamp(union.loc.x, max_x),
+        global.y.clamp(union.loc.y, max_y),
+    ));
+    Rectangle::new(
+        Point::from((clamped.x - parent_location.x, clamped.y - parent_location.y)),
+        geometry.size,
+    )
+}
+
+impl GenesisState {
+    /// The constrained geometry for a popup under `positioner`:
+    /// the positioner's own geometry, pulled inside the output
+    /// union. The parent location comes from the registry window
+    /// owning the parent surface; an unknown parent (a layer
+    /// popup) constrains against the union origin.
+    fn constrain_popup(
+        &self,
+        surface: &PopupSurface,
+        positioner: &PositionerState,
+    ) -> Rectangle<i32, Logical> {
+        let geometry = positioner.get_geometry();
+        let parent_location = surface
+            .get_parent_surface()
+            .and_then(|parent| {
+                self.registry
+                    .records()
+                    .iter()
+                    .find(|record| record.wl_surface() == &parent)
+                    .and_then(|record| self.space.element_location(&record.window))
+            })
+            .unwrap_or(Point::from((0, 0)));
+        constrain_popup_geometry(geometry, parent_location, self.union_rect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::utils::Size;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new(Point::from((x, y)), Size::from((w, h)))
+    }
+
+    #[test]
+    fn popup_inside_union_is_unchanged() {
+        let geometry = rect(10, 20, 200, 100);
+        assert_eq!(
+            constrain_popup_geometry(geometry, Point::from((100, 100)), rect(0, 0, 1280, 800)),
+            geometry
+        );
+    }
+
+    #[test]
+    fn popup_past_right_and_bottom_edges_pulls_back() {
+        // Parent at (1100, 700), popup 200x100 at parent-relative
+        // (50, 50): global (1150, 750) hangs off the 1280x800
+        // union; it pulls back to global (1080, 700).
+        let clamped = constrain_popup_geometry(
+            rect(50, 50, 200, 100),
+            Point::from((1100, 700)),
+            rect(0, 0, 1280, 800),
+        );
+        assert_eq!(clamped, rect(-20, 0, 200, 100));
+    }
+
+    #[test]
+    fn popup_larger_than_union_pins_to_origin() {
+        let clamped = constrain_popup_geometry(
+            rect(30, 30, 2000, 1000),
+            Point::from((0, 0)),
+            rect(0, 0, 1280, 800),
+        );
+        assert_eq!(clamped, rect(0, 0, 2000, 1000));
     }
 }

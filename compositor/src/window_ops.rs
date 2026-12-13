@@ -348,6 +348,76 @@ impl GenesisState {
         self.window_status(surface_id)
     }
 
+    /// Center a window in its output's work area (bridge op
+    /// `window-center`, gap fill 3). Same refusals as
+    /// `window_move`: a minimized window restores first, a
+    /// maximized / fullscreen window is refused. Does not raise
+    /// or focus — pure geometry, like a move.
+    pub(crate) fn window_center(
+        &mut self,
+        surface_id: u64,
+    ) -> Result<WindowStatus, &'static str> {
+        let window = self.op_window(surface_id)?;
+        if self.manager_is_maximized(surface_id) {
+            return Err("window maximized");
+        }
+        if self.manager_is_fullscreen(surface_id) {
+            return Err("window fullscreen");
+        }
+        if self.manager_is_minimized(surface_id) {
+            self.manager_set_minimized(surface_id, false);
+        }
+        self.clear_snap(surface_id);
+        self.cancel_animation(surface_id);
+        let output = self.output_for_window(&window);
+        let work = self.work_area_for(&output);
+        let frame_size = crate::server::frame_size_for_client(window.geometry().size);
+        let location = crate::server::centered_location(work, frame_size);
+        self.space.map_element(window, location, false);
+        self.needs_redraw = true;
+        marker!(
+            "WINDOW CENTER id={surface_id} x={} y={}",
+            location.x,
+            location.y
+        );
+        self.window_status(surface_id)
+    }
+
+    /// Send a window to the back of the stacking order (bridge op
+    /// `window-send-to-back`, gap fill 3): every other window ends
+    /// up above it. Smithay's `Space` has raise but no lower, so
+    /// the others are raised in their current order — the target
+    /// sinks to the bottom of its band and the rest keep their
+    /// relative order. An always-on-top window loses the flag
+    /// first (back means back). If the sent window had keyboard
+    /// focus, focus passes to the new topmost window, so keys
+    /// never go to a buried window.
+    pub(crate) fn window_send_to_back(
+        &mut self,
+        surface_id: u64,
+    ) -> Result<WindowStatus, &'static str> {
+        let window = self.op_window(surface_id)?;
+        if self.manager_is_always_on_top(surface_id) {
+            self.manager_set_always_on_top(surface_id, false);
+        }
+        let others: Vec<smithay::desktop::Window> = self
+            .space
+            .elements()
+            .filter(|element| *element != &window)
+            .cloned()
+            .collect();
+        for other in &others {
+            self.space.raise_element(other, false);
+        }
+        if self.keyboard_focus_id == Some(surface_id) {
+            let topmost = self.space.elements().next_back().cloned();
+            self.set_keyboard_focus(topmost.as_ref());
+        }
+        self.needs_redraw = true;
+        marker!("WINDOW SEND TO BACK id={surface_id}");
+        self.window_status(surface_id)
+    }
+
     /// Minimize a window (manager bookkeeping + unmap).
     pub(crate) fn window_minimize(
         &mut self,

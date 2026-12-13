@@ -287,8 +287,11 @@ struct BridgeRequest {
     /// only (see `accessibility.rs` `apply_accessibility_set`).
     accessibility: Option<serde_json::Value>,
     /// The lid policy, for `power-lid-policy` only (`"sleep"` /
-    /// `"clamshell"`).
+    /// `"clamshell"`) / the placement policy, for
+    /// `placement-policy` only (`"cascade"` / `"center"`).
     policy: Option<String>,
+    /// The accent color, for `menu-appearance` only (`"#RRGGBB"`).
+    accent: Option<String>,
     /// The lid state, for `lid-simulate` only (`true` = closed).
     closed: Option<bool>,
     /// A simulated external display, for `lid-simulate` only (test
@@ -2166,6 +2169,59 @@ fn handle_bridge_request(
                 Err(error) => Some(BridgeResponse::err("window-status", error)),
             }
         }
+        // Center + send-to-back (gap fill 3, see `window_ops.rs`):
+        // `window-center` centers the named window in its work
+        // area; `window-send-to-back` sinks it below every other
+        // window (focus passes to the new topmost). Named by
+        // `surface_id` / `session` like the other window ops.
+        "window-center" => {
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-center", error)),
+                };
+            match state.window_center(surface_id) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-center",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-center", error)),
+            }
+        }
+        "window-send-to-back" => {
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        return Some(BridgeResponse::err("window-send-to-back", error));
+                    }
+                };
+            match state.window_send_to_back(surface_id) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-send-to-back",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-send-to-back", error)),
+            }
+        }
+        // Placement policy (gap fill 3, see `server.rs`):
+        // `placement-policy` with `"policy": "cascade" | "center"`
+        // sets where new windows land. Remembered per-app
+        // locations restore regardless of policy.
+        "placement-policy" => {
+            let Some(policy) = request
+                .policy
+                .as_deref()
+                .and_then(crate::server::PlacementPolicy::parse)
+            else {
+                return Some(BridgeResponse::err("placement-policy", "malformed request"));
+            };
+            state.placement_policy = policy;
+            crate::marker!("PLACEMENT POLICY {}", policy.as_str());
+            Some(BridgeResponse::ok("placement-policy", request.session))
+        }
         // Always-on-top (Phase C8, see `always_on_top.rs`):
         // `window-always-on-top` sets / clears the flag; the reply
         // carries the window's resulting state. A missing
@@ -2497,6 +2553,39 @@ fn handle_bridge_request(
             state.needs_redraw = true;
             Some(BridgeResponse::ok("menu-close", Some(session)))
         }
+        // Menu appearance (gap fill 3, see `menu.rs`): the Shell
+        // sends the user's light/dark mode and accent —
+        // `{"op": "menu-appearance", "mode": "light",
+        // "accent": "#5B5BD6"}`. Either field may be sent alone;
+        // the other keeps its current value. An unknown mode or a
+        // non-`#RRGGBB` accent is "malformed request" and nothing
+        // changes. Applies instantly, including to an open menu.
+        "menu-appearance" => {
+            if request.mode.is_none() && request.accent.is_none() {
+                return Some(BridgeResponse::err("menu-appearance", "malformed request"));
+            }
+            let mut appearance = state.menu_appearance;
+            if let Some(mode) = request.mode.as_deref() {
+                match mode {
+                    "light" => appearance.light = true,
+                    "dark" => appearance.light = false,
+                    _ => {
+                        return Some(BridgeResponse::err(
+                            "menu-appearance",
+                            "malformed request",
+                        ));
+                    }
+                }
+            }
+            if let Some(accent) = request.accent.as_deref() {
+                let Some(accent) = crate::menu::MenuAppearance::parse_accent(accent) else {
+                    return Some(BridgeResponse::err("menu-appearance", "malformed request"));
+                };
+                appearance.accent = accent;
+            }
+            state.set_menu_appearance(appearance);
+            Some(BridgeResponse::ok("menu-appearance", request.session))
+        }
         // Power / lid (Phase C15, see `power.rs`):
         // `{"v": 1, "op": "power-state"}` reports the lid, policy,
         // phase, counts and DPMS; `power-suspend` (optional
@@ -2659,6 +2748,19 @@ mod tests {
         assert!(clear.items.is_none());
         let close = parse(r#"{"v":1,"op":"menu-close","session":"runtime:123"}"#);
         assert_eq!(close.op, "menu-close");
+        // Gap fill 3 ops parse with their fields.
+        let appearance =
+            parse(r##"{"v":1,"op":"menu-appearance","mode":"light","accent":"#5B5BD6"}"##);
+        assert_eq!(appearance.op, "menu-appearance");
+        assert_eq!(appearance.mode.as_deref(), Some("light"));
+        assert_eq!(appearance.accent.as_deref(), Some("#5B5BD6"));
+        let center = parse(r#"{"v":1,"op":"window-center","surface_id":7}"#);
+        assert_eq!(center.op, "window-center");
+        let back = parse(r#"{"v":1,"op":"window-send-to-back","surface_id":7}"#);
+        assert_eq!(back.op, "window-send-to-back");
+        let policy = parse(r#"{"v":1,"op":"placement-policy","policy":"center"}"#);
+        assert_eq!(policy.op, "placement-policy");
+        assert_eq!(policy.policy.as_deref(), Some("center"));
         assert!(close.menu.is_none());
     }
 

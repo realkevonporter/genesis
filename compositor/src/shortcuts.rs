@@ -4,10 +4,13 @@
 //! Small pure pieces the keyboard filter (`input.rs`) consults,
 //! kept here so they are unit-testable without a compositor:
 //!
-//! * the menu-shortcut parser — the glyph strings the Shell puts in
-//!   `menu-set` (`"⌘Q"`, `"⌃←"`, `"⇧⌘S"`) become (modifiers, keysym)
-//!   pairs, so a registered shortcut can shadow a global key (the
-//!   menu arm of the "app wins when focused" rule, decision 3);
+//! * the menu-shortcut parser + dispatch — the glyph strings the
+//!   Shell puts in `menu-set` (`"⌘Q"`, `"⌃←"`, `"⇧⌘S"`) become
+//!   (modifiers, keysym) pairs, and pressing one while its app is
+//!   focused queues the same `menu-picked` a click would (gap
+//!   fill 3; this subsumes the menu arm of the "app wins when
+//!   focused" rule, decision 3 — the app's item runs, the global
+//!   chord does not);
 //! * the launcher event — the `launcher-requested` bridge event the
 //!   filter queues on Cmd+Space (C10 follow-up);
 //! * the screenshot / volume / brightness events —
@@ -189,33 +192,45 @@ fn parse_key_token(token: &str, shift: bool) -> Option<Keysym> {
     }
 }
 
-/// The menu arm of the "app wins when focused" rule (Kevon,
-/// decision 3): does the focused window's session have a menu
-/// shortcut for this exact key? The chain is the focused surface's
-/// registry record → its session → that session's registered menus,
+/// The menu shortcut this key dispatches, if any (gap fill 3):
+/// `(session, menu_id, item_id)` for the focused window's session,
 /// searched recursively through submenus. Disabled items and
-/// separators are skipped — a disabled item's shortcut cannot act,
-/// so it cannot shadow. No focused window, no registry record, or
-/// no menus for the session means no match.
+/// separators are skipped — a disabled item's shortcut cannot act.
+/// A chord needs a real modifier (logo / ctrl / alt): a bare or
+/// shift-only shortcut would steal typing, so it never dispatches
+/// (it still renders in the menu). No focused window, no registry
+/// record, or no menus for the session means no dispatch.
+pub fn focused_menu_shortcut_target(
+    state: &GenesisState,
+    keysym: Keysym,
+    modifiers: &ModifiersState,
+) -> Option<(crate::runtime_bridge::SessionId, String, String)> {
+    if !modifiers.logo && !modifiers.ctrl && !modifiers.alt {
+        return None;
+    }
+    let id = state.keyboard_focus_id?;
+    let record = state.registry.get(id)?;
+    let menus = state.menus.get(&record.session)?;
+    for menu in menus.values() {
+        for item in &menu.items {
+            if let Some(item_id) = item_shortcut_target(item, keysym, modifiers) {
+                return Some((record.session.clone(), menu.id.clone(), item_id));
+            }
+        }
+    }
+    None
+}
+
+/// Does the focused window's session have a menu shortcut for this
+/// exact key? The boolean form of
+/// [`focused_menu_shortcut_target`], kept for callers that only
+/// need the conflict answer.
 pub fn focused_menu_shortcut_matches(
     state: &GenesisState,
     keysym: Keysym,
     modifiers: &ModifiersState,
 ) -> bool {
-    let Some(id) = state.keyboard_focus_id else {
-        return false;
-    };
-    let Some(record) = state.registry.get(id) else {
-        return false;
-    };
-    let Some(menus) = state.menus.get(&record.session) else {
-        return false;
-    };
-    menus.values().any(|menu| {
-        menu.items
-            .iter()
-            .any(|item| item_matches(item, keysym, modifiers))
-    })
+    focused_menu_shortcut_target(state, keysym, modifiers).is_some()
 }
 
 /// The text-input arm of the "app wins when focused" rule (gap
@@ -233,26 +248,29 @@ pub fn focused_text_input_active(state: &GenesisState) -> bool {
     record.text_input_active
 }
 
-fn item_matches(item: &crate::menu::MenuItem, keysym: Keysym, modifiers: &ModifiersState) -> bool {
+fn item_shortcut_target(
+    item: &crate::menu::MenuItem,
+    keysym: Keysym,
+    modifiers: &ModifiersState,
+) -> Option<String> {
     if item.separator || item.disabled {
-        return false;
+        return None;
     }
     if let Some(shortcut) = &item.shortcut {
         if let Some((mods, sym)) = parse_menu_shortcut(shortcut) {
             if sym == keysym && mods.matches(modifiers) {
-                return true;
+                return Some(item.id.clone());
             }
         }
     }
     if let Some(submenu) = &item.submenu {
-        if submenu
-            .iter()
-            .any(|sub| item_matches(sub, keysym, modifiers))
-        {
-            return true;
+        for sub in submenu {
+            if let Some(id) = item_shortcut_target(sub, keysym, modifiers) {
+                return Some(id);
+            }
         }
     }
-    false
+    None
 }
 
 impl GenesisState {
@@ -287,6 +305,21 @@ impl GenesisState {
     /// repeat is repeated presses, one step per press.
     pub fn queue_brightness_key_event(&mut self, key: crate::keybindings::BrightnessKey) {
         self.pending_bridge_events.push(brightness_key_event(key));
+    }
+
+    /// Dispatch a menu shortcut (gap fill 3): queue the same
+    /// `menu-picked` a click on the item would queue. Genesis
+    /// never executes the action — the owning app does, exactly
+    /// as with a pick.
+    pub fn dispatch_menu_shortcut(
+        &mut self,
+        session: &crate::runtime_bridge::SessionId,
+        menu_id: &str,
+        item_id: &str,
+    ) {
+        crate::marker!("MENU SHORTCUT menu={menu_id} item={item_id}");
+        self.pending_bridge_events
+            .push(crate::menu::menu_picked_event(session, menu_id, item_id));
     }
 }
 

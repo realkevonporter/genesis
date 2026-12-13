@@ -805,6 +805,9 @@ fn handle_c6_pointer_button(state: &mut GenesisState, button_state: ButtonState)
     false
 }
 
+/// Linux input-event code for the right mouse button (`BTN_RIGHT`).
+const BTN_RIGHT: u32 = 273;
+
 pub fn pointer_button(
     state: &mut GenesisState,
     button: u32,
@@ -830,6 +833,62 @@ pub fn pointer_button(
     // handler only consumes releases while an overlay is still open.
     if handle_c6_pointer_button(state, button_state) {
         return;
+    }
+    // Gap fill 3: right-click is the compositor's context-menu
+    // trigger where Genesis owns the surface — a window frame or
+    // bare desktop. A right-click on client content still forwards
+    // to the client (apps own their content menus and answer with
+    // an inline `menu-open`); a frame press never reaches a client
+    // anyway, and before this it started a move/resize/button
+    // action on ANY button. The press is consumed here: dispatching
+    // it onward would hand it to the just-started menu grab, which
+    // would read it as a pick/click-away on the menu it just opened.
+    if button_state == ButtonState::Pressed
+        && button == BTN_RIGHT
+        && state.open_menu.is_none()
+        && !state.is_locked()
+        && state.switcher.is_none()
+        && state.overview.is_none()
+    {
+        let hit = hit_test(state, state.pointer_location);
+        let frame_window = match &hit {
+            Some(Hit::Frame(window, _)) => Some(window.clone()),
+            _ => None,
+        };
+        if frame_window.is_some() || hit.is_none() {
+            let (x, y) = (
+                state.pointer_location.x as i32,
+                state.pointer_location.y as i32,
+            );
+            let mut opened = false;
+            let mut session = String::new();
+            let mut app_id = String::new();
+            if let Some(window) = &frame_window {
+                let (raise, adopted) = focus_target(state, window);
+                state.space.raise_element(&raise, true);
+                match adopted {
+                    Some(chromium) => state.focus_adopted(&raise, &chromium),
+                    None => state.set_keyboard_focus(Some(&raise)),
+                }
+                if let Some(record) = state
+                    .registry
+                    .records()
+                    .iter()
+                    .find(|record| record.window == *window)
+                {
+                    session = record.session.to_string();
+                    app_id = record.app_id.clone();
+                    opened = state.open_context_menu(&record.session.clone(), x, y);
+                }
+            }
+            if opened {
+                crate::grabs::start_menu_grabs(state);
+            } else {
+                state.queue_context_menu_requested(&session, &app_id, x, y);
+            }
+            marker!("POINTER BUTTON button={button} state=pressed surface=context");
+            return;
+        }
     }
     if button_state == ButtonState::Pressed {
         // A menu is open: the menu grab owns the press (pick /
@@ -1554,6 +1613,23 @@ fn handle_global_key(
         marker!("SCREENSHOT REQUESTED key={}", b.label);
         return GlobalKey::Swallowed;
     }
+    // Gap fill 3: menu-shortcut dispatch. A chord the focused app
+    // registered in its menus runs that menu item — the same
+    // `menu-picked` a click queues — and the key is swallowed: it
+    // neither reaches the client as a raw key nor fires a global
+    // chord it happens to shadow (the app-wins rule, decision 3,
+    // now with the item actually running). It sits after the
+    // lock/launcher/screenshot bypasses (those always win) and
+    // respects an active shortcuts inhibitor (a fullscreen app
+    // that claimed the keyboard keeps its keys raw).
+    if !state.pointer_constraints.shortcuts_inhibited() {
+        if let Some((session, menu_id, item_id)) =
+            crate::shortcuts::focused_menu_shortcut_target(state, keysym, modifiers)
+        {
+            state.dispatch_menu_shortcut(&session, &menu_id, &item_id);
+            return GlobalKey::Swallowed;
+        }
+    }
     // Is this key a global trigger at all? Only a trigger consults
     // the conflict rule — ordinary keys forward without it.
     let Some(b) = binding else {
@@ -1571,10 +1647,6 @@ fn handle_global_key(
     // above).
     if state.pointer_constraints.shortcuts_inhibited() {
         marker!("SHORTCUT CONFLICT key={keysym:?} source=inhibitor");
-        return GlobalKey::Forward;
-    }
-    if crate::shortcuts::focused_menu_shortcut_matches(state, keysym, modifiers) {
-        marker!("SHORTCUT CONFLICT key={keysym:?} source=menu");
         return GlobalKey::Forward;
     }
     // Text input (gap unit 18): only the snap chords consult the
