@@ -1456,6 +1456,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                             &mut *renderer,
                             &elements,
                             state.cursor_hidden,
+                            state.is_locked(),
                         ) {
                             Ok(true) => {
                                 presented_any = true;
@@ -1500,6 +1501,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                             &mut *renderer,
                             &elements,
                             state.cursor_hidden,
+                            state.is_locked(),
                         ) {
                             Ok(true) => {
                                 presented_primary = true;
@@ -1520,6 +1522,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                                 &mut *renderer,
                                 &elements,
                                 state.cursor_hidden,
+                                state.is_locked(),
                             ) {
                                 Ok(true) => presented_any = true,
                                 Ok(false) => {}
@@ -1601,6 +1604,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                             &mut renderer,
                             &elements,
                             state.cursor_hidden,
+                            state.is_locked(),
                         ) {
                             Ok(true) => {
                                 presented_any = true;
@@ -1637,6 +1641,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                             &mut renderer,
                             &elements,
                             state.cursor_hidden,
+                            state.is_locked(),
                         ) {
                             Ok(true) => {
                                 presented_primary = true;
@@ -1657,6 +1662,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                                 &mut renderer,
                                 &elements,
                                 state.cursor_hidden,
+                                state.is_locked(),
                             ) {
                                 Ok(true) => presented_any = true,
                                 Ok(false) => {}
@@ -1836,6 +1842,30 @@ fn vrr_wanted(state: &GenesisState, output: &DrmOutput) -> bool {
         .any(|record| state.manager_is_fullscreen(record.id))
 }
 
+/// Whether `apply_pending_vrr` must write `VRR_ENABLED` for one
+/// output. Only a real transition we own is written:
+///
+/// * never for a connector that does not advertise `vrr_capable`
+///   or a CRTC without the property — Genesis never enabled VRR
+///   there, so there is nothing to disable;
+/// * never the initial `want == false` state (`applied == None`):
+///   the first frame after boot must not poke the CRTC with a
+///   legacy property set (a modeset-path commit on i915) just to
+///   restate the fixed-refresh desktop. That boot poke was the
+///   only new hardware touch #82 made before the first presented
+///   frame on a non-VRR panel, and it landed in the same nightly
+///   as the GF65 black-screen-with-cursor report — the locked /
+///   unlocked scene code itself was unchanged. If a previous
+///   compositor instance left VRR on, the first fullscreen or
+///   forced transition still writes; the desktop simply does not
+///   force it off at startup.
+/// * a transition away from a state Genesis itself applied
+///   (`applied == Some(true)`, `want == false`) always writes, so
+///   leaving fullscreen still restores fixed refresh.
+fn vrr_write_needed(capable: bool, has_prop: bool, applied: Option<bool>, want: bool) -> bool {
+    capable && has_prop && applied != Some(want) && !(applied.is_none() && !want)
+}
+
 /// Apply any VRR state that moved since the last apply, beside
 /// `apply_pending_color_states`: the bridge `display-vrr` override
 /// and fullscreen enter/exit both land here on the next frame.
@@ -1845,11 +1875,20 @@ fn vrr_wanted(state: &GenesisState, output: &DrmOutput) -> bool {
 fn apply_pending_vrr(state: &GenesisState, device: &DrmDevice, outputs: &mut [DrmOutput]) {
     for output in outputs.iter_mut() {
         let want = vrr_wanted(state, output);
-        if output.vrr_applied == Some(want) {
+        if !vrr_write_needed(
+            output.vrr_capable,
+            output.vrr_prop.is_some(),
+            output.vrr_applied,
+            want,
+        ) {
+            // Record the unwritten baseline so a later transition
+            // to `want == true` is still seen as a move.
+            if output.vrr_applied.is_none() && !want {
+                output.vrr_applied = Some(false);
+            }
             continue;
         }
         let Some(handle) = output.vrr_prop else {
-            output.vrr_applied = Some(false);
             continue;
         };
         match device.set_property(output.crtc, handle, u64::from(want)) {
@@ -1942,7 +1981,13 @@ fn render_device_gles(
                 true,
             ) {
                 Ok(elements) => {
-                    match render_output(output, renderer, &elements, state.cursor_hidden) {
+                    match render_output(
+                        output,
+                        renderer,
+                        &elements,
+                        state.cursor_hidden,
+                        state.is_locked(),
+                    ) {
                         Ok(true) => presented = true,
                         Ok(false) => {}
                         Err(err) => {
@@ -1986,7 +2031,13 @@ fn render_device_gles(
         if !state.output_enabled(&output.output) {
             continue;
         }
-        match render_output(output, renderer, &elements, state.cursor_hidden) {
+        match render_output(
+            output,
+            renderer,
+            &elements,
+            state.cursor_hidden,
+            state.is_locked(),
+        ) {
             Ok(true) => presented = true,
             Ok(false) => {}
             Err(err) => diag!("render failed on output {}: {err}", output.output.name()),
@@ -2023,7 +2074,13 @@ fn render_device_pixman(
             }
             match collect_drm_elements(state, renderer, &wl, true) {
                 Ok(elements) => {
-                    match render_output(output, renderer, &elements, state.cursor_hidden) {
+                    match render_output(
+                        output,
+                        renderer,
+                        &elements,
+                        state.cursor_hidden,
+                        state.is_locked(),
+                    ) {
                         Ok(true) => presented = true,
                         Ok(false) => {}
                         Err(err) => {
@@ -2059,7 +2116,13 @@ fn render_device_pixman(
         if !state.output_enabled(&output.output) {
             continue;
         }
-        match render_output(output, renderer, &elements, state.cursor_hidden) {
+        match render_output(
+            output,
+            renderer,
+            &elements,
+            state.cursor_hidden,
+            state.is_locked(),
+        ) {
             Ok(true) => presented = true,
             Ok(false) => {}
             Err(err) => diag!("render failed on output {}: {err}", output.output.name()),
@@ -2726,6 +2789,27 @@ where
     }
 }
 
+/// The scanout flags for one presented frame. While locked, no
+/// element is ever plane-promoted: the lock surface (fullscreen,
+/// opaque — exactly the shape direct scanout promotes, on the
+/// primary plane when it is the only element and on an overlay
+/// plane when the cursor is hidden) always composites into the
+/// primary framebuffer with the cursor and the blurred backdrop.
+/// A lock screen is static, so scanout buys nothing there, and a
+/// plane-promoted lock buffer that scans out black is
+/// indistinguishable from the fail-closed clear colour — the
+/// GF65 black-screen-with-cursor shape. Unlocked, overlay
+/// scanout stays gated on the hidden cursor (see `render_with`).
+fn frame_flags(allow_overlay_scanout: bool, locked: bool) -> FrameFlags {
+    if locked {
+        FrameFlags::empty()
+    } else if allow_overlay_scanout {
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT
+    } else {
+        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+    }
+}
+
 /// Render the scene with one concrete renderer and queue the frame.
 /// `DrmCompositor::render_frame` consults its internal damage tracker
 /// (`backend::renderer::damage`'s `OutputDamageTracker`): only damaged
@@ -2754,6 +2838,7 @@ fn render_with<R, E>(
     renderer: &mut R,
     elements: &[E],
     allow_overlay_scanout: bool,
+    locked: bool,
 ) -> Result<bool, Box<dyn std::error::Error>>
 where
     R: Renderer + Bind<Dmabuf> + ImportAll + ImportMem + ImportMemWl + ImportDmaWl,
@@ -2791,11 +2876,7 @@ where
     // cursor element, when present, is part of that same scene and
     // Smithay only takes the fast path when the whole scene is the
     // one element.
-    let flags = if allow_overlay_scanout {
-        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT
-    } else {
-        FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
-    };
+    let flags = frame_flags(allow_overlay_scanout, locked);
     let frame = compositor.render_frame(
         renderer,
         elements,
@@ -2826,6 +2907,7 @@ fn render_output<R, E>(
     renderer: &mut R,
     elements: &[E],
     allow_overlay_scanout: bool,
+    locked: bool,
 ) -> Result<bool, Box<dyn std::error::Error>>
 where
     R: Renderer + Bind<Dmabuf> + ImportAll + ImportMem + ImportMemWl + ImportDmaWl,
@@ -2850,6 +2932,7 @@ where
         renderer,
         elements,
         allow_overlay_scanout,
+        locked,
     )?;
     if presented {
         output.frame_queued(Instant::now());
@@ -5135,6 +5218,44 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
 mod tests {
     use super::*;
     use smithay::backend::allocator::{Format, Modifier};
+
+    /// The GF65 black-screen guard: the first frame must not poke
+    /// `VRR_ENABLED` to restate fixed refresh — not on a panel
+    /// without adaptive sync, and not on a capable one either.
+    /// Only transitions Genesis owns are written.
+    #[test]
+    fn vrr_write_needed_skips_the_boot_poke() {
+        // Boot, desktop, incapable panel with a CRTC property.
+        assert!(!vrr_write_needed(false, true, None, false));
+        // Boot, desktop, capable panel: still no initial write.
+        assert!(!vrr_write_needed(true, true, None, false));
+        // No property: never.
+        assert!(!vrr_write_needed(true, false, None, true));
+        // Entering fullscreen / forced on: write.
+        assert!(vrr_write_needed(true, true, None, true));
+        assert!(vrr_write_needed(true, true, Some(false), true));
+        // Leaving fullscreen after Genesis enabled it: write.
+        assert!(vrr_write_needed(true, true, Some(true), false));
+        // Steady state: no write.
+        assert!(!vrr_write_needed(true, true, Some(true), true));
+        assert!(!vrr_write_needed(true, true, Some(false), false));
+    }
+
+    /// While locked the lock surface always composites — never
+    /// primary- or overlay-plane scanout, hidden cursor or not.
+    #[test]
+    fn frame_flags_never_scan_out_while_locked() {
+        assert_eq!(frame_flags(true, true), FrameFlags::empty());
+        assert_eq!(frame_flags(false, true), FrameFlags::empty());
+        assert_eq!(
+            frame_flags(true, false),
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT
+        );
+        assert_eq!(
+            frame_flags(false, false),
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
+        );
+    }
 
     #[test]
     fn parse_scale_accepts_positive_scales() {

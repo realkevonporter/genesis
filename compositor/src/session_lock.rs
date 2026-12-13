@@ -305,7 +305,19 @@ impl GenesisState {
     pub fn confirm_pending_lock(&mut self) {
         if let Some(confirmation) = self.session_lock.pending_confirmation.take() {
             confirmation.lock();
-            marker!("LOCK CONFIRMED");
+            // Name the fail-closed shape in the log: locked with
+            // no live lock surface paints the clear colour plus
+            // the cursor and nothing else (black screen, moving
+            // cursor). A surface may still arrive after this
+            // frame; if the screen stays black, this marker plus
+            // the absence of `LOCK SURFACE` is the diagnosis.
+            let live = self
+                .session_lock
+                .surfaces
+                .iter()
+                .filter(|surface| surface.alive())
+                .count();
+            marker!("LOCK CONFIRMED live_lock_surfaces={live}");
         }
     }
 
