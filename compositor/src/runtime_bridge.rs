@@ -2570,10 +2570,7 @@ fn handle_bridge_request(
                     "light" => appearance.light = true,
                     "dark" => appearance.light = false,
                     _ => {
-                        return Some(BridgeResponse::err(
-                            "menu-appearance",
-                            "malformed request",
-                        ));
+                        return Some(BridgeResponse::err("menu-appearance", "malformed request"));
                     }
                 }
             }

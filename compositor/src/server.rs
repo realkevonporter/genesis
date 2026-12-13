@@ -2020,9 +2020,7 @@ impl GenesisState {
                         .filter(|record| record.app_id == app_id_now)
                         .count();
                     if siblings == 1 {
-                        if let Some(remembered) =
-                            self.placement_memory.get(&app_id_now).copied()
-                        {
+                        if let Some(remembered) = self.placement_memory.get(&app_id_now).copied() {
                             if let Some(window) =
                                 self.registry.get(id).map(|record| record.window.clone())
                             {
@@ -2085,10 +2083,7 @@ pub fn centered_location(
 ) -> Point<i32, Logical> {
     let frame_x = work_area.loc.x + ((work_area.size.w - frame_size.w) / 2).max(0);
     let frame_y = work_area.loc.y + ((work_area.size.h - frame_size.h) / 2).max(0);
-    Point::from((
-        frame_x + FRAME_BORDER_WIDTH,
-        frame_y + FRAME_TOP_INSET,
-    ))
+    Point::from((frame_x + FRAME_BORDER_WIDTH, frame_y + FRAME_TOP_INSET))
 }
 
 /// Frame geometry (SCOPE.md §0): the frame is a per-window frame
@@ -2895,8 +2890,14 @@ mod tests {
 
     #[test]
     fn placement_policy_parses_its_names() {
-        assert_eq!(PlacementPolicy::parse("cascade"), Some(PlacementPolicy::Cascade));
-        assert_eq!(PlacementPolicy::parse("center"), Some(PlacementPolicy::Center));
+        assert_eq!(
+            PlacementPolicy::parse("cascade"),
+            Some(PlacementPolicy::Cascade)
+        );
+        assert_eq!(
+            PlacementPolicy::parse("center"),
+            Some(PlacementPolicy::Center)
+        );
         assert_eq!(PlacementPolicy::parse("tile"), None);
     }
 

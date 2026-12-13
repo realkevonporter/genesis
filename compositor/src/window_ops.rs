@@ -353,10 +353,7 @@ impl GenesisState {
     /// `window_move`: a minimized window restores first, a
     /// maximized / fullscreen window is refused. Does not raise
     /// or focus — pure geometry, like a move.
-    pub(crate) fn window_center(
-        &mut self,
-        surface_id: u64,
-    ) -> Result<WindowStatus, &'static str> {
+    pub(crate) fn window_center(&mut self, surface_id: u64) -> Result<WindowStatus, &'static str> {
         let window = self.op_window(surface_id)?;
         if self.manager_is_maximized(surface_id) {
             return Err("window maximized");
