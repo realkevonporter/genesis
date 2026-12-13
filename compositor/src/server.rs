@@ -2491,6 +2491,15 @@ impl CompositorHandler for GenesisState {
         // behind it (see `session_lock.rs`). A re-commit while it
         // already holds focus is a no-op.
         if self.is_locked() && self.is_lock_surface(surface) {
+            // First commit of a lock surface: name it and owe a
+            // full-damage frame, so the lock UI paints even if the
+            // damage tracker judges the scene unchanged (the
+            // black-with-cursor stall, 2026-12-13).
+            if !self.session_lock.lock_commit_logged {
+                self.session_lock.lock_commit_logged = true;
+                marker!("LOCK COMMIT");
+            }
+            self.session_lock.full_damage_pending = true;
             let already = self
                 .keyboard
                 .current_focus()

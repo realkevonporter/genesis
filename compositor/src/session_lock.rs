@@ -287,6 +287,21 @@ pub struct SessionLock {
     /// fullscreen behind the lock surface. Cleared on unlock, so a
     /// stale desktop can never survive into the next lock.
     pub blurred_backdrops: crate::blur::BlurredBackdropCache,
+    /// A full-damage frame is owed on every output: set when the
+    /// lock engages, when a lock surface appears/commits, and on
+    /// unlock. The backends consume it (`take_lock_full_damage`)
+    /// by clearing their damage history, so the locked scene can
+    /// never be skipped as an empty (no-damage) frame — the
+    /// empty-frame stall behind the GF65 black-with-cursor report
+    /// (2026-12-13): the damage tracker judged the locked scene
+    /// unchanged, nothing presented, and the lock confirmation
+    /// (gated on a presented frame) never sent.
+    pub full_damage_pending: bool,
+    /// Whether the first lock-surface commit since the lock
+    /// engaged has been logged (`LOCK COMMIT`); reset on engage
+    /// and on each new lock surface so a re-created surface logs
+    /// its first commit again without flooding on animation.
+    pub lock_commit_logged: bool,
 }
 
 impl GenesisState {
@@ -294,6 +309,24 @@ impl GenesisState {
     /// client has not unlocked — including after the lock client died).
     pub fn is_locked(&self) -> bool {
         self.session_lock.locked
+    }
+
+    /// True while a lock confirmation is held waiting for a
+    /// presented cleared frame (see `confirm_pending_lock`).
+    pub fn lock_confirmation_pending(&self) -> bool {
+        self.session_lock.pending_confirmation.is_some()
+    }
+
+    /// Consume the owed full-damage frame (see
+    /// `SessionLock::full_damage_pending`). A pending lock
+    /// confirmation also owes full damage every round until it
+    /// confirms: the confirmation frame must present even when
+    /// the damage tracker thinks nothing changed.
+    pub fn take_lock_full_damage(&mut self) -> bool {
+        let owed = self.session_lock.full_damage_pending
+            || self.session_lock.pending_confirmation.is_some();
+        self.session_lock.full_damage_pending = false;
+        owed
     }
 
     /// Queue a `lock-requested` bridge event (Phase C10): the user
@@ -399,6 +432,7 @@ impl GenesisState {
                 self.pointer_focus_id = None;
                 self.pointer_focus_layer = None;
                 self.pointer_focus_lock = false;
+                self.session_lock.full_damage_pending = true;
                 self.needs_redraw = true;
             }
         }
@@ -468,6 +502,7 @@ impl GenesisState {
         // desktop must never survive into the next engagement (the
         // next lock re-snapshots from the then-current scene).
         self.session_lock.blurred_backdrops.clear();
+        self.session_lock.full_damage_pending = true;
         self.needs_redraw = true;
         marker!("SEVYN UNLOCK");
         self.queue_lock_state_changed_event(reason);
@@ -557,8 +592,11 @@ impl SessionLockHandler for GenesisState {
         // surface owns the scene from here).
         self.switcher_cancel();
         self.overview_close();
+        self.session_lock.full_damage_pending = true;
+        self.session_lock.lock_commit_logged = false;
         self.needs_redraw = true;
         marker!("SEVYN LOCK");
+        marker!("LOCK CONFIRM WAIT reason=engage");
         self.queue_lock_state_changed_event(LockStateReason::Locked);
     }
 
@@ -597,6 +635,8 @@ impl SessionLockHandler for GenesisState {
             size.w,
             size.h
         );
+        self.session_lock.full_damage_pending = true;
+        self.session_lock.lock_commit_logged = false;
         self.needs_redraw = true;
     }
 }

@@ -569,6 +569,15 @@ fn render_frame(
         let mut combined: Vec<NestedRenderElements> = popups;
         combined.extend(elements);
 
+        // Lock engage / lock-surface commit / unlock owe a
+        // full-damage frame: drop the tracker so this frame
+        // cannot be damage-skipped (see `session_lock.rs`).
+        if state.take_lock_full_damage() {
+            state.nested_damage_tracker = None;
+            if state.is_locked() {
+                marker!("LOCK FRAME backend=nested full_damage=true");
+            }
+        }
         // The tracker is created lazily from the output on the
         // first frame and kept across frames on the state.
         let output = state.output.clone();
@@ -599,7 +608,15 @@ fn render_frame(
             // proof (the discard count) never moves. Nothing is
             // presented on a skipped frame.
             discard_hidden_presentation_feedback(state);
-            state.needs_redraw = false;
+            if state.lock_confirmation_pending() {
+                // The confirmation frame was damage-skipped: keep
+                // the redraw armed so the lock can still confirm
+                // instead of stalling black (2026-12-13).
+                marker!("LOCK CONFIRM WAIT backend=nested presented=false");
+                state.needs_redraw = true;
+            } else {
+                state.needs_redraw = false;
+            }
             return Ok(());
         };
         let rects: usize = damage.len();
