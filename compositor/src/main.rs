@@ -97,6 +97,7 @@ mod switcher;
 mod tablet;
 mod text;
 mod tiling;
+mod touch_gestures;
 mod window_ops;
 mod workspaces;
 mod xdg_shell;

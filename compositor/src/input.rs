@@ -843,6 +843,12 @@ pub fn pointer_button(
     // C18: a press belongs to the output under the pointer.
     let output = state.output_for_point(state.pointer_location.to_i32_round());
     state.note_input_activity_on(&output);
+    // Server DnD anchor: remember the held press (a Shell-surface
+    // press sets no grab, so drag-start needs this record).
+    let press_focus = hit_test(state, state.pointer_location)
+        .as_ref()
+        .and_then(|hit| hit.surface_focus());
+    state.note_pointer_button(button, button_state == ButtonState::Pressed, press_focus);
     // G2: a button release clears the pressed-button fill (the press
     // arm below sets it). A redraw is requested when the tracked
     // press actually changes, or the fill would stick until the next
@@ -1830,6 +1836,42 @@ pub fn dispatch_input_event(state: &mut GenesisState, event: InputEvent<WinitInp
     }
 }
 
+/// Act on a fired multi-touch gesture (see `touch_gestures.rs`):
+/// swipe up / pinch opens the overview, swipe down / spread
+/// closes it, swipe left/right switches workspace (left = next,
+/// the content follows the fingers). The client touch sequence
+/// that fed the gesture is cancelled — its downs were delivered,
+/// and the client must not keep points it will never see released.
+fn apply_touch_gesture(state: &mut GenesisState, gesture: crate::touch_gestures::TouchGesture) {
+    use crate::touch_gestures::TouchGesture;
+    marker!(
+        "TOUCH GESTURE {} fingers={}",
+        gesture.name(),
+        gesture.fingers()
+    );
+    match gesture {
+        // overview_open cancels the touch sequence itself.
+        TouchGesture::SwipeUp | TouchGesture::Pinch => state.overview_open(),
+        TouchGesture::SwipeDown | TouchGesture::Spread => {
+            state.overview_close();
+            state.touch_frame_pending = false;
+            let touch = state.touch.clone();
+            touch.cancel(state);
+        }
+        TouchGesture::SwipeLeft | TouchGesture::SwipeRight => {
+            let current = state.workspaces.current;
+            state.touch_frame_pending = false;
+            let touch = state.touch.clone();
+            touch.cancel(state);
+            if gesture == TouchGesture::SwipeLeft {
+                state.workspace_switch(current + 1);
+            } else if current > 0 {
+                state.workspace_switch(current - 1);
+            }
+        }
+    }
+}
+
 /// Route a touch-down event: same rule as a pointer press — raise the
 /// window under the touch point and move keyboard focus to it
 /// (click-to-focus), then deliver the touch to the leaf surface under
@@ -1846,6 +1888,10 @@ pub fn touch_down(
     // C18: a touch belongs to the output under the touch point.
     let output = state.output_for_point(location.to_i32_round());
     state.note_input_activity_on(&output);
+    let press_focus = hit_test(state, location)
+        .as_ref()
+        .and_then(|hit| hit.surface_focus());
+    state.note_touch_down(slot, location, press_focus);
     // A menu is open: the touch is the menu's (tap a row to pick,
     // tap outside to dismiss) — it never reaches a client. The
     // press fires on down, like the pointer's press-to-fire.
@@ -1864,20 +1910,26 @@ pub fn touch_down(
         return;
     }
     if state.overview.is_some() {
-        let geo = state.primary_output_geo();
-        match state.overview_item_at(location, geo) {
-            Some(id) => state.overview_pick(id),
-            None => state.overview_close(),
+        // Feed the recognizer first: a three-finger swipe down /
+        // four-finger spread closes the overview, so the tap pick
+        // defers to release (like the pointer's overview drag)
+        // instead of firing on the first finger's down.
+        state.touch_gestures.down(slot, location);
+        if state.touch_gestures.active_count() == 1 {
+            let geo = state.primary_output_geo();
+            if let Some(id) = state.overview_item_at(location, geo) {
+                state.overview_drag_start(id, location);
+            }
         }
         return;
     }
-    // Phase C6: feed the three-finger swipe tracker. A down that
-    // makes 3 active slots suppresses the raise/focus below (the
-    // gesture may be a swipe, not a tap) — but the touch event is
-    // still delivered to the client, so the `TouchHandle` stays
-    // balanced. While locked the tracker never runs (no overview
-    // while locked).
-    let suppress_raise = !state.is_locked() && state.swipe_tracker.down(slot, location);
+    // Feed the multi-touch recognizer. A down that arms a
+    // candidate (3rd/4th finger) suppresses the raise/focus below
+    // (the gesture may be a swipe, not a tap) — but the touch
+    // event is still delivered to the client, so the
+    // `TouchHandle` stays balanced. While locked the recognizer
+    // never runs (no gestures while locked).
+    let suppress_raise = !state.is_locked() && state.touch_gestures.down(slot, location);
     let hit = hit_test(state, location);
     if !suppress_raise {
         match &hit {
@@ -1973,20 +2025,30 @@ pub fn touch_motion(
         state.menu_pointer_motion(location);
         return;
     }
-    // Phase C6: while the switcher or overview is open, touch
-    // motion never reaches a client (modal — a touch sequence that
-    // started after the overlay opened never began, and one that
-    // started before it was cancelled when the overlay opened).
-    if state.switcher.is_some() || state.overview.is_some() {
+    // While the switcher is open, touch motion never reaches a
+    // client (modal). The overview is modal too, but its touch
+    // path is live: single-finger motion drags the thumbnail,
+    // multi-finger motion feeds the recognizer (swipe down /
+    // spread closes).
+    if state.switcher.is_some() {
         return;
     }
-    // Phase C6: feed the three-finger swipe tracker. When it fires,
-    // the overview opens (which cancels the in-progress touch
-    // sequence to its client — see `overview_open`) and this motion
-    // is not delivered.
-    if !state.is_locked() && state.swipe_tracker.motion(slot, location) {
-        state.overview_open();
+    if state.overview.is_some() {
+        if let Some(gesture) = state.touch_gestures.motion(slot, location) {
+            apply_touch_gesture(state, gesture);
+        } else if state.touch_gestures.active_count() <= 1 {
+            state.overview_drag_move(location);
+        }
         return;
+    }
+    // Feed the recognizer. When a gesture fires it acts (overview /
+    // workspace switch) and cancels the in-progress touch sequence
+    // to its client; this motion is not delivered.
+    if !state.is_locked() {
+        if let Some(gesture) = state.touch_gestures.motion(slot, location) {
+            apply_touch_gesture(state, gesture);
+            return;
+        }
     }
     let hit = hit_test(state, location);
     let focus = hit.as_ref().and_then(|hit| hit.surface_focus());
@@ -2018,6 +2080,7 @@ pub fn touch_motion(
 
 /// Route a touch-up event, then frame the sequence to the client.
 pub fn touch_up(state: &mut GenesisState, slot: TouchSlot, serial: Serial, time: u32) {
+    state.note_touch_up(slot);
     // C18: a release has no location — it counts as activity on
     // every output (the press already attributed the down).
     state.note_input_activity_all();
@@ -2027,12 +2090,30 @@ pub fn touch_up(state: &mut GenesisState, slot: TouchSlot, serial: Serial, time:
         state.menu_pointer_release();
         return;
     }
-    // Phase C6: the swipe tracker stays balanced even when the
-    // overview opened mid-gesture (its ups are swallowed below).
-    state.swipe_tracker.up(slot);
-    // Phase C6: while the switcher or overview is open, a touch up
-    // never reaches a client (modal — see `touch_motion`).
-    if state.switcher.is_some() || state.overview.is_some() {
+    // The recognizer stays balanced even when the overview opened
+    // mid-gesture (its ups are swallowed below).
+    let was_single = state.touch_gestures.active_count() == 1;
+    let fired = state.touch_gestures.fired();
+    state.touch_gestures.up(slot);
+    if state.switcher.is_some() {
+        return;
+    }
+    if state.overview.is_some() {
+        // Tap pick / drag outcome on release — only for a genuine
+        // single-finger sequence no gesture claimed. A single tap
+        // on empty space (no drag started) closes.
+        if was_single && !fired {
+            let geo = state.primary_output_geo();
+            let had_drag = state
+                .overview
+                .as_ref()
+                .is_some_and(|overview| overview.drag.is_some());
+            if had_drag {
+                state.overview_drag_end(geo);
+            } else {
+                state.overview_close();
+            }
+        }
         return;
     }
     let event = UpEvent { slot, serial, time };
@@ -2043,8 +2124,9 @@ pub fn touch_up(state: &mut GenesisState, slot: TouchSlot, serial: Serial, time:
 
 /// Route a touch-cancel event (the touch sequence is void).
 pub fn touch_cancel(state: &mut GenesisState) {
-    // Phase C6: the swipe tracker resets with the sequence.
-    state.swipe_tracker.cancel();
+    state.drag.touch_press = None;
+    // The recognizer resets with the sequence.
+    state.touch_gestures.cancel();
     state.touch_frame_pending = false;
     let touch = state.touch.clone();
     touch.cancel(state);

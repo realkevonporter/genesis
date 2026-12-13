@@ -74,11 +74,19 @@
 # bar over the compositor content shifts Y by +30 (measured
 # 2026-12-04, see capture-check.sh; no X shift).
 #
+#   7. drag-server        press held on red's frame, bridge drag-start
+#                         (text/plain "hello-server", copy): SERVER
+#                         DRAG STARTED, drag to green, highlight +
+#                         SERVER DRAG ACCEPTED, release: green DND
+#                         RECEIVED bytes=12 text=hello-server,
+#                         SERVER DRAG DROPPED + FINISHED, drag-state
+#                         back to inactive. A drag-start with no
+#                         press held refuses ("no press held").
+#
 # What this check does NOT prove: drag-and-drop on a real display
 # (the GF65 + real-pointer proof is owed after merge — drag feel, the
 # icon tracking at 60 fps, a drop onto the real dock / desktop /
-# Files), the Shell side (no bridge op carries a drag in C11), or
-# server-initiated drags (out of scope).
+# Files) or the Shell side beyond the bridge op itself.
 #
 # The parent stack is the same as always-on-top-check.sh: Xvfb ->
 # headless Weston (x11 backend) -> nested compositor.
@@ -759,6 +767,38 @@ wait_for_new "$A_LOG" "DND FINISHED" "$BEFORE_FINISHED" "same-client FINISHED"
 wait_for_new "$COMPOSITOR_LOG1" "DRAG DROPPED target=$A_ID validated=true" "$BEFORE_DROPPED" "DRAG DROPPED validated"
 end_case "drag-same-window"
 
+# --- 7. drag-server ---------------------------------------------------------
+# Server-initiated: press held on red's frame (the test dock client
+# starts its own client drag on press, so it cannot stand in for
+# the Shell here), the bridge starts the drag, green receives
+# Genesis's payload.
+begin_case
+REPLY="$(bridge1 '{"v":1,"op":"drag-start","drag":{"items":[{"mime":"text/plain","data":"hello-server"}],"actions":["copy"]}}')"
+check_eq "$(jget "$REPLY" ok)" "false" "drag-server" "drag-start with no press held refuses"
+check_eq "$(jget "$REPLY" error)" "no press held" "drag-server" "refusal names the missing press"
+BEFORE_STARTED="$(count_matches "$COMPOSITOR_LOG1" "SERVER DRAG STARTED mime=text/plain actions=copy")"
+BEFORE_ACCEPTED="$(count_matches "$COMPOSITOR_LOG1" "SERVER DRAG ACCEPTED mime=text/plain")"
+BEFORE_RECEIVED="$(count_matches "$B_LOG" "DND RECEIVED bytes=12 text=hello-server")"
+BEFORE_DROPPED="$(count_matches "$COMPOSITOR_LOG1" "SERVER DRAG DROPPED target=$B_ID mime=text/plain action=copy")"
+BEFORE_FINISHED="$(count_matches "$COMPOSITOR_LOG1" "SERVER DRAG FINISHED")"
+drag_start 200 20
+REPLY="$(bridge1 '{"v":1,"op":"drag-start","drag":{"items":[{"mime":"text/plain","data":"hello-server"}],"actions":["copy"]}}')"
+check_eq "$(jget "$REPLY" ok)" "true" "drag-server" "drag-start with press held: $REPLY"
+check_eq "$(jget "$REPLY" drag server)" "true" "drag-server" "reply reports the server drag"
+wait_for_new "$COMPOSITOR_LOG1" "SERVER DRAG STARTED mime=text/plain actions=copy" "$BEFORE_STARTED" "SERVER DRAG STARTED"
+drag_step 200 20 900 300
+wait_for_new "$COMPOSITOR_LOG1" "SERVER DRAG ACCEPTED mime=text/plain" "$BEFORE_ACCEPTED" "SERVER DRAG ACCEPTED"
+capture1 "$WORK/boot1/drag-server-mid.png"
+pixel_is "$WORK/boot1/drag-server-mid.png" 900 60 violet "drag-server" "violet highlight on the server drag target"
+drag_end
+wait_for_new "$B_LOG" "DND RECEIVED bytes=12 text=hello-server" "$BEFORE_RECEIVED" "target RECEIVED server payload"
+wait_for_new "$COMPOSITOR_LOG1" "SERVER DRAG DROPPED target=$B_ID mime=text/plain action=copy" "$BEFORE_DROPPED" "SERVER DRAG DROPPED"
+wait_for_new "$COMPOSITOR_LOG1" "SERVER DRAG FINISHED" "$BEFORE_FINISHED" "SERVER DRAG FINISHED"
+REPLY="$(bridge1 '{"v":1,"op":"drag-state"}')"
+check_eq "$(jget "$REPLY" drag active)" "false" "drag-server" "drag-state inactive after finish"
+check_eq "$(jget "$REPLY" drag server)" "false" "drag-server" "server payload cleared after finish"
+end_case "drag-server"
+
 stop_stack "$WORK/boot1"
 
 if pgrep -f "sevyn-drag-drop-clien[t]" >/dev/null 2>&1; then
@@ -770,4 +810,4 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "drag-drop-check: FAIL — $FAIL_COUNT case(s) failed" >&2
     exit 1
 fi
-echo "drag-drop-check: PASS — drag-and-drop proven (between apps, to the dock, refused without accept, no-icon, empty space, same window)"
+echo "drag-drop-check: PASS — drag-and-drop proven (between apps, to the dock, refused without accept, no-icon, empty space, same window, server-initiated)"

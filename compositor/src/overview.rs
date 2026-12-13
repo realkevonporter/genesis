@@ -28,12 +28,9 @@
 //! pointer press on empty space does NOT pass through to the windows
 //! underneath — the overview eats it, macOS-style).
 
-use std::collections::HashMap;
-
 use smithay::{
     backend::{
         allocator::Fourcc,
-        input::TouchSlot,
         renderer::{
             element::{
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
@@ -82,9 +79,6 @@ pub const OVERVIEW_DRAG_EDGE_PX: i32 = 64;
 /// The movement below which a press + release is a click (pick),
 /// not a drag (logical px).
 pub const OVERVIEW_CLICK_PX: f64 = 8.0;
-/// A three-finger swipe up must travel this far (logical px),
-/// predominantly vertical, to open the overview.
-pub const SWIPE_UP_PX: f64 = 100.0;
 
 /// The overview grid's layout: the grid rect and one cell rect per
 /// item (thumbnail + label row), in global logical space, plus the
@@ -906,84 +900,6 @@ where
     out
 }
 
-/// The three-finger swipe-up tracker: the input path feeds it touch
-/// down/motion/up events, and it reports when the gesture fires.
-/// Pure state machine — the compositor's touch handlers call it and
-/// open the overview on `true`.
-///
-/// A touch-down that makes 3 active slots suppresses the normal
-/// raise/focus for those slots (the input path asks
-/// `active_count()`); a fourth finger cancels the candidate.
-#[derive(Debug, Default)]
-pub struct TouchSwipeTracker {
-    slots: HashMap<TouchSlot, TouchPoint>,
-    fired: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TouchPoint {
-    start: Point<f64, Logical>,
-    last: Point<f64, Logical>,
-}
-
-impl TouchSwipeTracker {
-    /// Feed a touch down. Returns `true` when this down makes 3
-    /// active slots (the caller then suppresses raise/focus for
-    /// those slots).
-    pub fn down(&mut self, slot: TouchSlot, at: Point<f64, Logical>) -> bool {
-        self.slots.insert(
-            slot,
-            TouchPoint {
-                start: at,
-                last: at,
-            },
-        );
-        if self.slots.len() > 3 {
-            self.slots.clear();
-            self.fired = false;
-        }
-        self.slots.len() == 3
-    }
-
-    /// Feed a touch motion. Returns `true` once, when all three
-    /// active slots have moved up by more than `SWIPE_UP_PX`,
-    /// predominantly vertical.
-    pub fn motion(&mut self, slot: TouchSlot, at: Point<f64, Logical>) -> bool {
-        let Some(point) = self.slots.get_mut(&slot) else {
-            return false;
-        };
-        point.last = at;
-        if self.fired || self.slots.len() != 3 {
-            return false;
-        }
-        let all_up = self.slots.values().all(|point| {
-            let dy = point.start.y - point.last.y;
-            let dx = (point.last.x - point.start.x).abs();
-            dy > SWIPE_UP_PX && dy > dx
-        });
-        if all_up {
-            self.fired = true;
-            self.slots.clear();
-            return true;
-        }
-        false
-    }
-
-    /// Feed a touch up / cancel.
-    pub fn up(&mut self, slot: TouchSlot) {
-        self.slots.remove(&slot);
-        if self.slots.is_empty() {
-            self.fired = false;
-        }
-    }
-
-    /// Cancel the whole sequence (the touch was cancelled).
-    pub fn cancel(&mut self) {
-        self.slots.clear();
-        self.fired = false;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,87 +980,5 @@ mod tests {
         assert_eq!(thumb.loc, layout.cells[0].loc);
         assert_eq!(thumb.size.w, layout.cells[0].size.w);
         assert_eq!(thumb.size.h, layout.cells[0].size.h - OVERVIEW_LABEL_H);
-    }
-
-    #[test]
-    fn swipe_up_fires_only_on_three_fingers_moving_up() {
-        let mut tracker = TouchSwipeTracker::default();
-        let a = TouchSlot::from(Some(0));
-        let b = TouchSlot::from(Some(1));
-        let c = TouchSlot::from(Some(2));
-        assert!(!tracker.down(a, Point::from((100.0, 500.0))));
-        assert!(!tracker.down(b, Point::from((200.0, 500.0))));
-        // The third down makes three slots.
-        assert!(tracker.down(c, Point::from((300.0, 500.0))));
-        // Two fingers up, one still: not a swipe.
-        assert!(!tracker.motion(a, Point::from((100.0, 350.0))));
-        assert!(!tracker.motion(b, Point::from((200.0, 350.0))));
-        // All three up past the threshold: fires.
-        assert!(tracker.motion(c, Point::from((300.0, 350.0))));
-        // It fires once.
-        assert!(!tracker.motion(c, Point::from((300.0, 200.0))));
-    }
-
-    #[test]
-    fn swipe_down_does_not_fire() {
-        let mut tracker = TouchSwipeTracker::default();
-        let a = TouchSlot::from(Some(0));
-        let b = TouchSlot::from(Some(1));
-        let c = TouchSlot::from(Some(2));
-        tracker.down(a, Point::from((100.0, 200.0)));
-        tracker.down(b, Point::from((200.0, 200.0)));
-        tracker.down(c, Point::from((300.0, 200.0)));
-        assert!(!tracker.motion(a, Point::from((100.0, 400.0))));
-        assert!(!tracker.motion(b, Point::from((200.0, 400.0))));
-        assert!(!tracker.motion(c, Point::from((300.0, 400.0))));
-    }
-
-    #[test]
-    fn swipe_sideways_does_not_fire() {
-        let mut tracker = TouchSwipeTracker::default();
-        let a = TouchSlot::from(Some(0));
-        let b = TouchSlot::from(Some(1));
-        let c = TouchSlot::from(Some(2));
-        tracker.down(a, Point::from((100.0, 500.0)));
-        tracker.down(b, Point::from((200.0, 500.0)));
-        tracker.down(c, Point::from((300.0, 500.0)));
-        // 150 px sideways, only 50 up: predominantly horizontal.
-        assert!(!tracker.motion(a, Point::from((250.0, 450.0))));
-        assert!(!tracker.motion(b, Point::from((350.0, 450.0))));
-        assert!(!tracker.motion(c, Point::from((450.0, 450.0))));
-    }
-
-    #[test]
-    fn fourth_finger_cancels_the_candidate() {
-        let mut tracker = TouchSwipeTracker::default();
-        let a = TouchSlot::from(Some(0));
-        let b = TouchSlot::from(Some(1));
-        let c = TouchSlot::from(Some(2));
-        let d = TouchSlot::from(Some(3));
-        assert!(!tracker.down(a, Point::from((100.0, 500.0))));
-        assert!(!tracker.down(b, Point::from((200.0, 500.0))));
-        // The third down makes three slots.
-        assert!(tracker.down(c, Point::from((300.0, 500.0))));
-        // A fourth finger clears the candidate: the motions that
-        // follow can no longer fire it.
-        assert!(!tracker.down(d, Point::from((400.0, 500.0))));
-        assert!(!tracker.motion(a, Point::from((100.0, 300.0))));
-        assert!(!tracker.motion(b, Point::from((200.0, 300.0))));
-        assert!(!tracker.motion(c, Point::from((300.0, 300.0))));
-        assert!(!tracker.motion(d, Point::from((400.0, 300.0))));
-    }
-
-    #[test]
-    fn swipe_below_threshold_does_not_fire() {
-        let mut tracker = TouchSwipeTracker::default();
-        let a = TouchSlot::from(Some(0));
-        let b = TouchSlot::from(Some(1));
-        let c = TouchSlot::from(Some(2));
-        tracker.down(a, Point::from((100.0, 500.0)));
-        tracker.down(b, Point::from((200.0, 500.0)));
-        tracker.down(c, Point::from((300.0, 500.0)));
-        assert!(!tracker.motion(a, Point::from((100.0, 450.0))));
-        assert!(!tracker.motion(b, Point::from((200.0, 450.0))));
-        assert!(!tracker.motion(c, Point::from((300.0, 450.0))));
     }
 }
