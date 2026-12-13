@@ -18,6 +18,7 @@
 //   COLOR PREFERRED TF <name>           (the feedback's preferred description)
 //   COLOR PREFERRED PRIMARIES <name>
 //   COLOR REPRESENTATION SET            (alpha mode + coefficients sent)
+//   COLOR ICC READY                     (an ICC matrix/TRC description is ready)
 //
 // The buffer is solid white (XRGB 0xffffffff): on an SDR output the
 // tone-map path converts the PQ surface down, so the compositor
@@ -29,6 +30,7 @@
 //   sevyn-color-client
 // Logs go to stdout (line-buffered).
 
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -288,6 +290,7 @@ static void manager_supported_feature(void *data, struct wp_color_manager_v1 *ma
     (void)manager;
     const char *name = "?";
     switch (feature) {
+    case WP_COLOR_MANAGER_V1_FEATURE_ICC_V2_V4: name = "icc_v2_v4"; break;
     case WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC: name = "parametric"; break;
     case WP_COLOR_MANAGER_V1_FEATURE_SET_PRIMARIES: name = "set_primaries"; break;
     case WP_COLOR_MANAGER_V1_FEATURE_SET_TF_POWER: name = "set_tf_power"; break;
@@ -374,6 +377,109 @@ static const struct xdg_wm_base_listener g_wm_base_listener = {
     .ping = wm_base_ping,
 };
 
+/* --- ICC description ----------------------------------------------------- */
+/* A minimal sRGB matrix/TRC ICC v4 profile, built in memory: header
+ * + rXYZ/gXYZ/bXYZ/wtpt/rTRC tags (gamma 2.2). Proves the
+ * create_icc_creator path end to end. */
+static void put_u32(unsigned char *buf, size_t at, uint32_t v) {
+    buf[at] = (v >> 24) & 0xff;
+    buf[at + 1] = (v >> 16) & 0xff;
+    buf[at + 2] = (v >> 8) & 0xff;
+    buf[at + 3] = v & 0xff;
+}
+
+static void put_xyz(unsigned char *buf, size_t at, double x, double y, double z) {
+    memcpy(buf + at, "XYZ ", 4);
+    put_u32(buf, at + 8, (uint32_t)(x * 65536.0));
+    put_u32(buf, at + 12, (uint32_t)(y * 65536.0));
+    put_u32(buf, at + 16, (uint32_t)(z * 65536.0));
+}
+
+static int build_icc_profile(unsigned char *buf, size_t cap) {
+    /* 5 tags: 4 XYZ (20 bytes each) + curv gamma (14 -> padded 16). */
+    const size_t total = 128 + 4 + 5 * 12 + 4 * 20 + 16;
+    if (cap < total)
+        return -1;
+    memset(buf, 0, total);
+    put_u32(buf, 0, (uint32_t)total);
+    buf[8] = 4; /* version 4.x */
+    memcpy(buf + 12, "mntr", 4);
+    memcpy(buf + 16, "RGB ", 4);
+    memcpy(buf + 20, "XYZ ", 4);
+    memcpy(buf + 36, "acsp", 4);
+    put_u32(buf, 128, 5);
+    static const char *sigs[5] = {"rXYZ", "gXYZ", "bXYZ", "wtpt", "rTRC"};
+    size_t offset = 128 + 4 + 5 * 12;
+    for (int i = 0; i < 5; i++) {
+        size_t entry = 132 + (size_t)i * 12;
+        memcpy(buf + entry, sigs[i], 4);
+        put_u32(buf, entry + 4, (uint32_t)offset);
+        put_u32(buf, entry + 8, i < 4 ? 20 : 14);
+        offset += i < 4 ? 20 : 16;
+    }
+    size_t at = 128 + 4 + 5 * 12;
+    put_xyz(buf, at, 0.4124, 0.2126, 0.0193);
+    put_xyz(buf, at + 20, 0.3576, 0.7152, 0.1192);
+    put_xyz(buf, at + 40, 0.1805, 0.0722, 0.9505);
+    put_xyz(buf, at + 60, 0.9505, 1.0, 1.0890);
+    memcpy(buf + at + 80, "curv", 4);
+    put_u32(buf, at + 88, 1);
+    buf[at + 92] = 0x02; /* gamma 2.2 as u8Fixed8: 0x0233 */
+    buf[at + 93] = 0x33;
+    return (int)total;
+}
+
+static void icc_ready(void *data, struct wp_image_description_v1 *desc, uint32_t identity) {
+    (void)data;
+    (void)desc;
+    (void)identity;
+    log_line("COLOR ICC READY");
+}
+
+static void icc_ready2(void *data, struct wp_image_description_v1 *desc, uint32_t hi,
+                       uint32_t lo) {
+    (void)data;
+    (void)desc;
+    (void)hi;
+    (void)lo;
+    log_line("COLOR ICC READY");
+}
+
+static void icc_failed(void *data, struct wp_image_description_v1 *desc, uint32_t cause,
+                       const char *msg) {
+    (void)data;
+    (void)desc;
+    (void)cause;
+    log_line("COLOR ICC FAILED %s", msg ? msg : "?");
+}
+
+static const struct wp_image_description_v1_listener g_icc_listener = {
+    .ready = icc_ready,
+    .failed = icc_failed,
+    .ready2 = icc_ready2,
+};
+
+static void setup_icc(void) {
+    unsigned char profile[512];
+    int len = build_icc_profile(profile, sizeof(profile));
+    if (len < 0)
+        return;
+    int fd = memfd_create("sevyn-icc", 0);
+    if (fd < 0)
+        return;
+    if (write(fd, profile, (size_t)len) != len) {
+        close(fd);
+        return;
+    }
+    struct wp_image_description_creator_icc_v1 *creator =
+        wp_color_manager_v1_create_icc_creator(g_color_manager);
+    wp_image_description_creator_icc_v1_set_icc_file(creator, fd, 0, (uint32_t)len);
+    struct wp_image_description_v1 *desc =
+        wp_image_description_creator_icc_v1_create(creator);
+    wp_image_description_v1_add_listener(desc, &g_icc_listener, NULL);
+    close(fd);
+}
+
 /* Drive the color setup once the surface is configured (the surface
  * exists by then, and the compositor has a toplevel to attach the
  * description to). Runs once. */
@@ -403,6 +509,7 @@ static void setup_color(void) {
     wp_color_representation_v1_set_coefficients(repr, 1);
     wp_color_representation_v1_set_chroma_location(repr, 2);
     log_line("COLOR REPRESENTATION SET");
+    setup_icc();
 }
 
 static void xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,

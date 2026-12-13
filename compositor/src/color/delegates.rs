@@ -25,6 +25,7 @@ use wayland_protocols::wp::color_management::v1::server::{
     wp_color_management_surface_feedback_v1::WpColorManagementSurfaceFeedbackV1,
     wp_color_management_surface_v1::WpColorManagementSurfaceV1,
     wp_color_manager_v1::WpColorManagerV1,
+    wp_image_description_creator_icc_v1::WpImageDescriptionCreatorIccV1,
     wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1,
     wp_image_description_info_v1::WpImageDescriptionInfoV1,
     wp_image_description_v1::WpImageDescriptionV1,
@@ -32,7 +33,9 @@ use wayland_protocols::wp::color_management::v1::server::{
 
 use crate::color::{
     dispatch2::{Dispatch2, GlobalDispatch2},
-    management::{ColorManagementGlobalData, ImageDescriptionBuilder, ImageDescriptionData},
+    management::{
+        ColorManagementGlobalData, IccCreatorState, ImageDescriptionBuilder, ImageDescriptionData,
+    },
     representation::{
         wp_color_representation_manager_v1::WpColorRepresentationManagerV1,
         wp_color_representation_v1::WpColorRepresentationV1,
@@ -98,6 +101,7 @@ forward_dispatch!(
     WpImageDescriptionCreatorParamsV1,
     Mutex<ImageDescriptionBuilder>
 );
+forward_dispatch!(WpImageDescriptionCreatorIccV1, Mutex<IccCreatorState>);
 forward_dispatch!(WpImageDescriptionV1, ImageDescriptionData);
 forward_dispatch!(WpImageDescriptionInfoV1, ());
 

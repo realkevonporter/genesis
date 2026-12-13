@@ -8,6 +8,7 @@
 //!   the fork; the fork's generated bindings replaced by wayland-protocols).
 //! * `drm_color` — the DRM connector color types (ported from the fork).
 //! * `edid` — fresh EDID parsing (base block + CTA-861 HDR metadata block).
+//! * `icc` — fresh ICC matrix/TRC profile parsing for `create_icc_creator`.
 //! * `pipeline` — fresh: the transform decision, the EOTF math, the GLSL
 //!   shader, the `ColorElement` wrapper, and the DRM connector color state.
 
@@ -15,6 +16,7 @@ pub mod delegates;
 pub mod dispatch2;
 pub mod drm_color;
 pub mod edid;
+pub mod icc;
 pub mod management;
 pub mod pipeline;
 pub mod representation;

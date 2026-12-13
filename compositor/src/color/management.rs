@@ -15,8 +15,10 @@
 //! [`ConnectorColorState`](crate::color::drm_color::ConnectorColorState) for signalling HDR on a
 //! DRM connector.
 //!
-//! Only *parametric* image descriptions with *named* transfer functions are supported;
-//! ICC-file descriptions are rejected with `unsupported_feature`. The pre-defined
+//! Parametric image descriptions with named transfer functions are supported, and
+//! ICC-file descriptions via [`Feature::IccV2V4`]: a matrix/TRC profile is reduced
+//! to primaries + transfer function by `icc.rs` (LUT-only profiles fail gracefully
+//! with the `unsupported` cause). The pre-defined
 //! Windows-scRGB and Windows-BT.2100 descriptions are available via
 //! [`Feature::WindowsScrgb`] / [`Feature::WindowsBt2100`] and are flagged as
 //! [`windows_scrgb`](ImageDescription::windows_scrgb) /
@@ -48,6 +50,7 @@ use wayland_protocols::wp::color_management::v1::server::{
     wp_color_management_surface_feedback_v1::{self, WpColorManagementSurfaceFeedbackV1},
     wp_color_management_surface_v1::{self, WpColorManagementSurfaceV1},
     wp_color_manager_v1::{self, WpColorManagerV1},
+    wp_image_description_creator_icc_v1::{self, WpImageDescriptionCreatorIccV1},
     wp_image_description_creator_params_v1::{self, WpImageDescriptionCreatorParamsV1},
     wp_image_description_info_v1::WpImageDescriptionInfoV1,
     wp_image_description_v1::{self, WpImageDescriptionV1},
@@ -274,6 +277,10 @@ pub struct ImageDescription {
     /// tone mapping; the content itself is regular PQ/BT.2020 and composites like other PQ
     /// content.
     pub windows_bt2100: bool,
+    /// Whether this description was created from an ICC profile
+    /// (`create_icc_creator`). The protocol forbids `get_information`
+    /// on such descriptions.
+    pub from_icc: bool,
 }
 
 impl ImageDescription {
@@ -292,6 +299,7 @@ impl ImageDescription {
         luminances: None,
         windows_scrgb: false,
         windows_bt2100: false,
+        from_icc: false,
     };
 
     /// The pre-defined Windows-scRGB stimulus encoding: sRGB primaries and white point with an
@@ -315,6 +323,7 @@ impl ImageDescription {
         luminances: Some((0, 80, 203)),
         windows_scrgb: true,
         windows_bt2100: false,
+        from_icc: false,
     };
 
     /// The pre-defined Windows-BT.2100 stimulus encoding: BT.2020 primaries and white point
@@ -336,6 +345,7 @@ impl ImageDescription {
         luminances: Some((50, 10_000, 203)),
         windows_scrgb: false,
         windows_bt2100: true,
+        from_icc: false,
     };
 
     /// Whether this description denotes HDR/wide-gamut content: an HDR or extended-range
@@ -756,6 +766,7 @@ where
     D: Dispatch<WpColorManagementSurfaceV1, Weak<WlSurface>>,
     D: Dispatch<WpColorManagementSurfaceFeedbackV1, Weak<WlSurface>>,
     D: Dispatch<WpImageDescriptionCreatorParamsV1, Mutex<ImageDescriptionBuilder>>,
+    D: Dispatch<WpImageDescriptionCreatorIccV1, Mutex<IccCreatorState>>,
     D: Dispatch<WpImageDescriptionV1, ImageDescriptionData>,
     D: ColorManagementHandler,
     D: 'static,
@@ -807,11 +818,19 @@ where
             Request::CreateParametricCreator { obj } => {
                 data_init.init(obj, Mutex::new(ImageDescriptionBuilder::default()));
             }
-            Request::CreateIccCreator { .. } => {
-                resource.post_error(
-                    wp_color_manager_v1::Error::UnsupportedFeature,
-                    "ICC image descriptions are not supported",
-                );
+            Request::CreateIccCreator { obj } => {
+                if !state
+                    .color_management_state()
+                    .supported_features
+                    .contains(&Feature::IccV2V4)
+                {
+                    resource.post_error(
+                        wp_color_manager_v1::Error::UnsupportedFeature,
+                        "ICC image descriptions are not supported",
+                    );
+                    return;
+                }
+                data_init.init(obj, Mutex::new(IccCreatorState::default()));
             }
             Request::CreateWindowsScrgb { image_description } => {
                 if !state
@@ -1303,6 +1322,7 @@ where
                     luminances: params.luminances,
                     windows_scrgb: false,
                     windows_bt2100: false,
+                    from_icc: false,
                 };
                 drop(params);
 
@@ -1368,8 +1388,8 @@ where
                     return;
                 };
                 // The protocol forbids get_information on descriptions from
-                // create_windows_scrgb and create_windows_bt2100.
-                if desc.windows_scrgb || desc.windows_bt2100 {
+                // create_windows_scrgb, create_windows_bt2100 and the ICC creator.
+                if desc.windows_scrgb || desc.windows_bt2100 || desc.from_icc {
                     resource.post_error(
                         wp_image_description_v1::Error::NoInformation,
                         "this image description does not allow get_information",
@@ -1402,6 +1422,87 @@ where
         _data_init: &mut DataInit<'_, D>,
     ) {
         // wp_image_description_info_v1 has no requests.
+    }
+}
+
+/// Accumulated state of a `wp_image_description_creator_icc_v1`: the
+/// profile bytes read at `set_icc_file` time (the fd may be closed by
+/// the client afterwards; the protocol allows reading from that
+/// request until `create` delivers ready/failed, and reading eagerly
+/// is inside that window).
+#[derive(Debug, Default)]
+pub struct IccCreatorState {
+    profile: Option<Vec<u8>>,
+}
+
+impl<D> Dispatch2<WpImageDescriptionCreatorIccV1, D> for Mutex<IccCreatorState>
+where
+    D: Dispatch<WpImageDescriptionV1, ImageDescriptionData>,
+    D: ColorManagementHandler,
+    D: 'static,
+{
+    fn request(
+        &self,
+        state: &mut D,
+        _client: &Client,
+        resource: &WpImageDescriptionCreatorIccV1,
+        request: <WpImageDescriptionCreatorIccV1 as Resource>::Request,
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        use std::io::{Read, Seek, SeekFrom};
+        use wp_image_description_creator_icc_v1::{Error, Request};
+        match request {
+            Request::SetIccFile {
+                icc_profile,
+                offset,
+                length,
+            } => {
+                let mut creator = self.lock().unwrap();
+                if creator.profile.is_some() {
+                    resource.post_error(Error::AlreadySet, "ICC file already set");
+                    return;
+                }
+                if length == 0 || length > 32 * 1024 * 1024 {
+                    resource.post_error(Error::BadSize, "ICC profile size out of range");
+                    return;
+                }
+                let mut file = std::fs::File::from(icc_profile);
+                let file_len = match file.metadata() {
+                    Ok(meta) => meta.len(),
+                    Err(_) => {
+                        resource.post_error(Error::BadFd, "ICC fd is not readable");
+                        return;
+                    }
+                };
+                if u64::from(offset) + u64::from(length) > file_len {
+                    resource.post_error(Error::OutOfFile, "ICC data exceeds the file size");
+                    return;
+                }
+                if file.seek(SeekFrom::Start(u64::from(offset))).is_err() {
+                    resource.post_error(Error::BadFd, "ICC fd is not seekable");
+                    return;
+                }
+                let mut bytes = vec![0u8; length as usize];
+                if file.read_exact(&mut bytes).is_err() {
+                    resource.post_error(Error::BadFd, "ICC fd could not be read");
+                    return;
+                }
+                creator.profile = Some(bytes);
+            }
+            Request::Create { image_description } => {
+                let profile = self.lock().unwrap().profile.take();
+                let Some(profile) = profile else {
+                    resource.post_error(Error::IncompleteSet, "ICC file is required");
+                    return;
+                };
+                match crate::color::icc::parse_icc(&profile) {
+                    Ok(desc) => make_ready_description(state, image_description, desc, data_init),
+                    Err(msg) => make_failed_description(image_description, msg, data_init),
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1466,6 +1567,7 @@ mod tests {
             luminances: None,
             windows_scrgb: false,
             windows_bt2100: false,
+            from_icc: false,
         };
 
         let a = state.identity_for(srgb);
