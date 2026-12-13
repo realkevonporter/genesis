@@ -322,19 +322,31 @@ fn layer_hit_test(
 /// coordinates for any window not at (0, 0).)
 fn hit_test(state: &GenesisState, location: Point<f64, Logical>) -> Option<Hit> {
     // While locked, only the lock surface exists for input: it covers
-    // the whole output at (0, 0), so every point hits it — and no
+    // the whole output under the pointer, so every point hits it — and no
     // toplevel, layer, or adopted surface can be hit at all. When the
     // lock client died without unlocking there is no lock surface
     // left, so nothing is hit and the input is dropped (the session
     // stays locked — see `session_lock.rs`).
     if state.is_locked() {
-        return state.lock_surfaces().into_iter().next().map(|surface| {
-            Hit::Surface(
-                HitTarget::Lock(surface.clone()),
-                surface,
-                Point::<i32, Logical>::from((0, 0)),
-            )
-        });
+        // The surface for the output under the pointer (or the
+        // single-surface fallback), with that output's origin — in
+        // extend a lock surface on the second display starts at
+        // that display's location, not (0, 0), so surface-local
+        // coordinates land on the surface the user sees there.
+        let output = state.output_for_point(Point::from((
+            location.x.floor() as i32,
+            location.y.floor() as i32,
+        )));
+        let origin = state
+            .space
+            .output_geometry(&output)
+            .map(|geo| geo.loc)
+            .unwrap_or_else(|| Point::from((0, 0)));
+        return state
+            .lock_surface_for_output(&output)
+            .map(|(surface, _configured)| {
+                Hit::Surface(HitTarget::Lock(surface.clone()), surface, origin)
+            });
     }
 
     // The open menu is topmost (M3, design §5.2): a point inside any

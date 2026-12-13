@@ -1428,36 +1428,48 @@ pub fn send_frames_surface_tree(surface: &WlSurface, time: u32) {
     );
 }
 
-/// The render elements for the live lock surfaces, each at the output
-/// origin (the lock surface covers the whole output — see
-/// `session_lock.rs`). Used by both backends when locked: the locked
-/// scene is these elements over the blurred backdrop below them
+/// The render element for the lock surface on `output`, at the
+/// output origin. Used by both backends when locked: the locked
+/// scene is this element over the blurred backdrop below it
 /// (P1-B — see `blur::ensure_blurred_backdrop`; the backdrop is
 /// appended by the collectors, not here), and nothing else (no
 /// toplevels, no layers, no adoptions, no popups). When the lock
-/// client died without unlocking there are no live lock surfaces
+/// client died without unlocking there is no live lock surface
 /// and no backdrop either, and the scene is empty — the backends
 /// clear to the background colour and present that.
+///
+/// Per-output (the lock-quadrant fix): the surface created for
+/// `output` renders there at the plain output `scale`. When the
+/// client created no surface for this output — the current
+/// SevynOS host creates one, for the primary — that surface is
+/// scaled to fill this output (`session_lock::lock_fill_scale`:
+/// per-axis, so a 1920x1080 surface covers a 3840x2160 TV
+/// fullscreen instead of sitting in its top-left quadrant over
+/// the clear colour). Exactly one surface renders per output:
+/// stacking every lock surface on every output (the old shape)
+/// would draw a second output's surface over the first.
 pub fn lock_surface_elements<R: Renderer + ImportAll>(
     state: &GenesisState,
     renderer: &mut R,
+    output: &smithay::output::Output,
     scale: f64,
 ) -> Vec<WaylandSurfaceRenderElement<R>>
 where
     R::TextureId: Clone + 'static,
 {
-    let mut elements = Vec::new();
-    for surface in state.lock_surfaces() {
-        elements.extend(render_elements_from_surface_tree(
-            renderer,
-            &surface,
-            Point::<i32, Physical>::from((0, 0)),
-            scale,
-            1.0,
-            Kind::Unspecified,
-        ));
-    }
-    elements
+    let Some((surface, configured)) = state.lock_surface_for_output(output) else {
+        return Vec::new();
+    };
+    let target = state.output_logical_size(output);
+    let (scale_x, scale_y) = crate::session_lock::lock_fill_scale(configured, target, scale);
+    render_elements_from_surface_tree(
+        renderer,
+        &surface,
+        Point::<i32, Physical>::from((0, 0)),
+        Scale::from((scale_x, scale_y)),
+        1.0,
+        Kind::Unspecified,
+    )
 }
 
 /// The unlocked scene behind the lock surface, as an element list —

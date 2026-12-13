@@ -37,10 +37,19 @@
 //!   confirmation sends `finished` (the lock failed); a second lock
 //!   request while already locked is refused exactly that way.
 //! * The client then creates its lock surface (`get_lock_surface`) for
-//!   the output. Genesis configures it at the output size
-//!   (`new_surface`); the surface must ack the configure and attach a
-//!   buffer of exactly that size before committing (Smithay enforces
-//!   both — see the `session_lock` module in the Smithay source).
+//!   an output. Genesis configures it at *that* output's logical size
+//!   (`new_surface` — the requested `wl_output` is resolved against
+//!   the outputs Genesis owns, never assumed to be the primary); the
+//!   surface must ack the configure and attach a buffer of exactly
+//!   that size before committing (Smithay enforces both — see the
+//!   `session_lock` module in the Smithay source). The surface's
+//!   output association and configured size are recorded
+//!   ([`LockSurfaceEntry`]) so rendering can pick the surface that
+//!   belongs to each output — and, when a client created only one
+//!   surface (the current SevynOS host creates one, for the primary),
+//!   scale that surface to fill a larger output instead of leaving
+//!   it in the top-left quadrant (see `render::lock_surface_elements`
+//!   and [`lock_fill_scale`]).
 //! * Unlock is an explicit act: the client calls `unlock_and_destroy`,
 //!   Smithay calls [`SessionLockHandler::unlock`], Genesis clears the
 //!   locked state and restores focus to the topmost window.
@@ -184,6 +193,75 @@ pub fn unlock_requested_event(source: &str) -> String {
 /// namespace, so this is a label, not a protocol field).
 pub const LOCK_SURFACE_LABEL: &str = "sevyn-lock";
 
+/// One live lock surface plus the output it was created for and the
+/// logical size it was configured at. The association is what lets
+/// each output render its own lock surface when the client created
+/// one per output; the configured size is what the scale-to-fill
+/// fallback divides by when it did not (see [`lock_fill_scale`]).
+pub struct LockSurfaceEntry {
+    pub surface: LockSurface,
+    /// Name of the output the client requested (`SEVYN-1`, …), or the
+    /// primary's name when the requested resource was unknown.
+    pub output_name: String,
+    /// Logical size sent in the configure for this surface.
+    pub configured_size: Size<i32, Logical>,
+}
+
+/// Pick which lock surface renders on `output_name`: the surface
+/// created for that output when one exists, else the first surface
+/// (the single-surface fallback — it is then scaled to fill, see
+/// [`lock_fill_scale`]). `None` only when there are no surfaces.
+/// Pure over the output names so the choice is unit-testable without
+/// a Wayland client.
+pub fn choose_lock_surface(output_names: &[&str], output_name: &str) -> Option<usize> {
+    if output_names.is_empty() {
+        return None;
+    }
+    Some(
+        output_names
+            .iter()
+            .position(|name| *name == output_name)
+            .unwrap_or(0),
+    )
+}
+
+/// The per-axis render scale that makes a lock surface configured at
+/// `configured` logical pixels fill a `target` logical-pixel output
+/// whose own scale is `output_scale`. A surface configured for the
+/// output it renders on yields exactly `output_scale` on both axes
+/// (no distortion, the pre-existing behaviour); the single
+/// 1920x1080 surface covering a 3840x2160 output at scale 1 yields
+/// (2.0, 2.0) — fullscreen instead of the top-left quadrant. Axes
+/// scale independently (scale-to-fill, not letterbox): a lock screen
+/// must cover every pixel, and a client that creates per-output
+/// surfaces never takes the distorted path. Non-positive sizes or
+/// scale fall back to the plain output scale rather than dividing
+/// by zero.
+pub fn lock_fill_scale(
+    configured: Size<i32, Logical>,
+    target: Size<i32, Logical>,
+    output_scale: f64,
+) -> (f64, f64) {
+    if configured.w <= 0
+        || configured.h <= 0
+        || target.w <= 0
+        || target.h <= 0
+        || !output_scale.is_finite()
+        || output_scale <= 0.0
+    {
+        let scale = if output_scale.is_finite() && output_scale > 0.0 {
+            output_scale
+        } else {
+            1.0
+        };
+        return (scale, scale);
+    }
+    (
+        output_scale * target.w as f64 / configured.w as f64,
+        output_scale * target.h as f64 / configured.h as f64,
+    )
+}
+
 /// The compositor-side lock state. Lives on [`GenesisState`] as
 /// `session_lock` (the Smithay manager state itself lives there too,
 /// as `session_lock_state` — the same retention pattern as every other
@@ -194,10 +272,12 @@ pub struct SessionLock {
     /// `lock()`, cleared only in `unlock()` — never on client
     /// disconnect (see the fail-closed note above).
     pub locked: bool,
-    /// Live lock surfaces (one per locked output; Genesis has one
-    /// output, so at most one). Pruned of dead surfaces every loop
+    /// Live lock surfaces, each with its output association (one per
+    /// output when the client creates them that way; a single
+    /// primary-output surface is scaled to fill the rest — see
+    /// [`LockSurfaceEntry`]). Pruned of dead surfaces every loop
     /// iteration by [`GenesisState::prune_lock_surfaces`].
-    pub surfaces: Vec<LockSurface>,
+    pub surfaces: Vec<LockSurfaceEntry>,
     /// The confirmation Smithay handed us in `lock()`, held until a
     /// cleared frame has been presented (see `confirm_pending_lock`).
     pub pending_confirmation: Option<SessionLocker>,
@@ -250,9 +330,34 @@ impl GenesisState {
         self.session_lock
             .surfaces
             .iter()
-            .filter(|surface| surface.alive())
-            .map(|surface| surface.wl_surface().clone())
+            .filter(|entry| entry.surface.alive())
+            .map(|entry| entry.surface.wl_surface().clone())
             .collect()
+    }
+
+    /// The lock surface to render on `output`, with the logical size
+    /// it was configured at: the surface created for that output, or
+    /// — when the client created none for it — the first live lock
+    /// surface, which the caller scales to fill this output (see
+    /// [`lock_fill_scale`]). `None` when no lock surface is live
+    /// (the fail-closed dead-client state renders the clear colour).
+    pub fn lock_surface_for_output(
+        &self,
+        output: &smithay::output::Output,
+    ) -> Option<(WlSurface, Size<i32, Logical>)> {
+        let live: Vec<&LockSurfaceEntry> = self
+            .session_lock
+            .surfaces
+            .iter()
+            .filter(|entry| entry.surface.alive())
+            .collect();
+        let names: Vec<&str> = live
+            .iter()
+            .map(|entry| entry.output_name.as_str())
+            .collect();
+        let index = choose_lock_surface(&names, &output.name())?;
+        let entry = live[index];
+        Some((entry.surface.wl_surface().clone(), entry.configured_size))
     }
 
     /// True when `surface` is a live lock surface.
@@ -260,7 +365,7 @@ impl GenesisState {
         self.session_lock
             .surfaces
             .iter()
-            .any(|lock_surface| lock_surface.alive() && lock_surface.wl_surface() == surface)
+            .any(|entry| entry.surface.alive() && entry.surface.wl_surface() == surface)
     }
 
     /// Drop dead lock surfaces (the lock client died without
@@ -271,7 +376,9 @@ impl GenesisState {
     /// backends, after `reconcile_surfaces`.
     pub fn prune_lock_surfaces(&mut self) {
         let before = self.session_lock.surfaces.len();
-        self.session_lock.surfaces.retain(|surface| surface.alive());
+        self.session_lock
+            .surfaces
+            .retain(|entry| entry.surface.alive());
         let removed = before - self.session_lock.surfaces.len();
         if removed > 0 {
             marker!(
@@ -315,7 +422,7 @@ impl GenesisState {
                 .session_lock
                 .surfaces
                 .iter()
-                .filter(|surface| surface.alive())
+                .filter(|entry| entry.surface.alive())
                 .count();
             marker!("LOCK CONFIRMED live_lock_surfaces={live}");
         }
@@ -403,7 +510,7 @@ impl GenesisState {
             .session_lock
             .surfaces
             .iter()
-            .any(|surface| surface.alive())
+            .any(|entry| entry.surface.alive())
         {
             return Err("lock client alive");
         }
@@ -459,18 +566,34 @@ impl SessionLockHandler for GenesisState {
         self.unlock_locked_session(LockStateReason::Unlocked);
     }
 
-    fn new_surface(&mut self, surface: LockSurface, _output: WlOutput) {
-        // The lock surface covers the whole output: configure it at
-        // the output size, so the client attaches a fullscreen buffer.
-        let size =
-            Size::<u32, Logical>::from((self.output_size.w as u32, self.output_size.h as u32));
+    fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
+        // The lock surface covers the whole output it was created
+        // for: resolve the requested wl_output against the outputs
+        // Genesis owns (the same `owns` resolution xdg fullscreen
+        // uses) and configure at THAT output's logical size, so a
+        // surface for a 4K TV is configured 3840x2160, not at the
+        // primary laptop panel's 1920x1080. An unknown resource (a
+        // stale output) falls back to the primary.
+        let target = self
+            .outputs
+            .iter()
+            .find(|candidate| candidate.owns(&output))
+            .cloned()
+            .unwrap_or_else(|| self.output.clone());
+        let logical = self.output_logical_size(&target);
+        let size = Size::<u32, Logical>::from((logical.w.max(1) as u32, logical.h.max(1) as u32));
         surface.with_pending_state(|state| {
             state.size = Some(size);
         });
         surface.send_configure();
-        self.session_lock.surfaces.push(surface);
+        let output_name = target.name();
+        self.session_lock.surfaces.push(LockSurfaceEntry {
+            surface,
+            output_name: output_name.clone(),
+            configured_size: logical,
+        });
         marker!(
-            "LOCK SURFACE label={LOCK_SURFACE_LABEL} size={}x{}",
+            "LOCK SURFACE label={LOCK_SURFACE_LABEL} size={}x{} output={output_name}",
             size.w,
             size.h
         );
@@ -530,5 +653,59 @@ mod tests {
         assert_eq!(event["event"], "unlock-requested");
         assert_eq!(event["source"], "logind");
         assert!(event.get("locked").is_none());
+    }
+
+    #[test]
+    fn fill_scale_doubles_a_1080p_surface_on_a_4k_output() {
+        // The reported quadrant: one 1920x1080 lock surface, a
+        // 3840x2160 TV at scale 1 — fullscreen needs exactly 2x.
+        let (x, y) = lock_fill_scale(Size::from((1920, 1080)), Size::from((3840, 2160)), 1.0);
+        assert_eq!((x, y), (2.0, 2.0));
+    }
+
+    #[test]
+    fn fill_scale_is_the_plain_output_scale_when_sizes_match() {
+        // A per-output surface configured for the output it renders
+        // on is never distorted, at any output scale.
+        let (x, y) = lock_fill_scale(Size::from((1920, 1080)), Size::from((1920, 1080)), 1.5);
+        assert_eq!((x, y), (1.5, 1.5));
+    }
+
+    #[test]
+    fn fill_scale_downscales_and_scales_axes_independently() {
+        // A larger surface on a smaller output shrinks to fit, and
+        // a different aspect ratio fills both axes (no letterbox
+        // gap a lock screen could leak the desktop through).
+        let (x, y) = lock_fill_scale(Size::from((3840, 2160)), Size::from((1920, 1200)), 1.0);
+        assert_eq!(x, 0.5);
+        assert!((y - 1200.0 / 2160.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn fill_scale_guards_non_positive_inputs() {
+        assert_eq!(
+            lock_fill_scale(Size::from((0, 1080)), Size::from((1920, 1080)), 2.0),
+            (2.0, 2.0)
+        );
+        assert_eq!(
+            lock_fill_scale(Size::from((1920, 1080)), Size::from((1920, 0)), 0.0),
+            (1.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn choose_lock_surface_prefers_the_outputs_own_surface() {
+        let names = ["SEVYN-1", "SEVYN-2"];
+        assert_eq!(choose_lock_surface(&names, "SEVYN-2"), Some(1));
+        assert_eq!(choose_lock_surface(&names, "SEVYN-1"), Some(0));
+    }
+
+    #[test]
+    fn choose_lock_surface_falls_back_to_the_single_surface() {
+        // The current host: one surface for the primary, rendered
+        // (scaled to fill) on every other output too.
+        let names = ["SEVYN-1"];
+        assert_eq!(choose_lock_surface(&names, "SEVYN-2"), Some(0));
+        assert_eq!(choose_lock_surface(&[], "SEVYN-1"), None);
     }
 }

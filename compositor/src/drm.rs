@@ -2215,11 +2215,13 @@ fn bring_cursor_to_front<E: Element>(mut elements: Vec<E>) -> Vec<E> {
 /// way, and the cursor renders only on the output containing the
 /// pointer.
 ///
-/// While locked, the scene is the lock surfaces only, on every
-/// output (mirror-style): the lock surface renders at the local
-/// origin on each output, so the lock screen shows on both
-/// displays, whatever the arrangement. The blurred backdrop below
-/// them (P1-B) is appended by the wrappers, not here.
+/// While locked, the scene is the lock surface only, on every
+/// output: the surface created for that output renders at its
+/// local origin (or the single primary surface, scaled to fill —
+/// see `render::lock_surface_elements`), so the lock screen
+/// covers both displays fullscreen, whatever the arrangement.
+/// The blurred backdrop below it (P1-B) is appended by the
+/// wrappers, not here.
 ///
 /// Generic over the element enum `E` so the GLES and Pixman paths
 /// share one scene body: the GLES path uses the concrete
@@ -2268,7 +2270,7 @@ where
         .output_geometry(output)
         .unwrap_or_else(|| Rectangle::new(Point::from((0, 0)), state.output_size));
     let space: Vec<E> = if state.is_locked() {
-        lock_surface_elements(state, renderer, scale)
+        lock_surface_elements(state, renderer, output, scale)
             .into_iter()
             .map(E::from)
             .collect()

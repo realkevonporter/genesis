@@ -131,10 +131,11 @@ fn collect_nested_elements(
     if state.is_locked() {
         let output = state.output.clone();
         let scale = state.output_scale_for(&output);
-        let mut elements: Vec<NestedRenderElements> = lock_surface_elements(state, renderer, 1.0)
-            .into_iter()
-            .map(NestedRenderElements::Surface)
-            .collect();
+        let mut elements: Vec<NestedRenderElements> =
+            lock_surface_elements(state, renderer, &output, scale)
+                .into_iter()
+                .map(NestedRenderElements::Surface)
+                .collect();
         // Last in the list is bottommost (the damage tracker draws
         // the list reversed): the backdrop sits below the lock
         // surfaces. `ensure_blurred_backdrop` is a no-op while no
