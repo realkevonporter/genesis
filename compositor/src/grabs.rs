@@ -103,6 +103,31 @@ impl MoveGrab {
     }
 }
 
+/// Clamp a dragged window's location so at least `MIN_VISIBLE_PX`
+/// stays inside the output union (P3: the union spans the primary
+/// and the TV in extend, so a drag crosses the shared edge onto
+/// the second display; in mirror the union is the primary).
+///
+/// Panic-proof by construction (drag-to-TV hardening): each
+/// axis's max bound is raised to at least its min bound before
+/// clamping, so a degenerate union — the TV unplugged mid-drag
+/// shrinking the union under the window, a secondary smaller than
+/// `MIN_VISIBLE_PX`, a window wider than the union — clamps to
+/// the min edge instead of panicking in `i32::clamp` (which
+/// requires min <= max). The old inline clamp panicked whenever
+/// `union.size.h < MIN_VISIBLE_PX`.
+fn clamped_move_location(
+    new_loc: Point<i32, Logical>,
+    size: Size<i32, Logical>,
+    union: Rectangle<i32, Logical>,
+) -> Point<i32, Logical> {
+    let min_x = union.loc.x + MIN_VISIBLE_PX - size.w;
+    let max_x = (union.loc.x + union.size.w - MIN_VISIBLE_PX).max(min_x);
+    let min_y = union.loc.y;
+    let max_y = (union.loc.y + union.size.h - MIN_VISIBLE_PX).max(min_y);
+    Point::from((new_loc.x.clamp(min_x, max_x), new_loc.y.clamp(min_y, max_y)))
+}
+
 impl PointerGrab<GenesisState> for MoveGrab {
     fn motion(
         &mut self,
@@ -128,13 +153,8 @@ impl PointerGrab<GenesisState> for MoveGrab {
         // `MIN_VISIBLE_PX` of itself.
         let union = data.union_rect();
         let size = self.window.geometry().size;
-        let x = new_loc.x.clamp(
-            union.loc.x + MIN_VISIBLE_PX - size.w,
-            union.loc.x + union.size.w - MIN_VISIBLE_PX,
-        );
-        let y = new_loc
-            .y
-            .clamp(union.loc.y, union.loc.y + union.size.h - MIN_VISIBLE_PX);
+        let clamped = clamped_move_location(new_loc, size, union);
+        let (x, y) = (clamped.x, clamped.y);
         // C9: the drag wins over any in-flight animation (a no-op
         // once the first motion has cancelled it).
         if let Some(id) = self.id {
@@ -461,8 +481,11 @@ fn resize_geometry(
     // not just the primary — a window on the second display
     // resizes against the desktop it is on. In mirror the union
     // is the primary's rect, unchanged.
-    w = w.clamp(MIN_RESIZE_W, union.size.w);
-    h = h.clamp(MIN_RESIZE_H, union.size.h);
+    // The union bound is raised to at least the floor: a union
+    // smaller than the minimum window (output removed mid-resize)
+    // must clamp to the floor, never panic in `i32::clamp`.
+    w = w.clamp(MIN_RESIZE_W, union.size.w.max(MIN_RESIZE_W));
+    h = h.clamp(MIN_RESIZE_H, union.size.h.max(MIN_RESIZE_H));
     // Left/top edges move the origin with the size, so the
     // opposite edge stays put. The origin anchors on the space
     // element location at grab start (see `start_location`),
@@ -1233,5 +1256,80 @@ mod tests {
         let (size, loc) = resize_geometry(start_geo, start_loc, ResizeEdge::Right, 0, 0, union);
         assert_eq!(size, Size::from((640, 480)));
         assert_eq!(loc, Point::from((100, 100)));
+    }
+
+    #[test]
+    fn move_clamp_crosses_onto_the_secondary_display() {
+        // Extend: primary 1920x1080 at (0,0), 4K TV beside it —
+        // the union spans both, and a drag well onto the TV keeps
+        // its location (the crossing itself is not clamped back).
+        let union = rect(0, 0, 1920 + 3840, 2160);
+        let loc = clamped_move_location(Point::from((3000, 500)), Size::from((800, 600)), union);
+        assert_eq!(loc, Point::from((3000, 500)));
+        // Straddling the shared edge is allowed.
+        let loc = clamped_move_location(Point::from((1700, 100)), Size::from((800, 600)), union);
+        assert_eq!(loc, Point::from((1700, 100)));
+    }
+
+    #[test]
+    fn move_clamp_keeps_min_visible_at_union_edges() {
+        let union = rect(0, 0, 1920 + 3840, 2160);
+        // Dragged past the TV's right edge: MIN_VISIBLE_PX stays.
+        let loc = clamped_move_location(Point::from((9000, 100)), Size::from((800, 600)), union);
+        assert_eq!(loc.x, 1920 + 3840 - MIN_VISIBLE_PX);
+        // Dragged off the left: all but MIN_VISIBLE_PX may leave.
+        let loc = clamped_move_location(Point::from((-9000, -50)), Size::from((800, 600)), union);
+        assert_eq!(loc, Point::from((MIN_VISIBLE_PX - 800, 0)));
+    }
+
+    #[test]
+    fn move_clamp_survives_output_removed_mid_drag() {
+        // The TV is unplugged mid-drag: the union shrinks to the
+        // primary while the window sits at TV coordinates. The
+        // next motion clamps it back onto the primary instead of
+        // stranding (or panicking).
+        let union = rect(0, 0, 1920, 1080);
+        let loc = clamped_move_location(Point::from((3000, 1500)), Size::from((800, 600)), union);
+        assert_eq!(
+            loc,
+            Point::from((1920 - MIN_VISIBLE_PX, 1080 - MIN_VISIBLE_PX))
+        );
+    }
+
+    #[test]
+    fn move_clamp_never_panics_on_degenerate_union() {
+        // A union shorter than MIN_VISIBLE_PX panicked the old
+        // inline clamp (min > max). It now clamps to the top edge.
+        let union = rect(0, 0, 640, 50);
+        let loc = clamped_move_location(Point::from((100, 500)), Size::from((800, 600)), union);
+        assert_eq!(loc.y, 0);
+        // A window wider than the whole union, and an empty union.
+        let loc = clamped_move_location(
+            Point::from((0, 0)),
+            Size::from((4000, 600)),
+            rect(0, 0, 1920, 1080),
+        );
+        assert_eq!(loc.x, 0);
+        let loc = clamped_move_location(
+            Point::from((10, 10)),
+            Size::from((800, 600)),
+            rect(0, 0, 0, 0),
+        );
+        assert_eq!(loc, Point::from((-MIN_VISIBLE_PX, 0)));
+    }
+
+    #[test]
+    fn resize_geometry_never_panics_on_tiny_union() {
+        // Output removed mid-resize: the union is smaller than
+        // the 320x200 floor — the size clamps to the floor.
+        let (size, _) = resize_geometry(
+            rect(0, 0, 640, 480),
+            Point::from((0, 0)),
+            ResizeEdge::BottomRight,
+            500,
+            500,
+            rect(0, 0, 100, 80),
+        );
+        assert_eq!(size, Size::from((MIN_RESIZE_W, MIN_RESIZE_H)));
     }
 }

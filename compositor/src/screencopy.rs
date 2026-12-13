@@ -1886,6 +1886,7 @@ where
         state,
         renderer,
         scale,
+        crate::cursor::effective_cursor_scale(output, scale),
         client_cursor_rendered,
         local_pointer,
     )

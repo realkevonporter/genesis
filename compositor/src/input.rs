@@ -178,6 +178,14 @@ pub(crate) fn physical_to_logical(
     // physical pixels, and the logical point is the physical point
     // through the transform, divided by the fractional scale.
     let transformed = transform.transform_point_in(point, &physical_size.to_f64());
+    // A non-finite/non-positive scale would poison the pointer
+    // with inf/NaN; treat it as 1.0 (the protocol layer validates
+    // scales before they are stored — this guards the rest).
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
     Point::from((transformed.x / scale, transformed.y / scale))
 }
 
@@ -187,15 +195,7 @@ pub(crate) fn physical_to_logical(
 /// (0, 0), so the union is the primary's rect — the clamp is
 /// unchanged there.
 fn clamp_to_output(state: &GenesisState, location: Point<f64, Logical>) -> Point<f64, Logical> {
-    let union = state.union_rect();
-    Point::from((
-        location
-            .x
-            .clamp(union.loc.x as f64, (union.loc.x + union.size.w) as f64),
-        location
-            .y
-            .clamp(union.loc.y as f64, (union.loc.y + union.size.h) as f64),
-    ))
+    crate::display::clamp_point_to_rect(location, state.union_rect())
 }
 
 /// What the pointer hit: a toplevel window in the `Space`, a layer

@@ -152,7 +152,7 @@ use std::{
     os::unix::io::{AsRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use calloop::{
@@ -610,6 +610,20 @@ pub struct DrmOutput {
     /// `color-set` bridge op), so the connector property tracks the
     /// shader target.
     applied_color_state: Option<ConnectorColorState>,
+    /// Per-output frame pacing (HDMI mirror/extend decoupling):
+    /// when the frame currently queued on this output was queued,
+    /// awaiting its page-flip (VBlank). `None` when no flip is
+    /// outstanding and the output may render. While `Some`, renders
+    /// for THIS output are skipped/coalesced (see
+    /// `frame_pacing_decision`) so a slow secondary (a 4K TV at
+    /// 30 Hz, or a flip that never lands) can neither block the
+    /// primary's render nor be re-rendered at pointer-motion rate.
+    frame_pending_since: Option<Instant>,
+    /// Damage arrived while a flip was outstanding: the latest
+    /// scene must render once the flip lands (or the watchdog
+    /// expires), coalescing every intermediate motion/commit into
+    /// that one frame.
+    redraw_pending: bool,
 }
 
 impl DrmOutput {
@@ -624,6 +638,115 @@ impl DrmOutput {
             .iter()
             .find(|mode| MirrorMode::from(*mode) == want)
             .copied()
+    }
+}
+
+/// What the render path may do with one output this round, from
+/// its frame-pacing state (see `DrmOutput::frame_pending_since`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FramePacing {
+    /// No flip outstanding: render now.
+    Render,
+    /// A flip is outstanding and still within its budget: skip
+    /// this output and coalesce the damage into the frame that
+    /// renders when the flip lands.
+    SkipCoalesce,
+    /// A flip has been outstanding past its budget (the VBlank
+    /// never arrived — a boot-plugged TV whose first flip is lost,
+    /// a DPMS/modeset race): render anyway so the output can never
+    /// wedge frozen, and log it.
+    WatchdogRender,
+}
+
+/// How long a queued frame may await its page-flip before the
+/// watchdog lets the output render again: three refresh periods,
+/// clamped to [50 ms, 500 ms]. Three periods tolerates a flip
+/// landing a frame late (and the render that queued it having
+/// started just after a VBlank) without letting a dead flip hold
+/// the output hostage; the floor keeps a 240 Hz panel from
+/// watchdogging on ordinary scheduling jitter, the ceiling keeps
+/// a 24 Hz TV recovering inside half a second. An unknown refresh
+/// (0) assumes 60 Hz.
+fn frame_watchdog_timeout(refresh_mhz: u32) -> Duration {
+    let refresh_mhz = if refresh_mhz > 0 { refresh_mhz } else { 60_000 };
+    // Three periods in nanoseconds, rounded to nearest so the
+    // common rates land on exact millisecond budgets.
+    let three_periods_ns =
+        (3_000_000_000_000u64 + u64::from(refresh_mhz) / 2) / u64::from(refresh_mhz);
+    Duration::from_nanos(three_periods_ns)
+        .clamp(Duration::from_millis(50), Duration::from_millis(500))
+}
+
+/// The pacing decision for one output: `pending_age` is how long
+/// its queued frame has awaited a page-flip (`None` = no flip
+/// outstanding). Pure — the unit tests pin the boundaries.
+fn frame_pacing_decision(pending_age: Option<Duration>, refresh_mhz: u32) -> FramePacing {
+    match pending_age {
+        None => FramePacing::Render,
+        Some(age) if age >= frame_watchdog_timeout(refresh_mhz) => FramePacing::WatchdogRender,
+        Some(_) => FramePacing::SkipCoalesce,
+    }
+}
+
+/// Backoff before retrying a failed primary render (boot-plugged
+/// hardening): 100 ms doubling per consecutive failure, capped at
+/// 2 s. Without it a persistently failing render (a modeset the
+/// TV rejects, a dead flip) retries at client-commit rate — the
+/// render-loop CPU spin behind the boot-plugged fans-loud crash.
+/// `failures` is the consecutive-failure count including the one
+/// just observed (1 = first failure).
+fn render_retry_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(5);
+    Duration::from_millis((100u64 << shift).min(2_000))
+}
+
+impl DrmOutput {
+    /// This output's refresh rate in millihertz, from its mode.
+    fn refresh_mhz(&self) -> u32 {
+        self.mode.vrefresh() * 1000
+    }
+
+    /// Gate one render of this output on its pacing state. On
+    /// `SkipCoalesce` the damage is recorded in `redraw_pending`
+    /// so the VBlank handler (or the watchdog timer) re-arms
+    /// `needs_redraw` for exactly one coalesced frame.
+    fn pacing_gate(&mut self, now: Instant) -> FramePacing {
+        let decision = frame_pacing_decision(
+            self.frame_pending_since
+                .map(|since| now.saturating_duration_since(since)),
+            self.refresh_mhz(),
+        );
+        if decision == FramePacing::SkipCoalesce {
+            self.redraw_pending = true;
+        }
+        decision
+    }
+
+    /// Record a queued frame: its flip is now outstanding.
+    fn frame_queued(&mut self, now: Instant) {
+        self.frame_pending_since = Some(now);
+        self.redraw_pending = false;
+    }
+
+    /// The outstanding flip landed (VBlank) or is being abandoned
+    /// (modeset, session re-activation): clear the pending state
+    /// and report whether coalesced damage is waiting, so the
+    /// caller can re-arm `needs_redraw`.
+    fn frame_presented(&mut self) -> bool {
+        self.frame_pending_since = None;
+        std::mem::take(&mut self.redraw_pending)
+    }
+
+    /// When the watchdog expires for the outstanding flip, if the
+    /// output also has coalesced damage waiting — the deadline
+    /// the pacing timer arms for, so a lost VBlank still produces
+    /// the coalesced frame with no input to wake the loop.
+    fn watchdog_deadline(&self) -> Option<Instant> {
+        if !self.redraw_pending {
+            return None;
+        }
+        self.frame_pending_since
+            .map(|since| since + frame_watchdog_timeout(self.refresh_mhz()))
     }
 }
 
@@ -707,6 +830,28 @@ impl DrmBackend {
             .unwrap_or((0, 0))
     }
 
+    /// Abandon every output's outstanding-flip state (session
+    /// re-activation, resume): flips queued before the pause will
+    /// never report a VBlank, so pacing must not wait for one.
+    /// Coalesced damage is kept — the caller re-arms `needs_redraw`.
+    fn reset_frame_pacing(&mut self) {
+        for device in &mut self.devices {
+            for output in &mut device.outputs {
+                output.frame_pending_since = None;
+            }
+        }
+    }
+
+    /// The earliest watchdog deadline among outputs with coalesced
+    /// damage waiting on a flip (see `DrmOutput::watchdog_deadline`).
+    fn earliest_watchdog_deadline(&self) -> Option<Instant> {
+        self.devices
+            .iter()
+            .flat_map(|device| device.outputs.iter())
+            .filter_map(|output| output.watchdog_deadline())
+            .min()
+    }
+
     /// Find a device by kernel device id.
     fn device_mut(&mut self, dev_id: libc::dev_t) -> Option<&mut DrmDeviceState> {
         self.devices
@@ -770,6 +915,18 @@ struct StandaloneLoop {
     /// `SEVYN-3`, …). The primary is `SEVYN-1`; the counter only
     /// ever increases, so a name is never reused within a run.
     next_output_number: u32,
+    /// Consecutive failed primary renders, for the retry backoff
+    /// (see `render_retry_delay`). Reset by any successful round.
+    render_failures: u32,
+    /// Earliest instant the next render may run after a failure.
+    /// `None` when no backoff is in effect.
+    render_retry_at: Option<Instant>,
+    /// The one-shot render-retry timer's token, if armed (see
+    /// `arm_render_retry_timer`).
+    render_retry_timer_token: Option<RegistrationToken>,
+    /// The one-shot frame-pacing watchdog timer's token, if armed
+    /// (see `arm_pacing_watchdog_timer`).
+    pacing_timer_token: Option<RegistrationToken>,
 }
 
 /// Open a DRM device node through the session and wrap it in a
@@ -1160,6 +1317,40 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
         crate::screencopy::fail_pending_screencopy(state);
         return Ok(false);
     }
+    // Mirror fast path (HDMI decoupling): when every enabled
+    // output's previous flip is still outstanding, skip the whole
+    // round — including the shared scene collect, which is the
+    // expensive part a pointer-motion storm would otherwise pay
+    // per motion while presenting nothing. Damage coalesces in
+    // each output's `redraw_pending`; the first VBlank (or the
+    // watchdog timer) re-arms exactly one frame with the latest
+    // scene. Capture/screencopy requests are exempt: they render
+    // offscreen and must always get their reply. Extend mode
+    // gates per output before its collect instead (below), since
+    // one output may be ready while another is not.
+    if !state.display_mode.is_extend()
+        && state.capture_request.is_none()
+        && !state.screencopy_state.has_pending_frames()
+    {
+        let now = Instant::now();
+        let mut any_enabled = false;
+        let mut all_pending = true;
+        for device in drm.devices.iter_mut() {
+            for output in device.outputs.iter_mut() {
+                if !state.output_enabled(&output.output) {
+                    continue;
+                }
+                any_enabled = true;
+                if output.pacing_gate(now) != FramePacing::SkipCoalesce {
+                    all_pending = false;
+                }
+            }
+        }
+        if any_enabled && all_pending {
+            state.needs_redraw = false;
+            return Ok(false);
+        }
+    }
     let Some(primary_device) = drm.devices.first_mut() else {
         crate::capture::fail_pending_capture(state, "no output");
         crate::screencopy::fail_pending_screencopy(state);
@@ -1228,6 +1419,12 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     if !state.output_enabled(&wl) {
                         continue;
                     }
+                    // Frame pacing: a flip still outstanding on this
+                    // output skips even the scene collect — the damage
+                    // coalesces into the frame after the flip lands.
+                    if output.pacing_gate(Instant::now()) == FramePacing::SkipCoalesce {
+                        continue;
+                    }
                     match collect_drm_elements_gles(
                         state,
                         &mut renderer,
@@ -1237,27 +1434,22 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                         &wl,
                         true,
                     ) {
-                        Ok(elements) => {
-                            match render_with(&mut output.compositor, &mut *renderer, &elements) {
-                                Ok(true) => {
-                                    presented_any = true;
-                                    if is_primary {
-                                        presented_primary = true;
-                                    }
-                                }
-                                Ok(false) => {}
-                                Err(err) => {
-                                    if is_primary {
-                                        primary_result = Err(err);
-                                    } else {
-                                        diag!(
-                                            "render failed on output {}: {err}",
-                                            output.output.name()
-                                        )
-                                    }
+                        Ok(elements) => match render_output(output, &mut *renderer, &elements) {
+                            Ok(true) => {
+                                presented_any = true;
+                                if is_primary {
+                                    presented_primary = true;
                                 }
                             }
-                        }
+                            Ok(false) => {}
+                            Err(err) => {
+                                if is_primary {
+                                    primary_result = Err(err);
+                                } else {
+                                    diag!("render failed on output {}: {err}", output.output.name())
+                                }
+                            }
+                        },
                         Err(err) => {
                             if is_primary {
                                 primary_result = Err(err);
@@ -1281,8 +1473,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     true,
                 ) {
                     Ok(elements) => {
-                        match render_with(&mut primary_output.compositor, &mut *renderer, &elements)
-                        {
+                        match render_output(primary_output, &mut *renderer, &elements) {
                             Ok(true) => {
                                 presented_primary = true;
                                 presented_any = true;
@@ -1297,7 +1488,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                             if !state.output_enabled(&output.output) {
                                 continue;
                             }
-                            match render_with(&mut output.compositor, &mut *renderer, &elements) {
+                            match render_output(output, &mut *renderer, &elements) {
                                 Ok(true) => presented_any = true,
                                 Ok(false) => {}
                                 Err(err) => {
@@ -1366,28 +1557,29 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                     if !state.output_enabled(&wl) {
                         continue;
                     }
+                    // Frame pacing: a flip still outstanding on this
+                    // output skips even the scene collect — the damage
+                    // coalesces into the frame after the flip lands.
+                    if output.pacing_gate(Instant::now()) == FramePacing::SkipCoalesce {
+                        continue;
+                    }
                     match collect_drm_elements(state, &mut renderer, &wl, true) {
-                        Ok(elements) => {
-                            match render_with(&mut output.compositor, &mut renderer, &elements) {
-                                Ok(true) => {
-                                    presented_any = true;
-                                    if is_primary {
-                                        presented_primary = true;
-                                    }
-                                }
-                                Ok(false) => {}
-                                Err(err) => {
-                                    if is_primary {
-                                        primary_result = Err(err);
-                                    } else {
-                                        diag!(
-                                            "render failed on output {}: {err}",
-                                            output.output.name()
-                                        )
-                                    }
+                        Ok(elements) => match render_output(output, &mut renderer, &elements) {
+                            Ok(true) => {
+                                presented_any = true;
+                                if is_primary {
+                                    presented_primary = true;
                                 }
                             }
-                        }
+                            Ok(false) => {}
+                            Err(err) => {
+                                if is_primary {
+                                    primary_result = Err(err);
+                                } else {
+                                    diag!("render failed on output {}: {err}", output.output.name())
+                                }
+                            }
+                        },
                         Err(err) => {
                             if is_primary {
                                 primary_result = Err(err);
@@ -1403,8 +1595,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
             } else {
                 match collect_drm_elements(state, &mut renderer, &primary_wl, true) {
                     Ok(elements) => {
-                        match render_with(&mut primary_output.compositor, &mut renderer, &elements)
-                        {
+                        match render_output(primary_output, &mut renderer, &elements) {
                             Ok(true) => {
                                 presented_primary = true;
                                 presented_any = true;
@@ -1419,7 +1610,7 @@ fn render_drm(data: &mut StandaloneLoop) -> Result<bool, Box<dyn std::error::Err
                             if !state.output_enabled(&output.output) {
                                 continue;
                             }
-                            match render_with(&mut output.compositor, &mut renderer, &elements) {
+                            match render_output(output, &mut renderer, &elements) {
                                 Ok(true) => presented_any = true,
                                 Ok(false) => {}
                                 Err(err) => {
@@ -1617,6 +1808,12 @@ fn render_device_gles(
             if !state.output_enabled(&wl) {
                 continue;
             }
+            // Frame pacing: a flip still outstanding on this
+            // output skips even the scene collect — the damage
+            // coalesces into the frame after the flip lands.
+            if output.pacing_gate(Instant::now()) == FramePacing::SkipCoalesce {
+                continue;
+            }
             match collect_drm_elements_gles(
                 state,
                 renderer,
@@ -1626,7 +1823,7 @@ fn render_device_gles(
                 &wl,
                 true,
             ) {
-                Ok(elements) => match render_with(&mut output.compositor, renderer, &elements) {
+                Ok(elements) => match render_output(output, renderer, &elements) {
                     Ok(true) => presented = true,
                     Ok(false) => {}
                     Err(err) => {
@@ -1669,7 +1866,7 @@ fn render_device_gles(
         if !state.output_enabled(&output.output) {
             continue;
         }
-        match render_with(&mut output.compositor, renderer, &elements) {
+        match render_output(output, renderer, &elements) {
             Ok(true) => presented = true,
             Ok(false) => {}
             Err(err) => diag!("render failed on output {}: {err}", output.output.name()),
@@ -1698,8 +1895,14 @@ fn render_device_pixman(
             if !state.output_enabled(&wl) {
                 continue;
             }
+            // Frame pacing: a flip still outstanding on this
+            // output skips even the scene collect — the damage
+            // coalesces into the frame after the flip lands.
+            if output.pacing_gate(Instant::now()) == FramePacing::SkipCoalesce {
+                continue;
+            }
             match collect_drm_elements(state, renderer, &wl, true) {
-                Ok(elements) => match render_with(&mut output.compositor, renderer, &elements) {
+                Ok(elements) => match render_output(output, renderer, &elements) {
                     Ok(true) => presented = true,
                     Ok(false) => {}
                     Err(err) => {
@@ -1734,7 +1937,7 @@ fn render_device_pixman(
         if !state.output_enabled(&output.output) {
             continue;
         }
-        match render_with(&mut output.compositor, renderer, &elements) {
+        match render_output(output, renderer, &elements) {
             Ok(true) => presented = true,
             Ok(false) => {}
             Err(err) => diag!("render failed on output {}: {err}", output.output.name()),
@@ -1964,6 +2167,7 @@ where
             state,
             renderer,
             scale,
+            crate::cursor::effective_cursor_scale(output, scale),
             client_cursor_rendered,
             local_pointer,
         )
@@ -2447,6 +2651,51 @@ where
     Ok(true)
 }
 
+/// Render one output through `render_with`, gated on the output's
+/// frame pacing (HDMI decoupling): while its previous frame's
+/// page-flip is outstanding the render is skipped and the damage
+/// coalesced (`Ok(false)` — nothing presented, nothing lost: the
+/// VBlank handler or the watchdog timer re-arms the redraw), so
+/// each output renders at most once per its own refresh and a
+/// slow/dead secondary never blocks or re-renders with the
+/// primary. A flip outstanding past its watchdog budget renders
+/// anyway (logged), so a lost VBlank can never wedge an output.
+/// Only a queued frame marks the flip outstanding; an empty
+/// (no-damage) frame and a failed render leave the output
+/// renderable on the next round.
+fn render_output<R, E>(
+    output: &mut DrmOutput,
+    renderer: &mut R,
+    elements: &[E],
+) -> Result<bool, Box<dyn std::error::Error>>
+where
+    R: Renderer + Bind<Dmabuf> + ImportAll + ImportMem + ImportMemWl + ImportDmaWl,
+    R::TextureId: Clone + Texture + Send + 'static,
+    R::Error: 'static,
+    E: RenderElement<R>,
+{
+    match output.pacing_gate(Instant::now()) {
+        FramePacing::Render => {}
+        FramePacing::SkipCoalesce => return Ok(false),
+        FramePacing::WatchdogRender => {
+            diag!(
+                "FRAME WATCHDOG output={} flip outstanding past {}ms; rendering anyway",
+                output.output.name(),
+                frame_watchdog_timeout(output.refresh_mhz()).as_millis()
+            );
+            output.frame_pending_since = None;
+        }
+    }
+    let presented = render_with(&mut output.compositor, renderer, elements)?;
+    if presented {
+        output.frame_queued(Instant::now());
+    } else {
+        // No damage: the coalesced scene is already on screen.
+        output.redraw_pending = false;
+    }
+    Ok(presented)
+}
+
 /// Accept one new Wayland client into the display, recording its pid
 /// like the nested backend does.
 fn accept_client(data: &mut StandaloneLoop, stream: std::os::unix::net::UnixStream) {
@@ -2580,6 +2829,60 @@ fn arm_power_timer(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut Standalon
     }
 }
 
+/// Arm the one-shot render-retry timer: after a failed primary
+/// render the retry waits out its backoff (see
+/// `render_retry_delay`) even if no input/client event wakes the
+/// loop — the timer re-arms `needs_redraw` at the deadline and
+/// the round callback renders. Same self-healing shape as
+/// `arm_power_timer`.
+fn arm_render_retry_timer(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut StandaloneLoop) {
+    if data.render_retry_timer_token.is_some() {
+        return;
+    }
+    let Some(deadline) = data.render_retry_at else {
+        return;
+    };
+    match handle.insert_source(
+        Timer::from_deadline(deadline),
+        |_, _, data: &mut StandaloneLoop| {
+            data.render_retry_timer_token = None;
+            data.state.needs_redraw = true;
+            TimeoutAction::Drop
+        },
+    ) {
+        Ok(token) => data.render_retry_timer_token = Some(token),
+        Err(err) => diag!("render retry timer insert failed: {err}"),
+    }
+}
+
+/// Arm the one-shot frame-pacing watchdog timer: an output with
+/// coalesced damage waiting on a page-flip that never lands (lost
+/// VBlank) still gets its frame at the watchdog deadline, with no
+/// input needed to wake the loop. The timer only re-arms
+/// `needs_redraw`; `render_output`'s gate makes the watchdog call
+/// (and logs it). If the flip lands first, the VBlank handler
+/// renders the coalesced frame and this firing is a harmless
+/// extra round (no damage — an empty frame).
+fn arm_pacing_watchdog_timer(handle: &LoopHandle<'_, StandaloneLoop>, data: &mut StandaloneLoop) {
+    if data.pacing_timer_token.is_some() {
+        return;
+    }
+    let Some(deadline) = data.drm.earliest_watchdog_deadline() else {
+        return;
+    };
+    match handle.insert_source(
+        Timer::from_deadline(deadline),
+        |_, _, data: &mut StandaloneLoop| {
+            data.pacing_timer_token = None;
+            data.state.needs_redraw = true;
+            TimeoutAction::Drop
+        },
+    ) {
+        Ok(token) => data.pacing_timer_token = Some(token),
+        Err(err) => diag!("pacing watchdog timer insert failed: {err}"),
+    }
+}
+
 /// Apply the per-output DPMS state: for each enabled output, set
 /// DPMS to what `GenesisState::dpms_on_for` says (global idle /
 /// suspend off, or the internal panel held off by a clamshell lid
@@ -2644,6 +2947,7 @@ fn suspend_now_standalone(data: &mut StandaloneLoop, reason: &str) {
                 }
             }
             data.drm.paused = false;
+            data.drm.reset_frame_pacing();
             data.state.needs_redraw = true;
             data.state.finish_resume();
         }
@@ -2654,6 +2958,7 @@ fn suspend_now_standalone(data: &mut StandaloneLoop, reason: &str) {
                 }
             }
             data.drm.paused = false;
+            data.drm.reset_frame_pacing();
             data.state.abort_suspend(&err);
         }
     }
@@ -2825,6 +3130,8 @@ impl DrmDeviceState {
             dpms_on: true,
             color_caps,
             applied_color_state: connector_state,
+            frame_pending_since: None,
+            redraw_pending: false,
         })
     }
 }
@@ -2942,6 +3249,14 @@ fn insert_drm_notifier_source(
                             Ok(Some(_)) => data.state.flush_pending_resize_configure(),
                             Ok(None) => {}
                             Err(err) => diag!("frame_submitted failed: {err:?}"),
+                        }
+                        // Frame pacing: the flip landed (or errored —
+                        // either way it is no longer outstanding), so
+                        // this output may render again. Coalesced
+                        // damage re-arms the redraw for one frame
+                        // carrying the latest scene.
+                        if output.frame_presented() {
+                            data.state.needs_redraw = true;
                         }
                     }
                 }
@@ -3468,6 +3783,12 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
             if dev_idx == 0 && out_idx == 0 {
                 continue;
             }
+            // A modeset/disable abandons any flip queued on the old
+            // mode — its VBlank may never arrive, and the modeset
+            // itself only commits on the next rendered frame, so
+            // pacing must not gate that frame. Coalesced damage is
+            // kept; the switch forces a redraw below.
+            output.frame_pending_since = None;
             let wl = output.output.clone();
             let name = wl.name();
             // Phase C2: this output's runtime record — the mode /
@@ -3976,6 +4297,8 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     .color_states
                     .get(&primary_name)
                     .map(OutputColorState::connector_state),
+                frame_pending_since: None,
+                redraw_pending: false,
             });
             // Additional connectors on the primary device.
             for pick in picks.iter().skip(1) {
@@ -4269,6 +4592,9 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                     }
                 }
                 data.drm.paused = false;
+                // Flips queued before the pause never report:
+                // pacing must not wait for their VBlanks.
+                data.drm.reset_frame_pacing();
                 data.state.needs_redraw = true;
                 diag!("session activated; rendering resumed");
             }
@@ -4330,6 +4656,10 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         slow_keys_timer_token: None,
         power_timer_token: None,
         next_output_number,
+        render_failures: 0,
+        render_retry_at: None,
+        render_retry_timer_token: None,
+        pacing_timer_token: None,
     };
 
     // The READY marker: the socket is up and the outputs are claimed.
@@ -4354,6 +4684,9 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
     // client commit.
     if let Err(err) = render_drm(&mut loop_data) {
         diag!("first frame failed: {err}");
+        loop_data.render_failures = 1;
+        loop_data.render_retry_at = Some(Instant::now() + render_retry_delay(1));
+        loop_data.state.needs_redraw = true;
     }
 
     // TEST-ONLY fault injection (Stage 3 milestone 10: "major crashes
@@ -4432,11 +4765,35 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         if data.state.display_mode_dirty {
             apply_display_mode_change(&mut data.state, &mut data.drm);
         }
-        if data.state.needs_redraw {
-            if let Err(err) = render_drm(data) {
-                diag!("render failed: {err}");
+        // Render, unless a failed primary render's backoff is
+        // still running (boot-plugged hardening — a persistently
+        // failing render must not retry at client-commit rate and
+        // spin the CPU). `needs_redraw` stays set through the
+        // backoff; the retry timer wakes the loop at the deadline.
+        let retry_due = data
+            .render_retry_at
+            .map(|at| Instant::now() >= at)
+            .unwrap_or(true);
+        if data.state.needs_redraw && retry_due {
+            match render_drm(data) {
+                Ok(_) => {
+                    data.render_failures = 0;
+                    data.render_retry_at = None;
+                }
+                Err(err) => {
+                    data.render_failures = data.render_failures.saturating_add(1);
+                    let delay = render_retry_delay(data.render_failures);
+                    data.render_retry_at = Some(Instant::now() + delay);
+                    diag!(
+                        "render failed ({} consecutive, retry in {}ms): {err}",
+                        data.render_failures,
+                        delay.as_millis()
+                    );
+                }
             }
         }
+        arm_render_retry_timer(&loop_handle, data);
+        arm_pacing_watchdog_timer(&loop_handle, data);
         // Bridge, every round — not just when its fd is readable.
         // The per-connection sources (see `sync_bridge_sources`,
         // below) make readability wake the loop, and `poll` flushes
@@ -4938,5 +5295,73 @@ mod tests {
         assert_eq!(skipped.take(1), Some(PathBuf::from("/dev/dri/card1")));
         assert_eq!(skipped.take(3), Some(PathBuf::from("/dev/dri/card3")));
         assert_eq!(skipped.take(1), None);
+    }
+
+    #[test]
+    fn frame_pacing_renders_when_no_flip_outstanding() {
+        assert_eq!(frame_pacing_decision(None, 60_000), FramePacing::Render);
+        assert_eq!(frame_pacing_decision(None, 0), FramePacing::Render);
+    }
+
+    #[test]
+    fn frame_pacing_skips_and_coalesces_while_flip_outstanding() {
+        // 60 Hz: a flip 1 ms old, and one just inside the watchdog
+        // budget (3 periods = 50 ms), both skip — the secondary
+        // never re-renders at pointer-motion rate.
+        assert_eq!(
+            frame_pacing_decision(Some(Duration::from_millis(1)), 60_000),
+            FramePacing::SkipCoalesce
+        );
+        assert_eq!(
+            frame_pacing_decision(Some(Duration::from_millis(49)), 60_000),
+            FramePacing::SkipCoalesce
+        );
+        // A 30 Hz TV gets its full three periods (100 ms): at
+        // 60 ms the flip is merely slow, not lost.
+        assert_eq!(
+            frame_pacing_decision(Some(Duration::from_millis(60)), 30_000),
+            FramePacing::SkipCoalesce
+        );
+    }
+
+    #[test]
+    fn frame_pacing_watchdog_renders_when_flip_never_lands() {
+        // At/past the budget the output renders anyway — a lost
+        // VBlank (boot-plugged TV) can never wedge it frozen.
+        assert_eq!(
+            frame_pacing_decision(Some(Duration::from_millis(50)), 60_000),
+            FramePacing::WatchdogRender
+        );
+        assert_eq!(
+            frame_pacing_decision(Some(Duration::from_millis(100)), 30_000),
+            FramePacing::WatchdogRender
+        );
+        assert_eq!(
+            frame_pacing_decision(Some(Duration::from_secs(5)), 60_000),
+            FramePacing::WatchdogRender
+        );
+    }
+
+    #[test]
+    fn frame_watchdog_timeout_is_three_periods_clamped() {
+        assert_eq!(frame_watchdog_timeout(60_000), Duration::from_millis(50));
+        assert_eq!(frame_watchdog_timeout(30_000), Duration::from_millis(100));
+        assert_eq!(frame_watchdog_timeout(24_000), Duration::from_millis(125));
+        // 240 Hz: three periods is 12.5 ms — the 50 ms floor wins.
+        assert_eq!(frame_watchdog_timeout(240_000), Duration::from_millis(50));
+        // A pathological 1 Hz mode: the 500 ms ceiling wins.
+        assert_eq!(frame_watchdog_timeout(1_000), Duration::from_millis(500));
+        // Unknown refresh assumes 60 Hz.
+        assert_eq!(frame_watchdog_timeout(0), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn render_retry_delay_backs_off_and_caps() {
+        assert_eq!(render_retry_delay(1), Duration::from_millis(100));
+        assert_eq!(render_retry_delay(2), Duration::from_millis(200));
+        assert_eq!(render_retry_delay(3), Duration::from_millis(400));
+        assert_eq!(render_retry_delay(5), Duration::from_millis(1_600));
+        assert_eq!(render_retry_delay(6), Duration::from_millis(2_000));
+        assert_eq!(render_retry_delay(100), Duration::from_millis(2_000));
     }
 }

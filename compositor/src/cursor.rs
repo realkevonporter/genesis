@@ -29,6 +29,7 @@ use std::{collections::HashMap, path::PathBuf};
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
     input::pointer::CursorIcon,
+    output::Output,
     utils::{Size, Transform},
 };
 
@@ -127,6 +128,117 @@ pub fn build_default_cursor_buffer() -> MemoryRenderBuffer {
         Transform::Normal,
         None,
     )
+}
+
+/// The reference density the nominal cursor size is authored at:
+/// 24 px at 96 DPI is a ~6.4 mm arrow. An output denser than
+/// this needs a proportionally larger cursor to keep the same
+/// physical size; a coarser one (an 86" 4K TV is ~51 DPI) keeps
+/// the nominal size — shrinking it to true physical size would
+/// make it a 13 px speck at viewing distance.
+pub const CURSOR_REFERENCE_DPI: f64 = 96.0;
+
+/// The effective cursor scale for one output: the factor the
+/// nominal cursor size is multiplied by to get its physical
+/// (framebuffer) size on that output, so the cursor keeps a
+/// consistent physical/relative size across displays instead of
+/// being authored once for the primary and wrong everywhere else.
+///
+/// The factor is the largest of:
+/// - the output scale itself (the pre-existing behaviour: a
+///   scale-2 output already doubles the cursor via Smithay's
+///   `physical_size(scale)` — never shrink below that);
+/// - the DPI factor `dpi / 96` from the connector's physical
+///   size, so a HiDPI panel running at scale 1 (the GF65's
+///   ~141 DPI internal display) gets a physically consistent
+///   cursor instead of a 4.3 mm one;
+/// - the resolution factor `short_side / 1080`, capped at 2, so
+///   a 4K TV in extend (3840x2160 at scale 1, where the nominal
+///   cursor is half its relative size on the 1080p primary)
+///   draws the cursor at the same fraction of the screen.
+///
+/// Clamped to [1, 3]: never smaller than nominal, never absurd
+/// on a misreporting EDID. A missing physical size (0 mm) is
+/// treated as exactly the reference DPI — the same fallback
+/// `create_output_with` advertises — so unknown displays keep
+/// the nominal cursor. Pure; unit-tested below.
+pub fn cursor_scale_for_output(
+    output_scale: f64,
+    mode_size: (i32, i32),
+    physical_mm: (i32, i32),
+) -> f64 {
+    let output_scale = if output_scale.is_finite() && output_scale > 0.0 {
+        output_scale
+    } else {
+        1.0
+    };
+    let dpi_factor = if physical_mm.0 > 0 && mode_size.0 > 0 {
+        let dpi = f64::from(mode_size.0) / (f64::from(physical_mm.0) / 25.4);
+        dpi / CURSOR_REFERENCE_DPI
+    } else {
+        1.0
+    };
+    let short_side = mode_size.0.min(mode_size.1).max(0);
+    let resolution_factor = (f64::from(short_side) / 1080.0).clamp(1.0, 2.0);
+    output_scale
+        .max(dpi_factor)
+        .max(resolution_factor)
+        .clamp(1.0, 3.0)
+}
+
+/// [`cursor_scale_for_output`] for a live wl output: mode size
+/// and physical size from the output itself. No mode (not yet
+/// claimed) keeps the output scale.
+pub fn effective_cursor_scale(output: &Output, output_scale: f64) -> f64 {
+    let mode_size = output
+        .current_mode()
+        .map(|mode| (mode.size.w, mode.size.h))
+        .unwrap_or((0, 0));
+    let physical = output.physical_properties().size;
+    cursor_scale_for_output(output_scale, mode_size, (physical.w, physical.h))
+}
+
+/// The logical size to hand Smithay for a cursor of `nominal`
+/// size on an output with the given scales: Smithay multiplies
+/// the logical size by `output_scale` for the framebuffer, so
+/// the logical size carries the remaining
+/// `effective / output_scale` ratio (always >= 1 — see
+/// [`cursor_scale_for_output`]). Rounded, minimum 1 px.
+pub fn cursor_logical_size(
+    nominal: (i32, i32),
+    effective_scale: f64,
+    output_scale: f64,
+) -> (i32, i32) {
+    let ratio = cursor_size_ratio(effective_scale, output_scale);
+    (
+        ((f64::from(nominal.0) * ratio).round() as i32).max(1),
+        ((f64::from(nominal.1) * ratio).round() as i32).max(1),
+    )
+}
+
+/// The hotspot scaled by the same ratio as the size, so the tip
+/// stays on the pointer when the cursor grows.
+pub fn cursor_scaled_hotspot(
+    hotspot: (i32, i32),
+    effective_scale: f64,
+    output_scale: f64,
+) -> (f64, f64) {
+    let ratio = cursor_size_ratio(effective_scale, output_scale);
+    (f64::from(hotspot.0) * ratio, f64::from(hotspot.1) * ratio)
+}
+
+fn cursor_size_ratio(effective_scale: f64, output_scale: f64) -> f64 {
+    let output_scale = if output_scale.is_finite() && output_scale > 0.0 {
+        output_scale
+    } else {
+        1.0
+    };
+    let effective_scale = if effective_scale.is_finite() && effective_scale > 0.0 {
+        effective_scale
+    } else {
+        output_scale
+    };
+    (effective_scale / output_scale).max(1.0)
 }
 
 /// One decoded XCursor image: the first frame at the nominal size.
@@ -679,5 +791,75 @@ mod tests {
         assert_eq!(theme.loaded_shapes(), 0);
         assert!(resolve_themed_cursor(&theme, None, Some(CursorIcon::Text)).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cursor_scale_keeps_nominal_on_reference_display() {
+        // 1920x1080 at exactly 96 DPI (508x286 mm), scale 1: the
+        // nominal cursor, unchanged.
+        assert_eq!(cursor_scale_for_output(1.0, (1920, 1080), (508, 286)), 1.0);
+        // Unknown physical size: reference-DPI fallback.
+        assert_eq!(cursor_scale_for_output(1.0, (1920, 1080), (0, 0)), 1.0);
+        assert_eq!(cursor_scale_for_output(1.0, (0, 0), (0, 0)), 1.0);
+    }
+
+    #[test]
+    fn cursor_scale_doubles_on_4k_tv_in_extend() {
+        // 86" 4K TV: 3840x2160, ~1905x1072 mm (~51 DPI), scale 1.
+        // The resolution factor doubles the cursor so it keeps
+        // its relative size vs the 1080p primary instead of
+        // shrinking to half.
+        assert_eq!(
+            cursor_scale_for_output(1.0, (3840, 2160), (1905, 1072)),
+            2.0
+        );
+        // The same TV already at scale 2: no double-counting.
+        assert_eq!(
+            cursor_scale_for_output(2.0, (3840, 2160), (1905, 1072)),
+            2.0
+        );
+    }
+
+    #[test]
+    fn cursor_scale_follows_dpi_on_hidpi_panel() {
+        // GF65-class internal panel: 1920x1080 on ~344 mm wide
+        // (~142 DPI) at scale 1 — the cursor grows to keep its
+        // physical size instead of shrinking to ~4.3 mm.
+        let scale = cursor_scale_for_output(1.0, (1920, 1080), (344, 194));
+        assert!((scale - 1.475).abs() < 0.01, "scale={scale}");
+        // A 27" 4K monitor at scale 2: the output scale already
+        // covers the DPI — the cursor stays exactly doubled.
+        assert_eq!(cursor_scale_for_output(2.0, (3840, 2160), (597, 336)), 2.0);
+    }
+
+    #[test]
+    fn cursor_scale_is_clamped_and_sanitized() {
+        // A misreporting EDID (tiny mm) cannot blow the cursor up
+        // past 3x; a bad scale is treated as 1.
+        assert_eq!(cursor_scale_for_output(1.0, (1920, 1080), (10, 6)), 3.0);
+        assert_eq!(cursor_scale_for_output(0.0, (1920, 1080), (508, 286)), 1.0);
+        assert_eq!(
+            cursor_scale_for_output(f64::NAN, (1920, 1080), (508, 286)),
+            1.0
+        );
+        // Portrait output: the short side drives the resolution
+        // factor, so a rotated 1080p panel is not "4K".
+        assert_eq!(cursor_scale_for_output(1.0, (1080, 1920), (286, 508)), 1.0);
+    }
+
+    #[test]
+    fn cursor_logical_size_and_hotspot_carry_the_ratio() {
+        // TV in extend: effective 2 at output scale 1 — the
+        // logical size doubles (Smithay then presents 48 physical
+        // px), and the hotspot doubles with it.
+        assert_eq!(cursor_logical_size((24, 24), 2.0, 1.0), (48, 48));
+        assert_eq!(cursor_scaled_hotspot((3, 1), 2.0, 1.0), (6.0, 2.0));
+        // Scale-2 output: effective == output scale, logical size
+        // is nominal (Smithay's physical_size doubles it).
+        assert_eq!(cursor_logical_size((24, 24), 2.0, 2.0), (24, 24));
+        assert_eq!(cursor_scaled_hotspot((3, 1), 2.0, 2.0), (3.0, 1.0));
+        // Never below nominal, never below 1 px.
+        assert_eq!(cursor_logical_size((24, 24), 1.0, 2.0), (24, 24));
+        assert_eq!(cursor_logical_size((0, 0), 2.0, 1.0), (1, 1));
     }
 }
