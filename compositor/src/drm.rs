@@ -2230,7 +2230,7 @@ fn collect_drm_scene<R, E>(
     state: &GenesisState,
     renderer: &mut R,
     output: &smithay::output::Output,
-) -> Result<Vec<E>, Box<dyn std::error::Error>>
+) -> Result<(Vec<E>, usize), Box<dyn std::error::Error>>
 where
     R: Renderer + ImportAll + ImportMem + ImportMemWl + ImportDmaWl,
     R::TextureId: Clone + Texture + Send + 'static,
@@ -2360,7 +2360,8 @@ where
     } else {
         None
     };
-    Ok(assemble_drm_scene(cursor, popups, space))
+    let protected_prefix = usize::from(cursor.is_some()) + popups.len();
+    Ok((assemble_drm_scene(cursor, popups, space), protected_prefix))
 }
 
 /// The Pixman path's scene: the generic enum, with roundable
@@ -2376,7 +2377,7 @@ fn collect_drm_elements(
     output: &smithay::output::Output,
     magnify: bool,
 ) -> Result<Vec<DrmRenderElements<PixmanRenderer>>, Box<dyn std::error::Error>> {
-    let mut elements = collect_drm_scene(state, renderer, output)?;
+    let (mut elements, protected_prefix) = collect_drm_scene(state, renderer, output)?;
     // P1-B: the blurred lock-screen backdrop (see `blur.rs`) — the
     // pre-lock scene, blurred, drawn fullscreen below the lock
     // surfaces (last in the space list is bottommost). The rounding
@@ -2397,17 +2398,20 @@ fn collect_drm_elements(
             elements.push(DrmRenderElements::Memory(backdrop));
         }
     }
-    // Generic backdrop-blur regions (bridge `backdrop-blur`).
+    // Generic backdrop-blur regions (bridge `backdrop-blur`):
+    // below cursor/popups/Top/Overlay, above the rest.
     {
         let scale = state.output_scale_for(output);
-        for blur in crate::blur::region_blur_elements::<
+        let blur: Vec<DrmRenderElements<PixmanRenderer>> = crate::blur::region_blur_elements::<
             PixmanRenderer,
             pixman::Image<'static, 'static>,
             DrmRenderElements<PixmanRenderer>,
         >(state, renderer, output, scale)
-        {
-            elements.insert(0, DrmRenderElements::Memory(blur));
-        }
+        .into_iter()
+        .map(DrmRenderElements::Memory)
+        .collect();
+        elements =
+            crate::render::insert_backdrop_blur_elements(elements, blur, output, protected_prefix);
     }
     // C18: Pixman rounding — swap roundable Wrapped roots for
     // rounded memory elements (fail-soft to square per window).
@@ -2491,7 +2495,7 @@ fn collect_drm_elements_gles(
     output: &smithay::output::Output,
     magnify: bool,
 ) -> Result<Vec<DrmGlesRenderElements>, Box<dyn std::error::Error>> {
-    let mut elements = collect_drm_scene(state, renderer, output)?;
+    let (mut elements, protected_prefix) = collect_drm_scene(state, renderer, output)?;
     // P1-B: the blurred lock-screen backdrop (see `blur.rs`) — the
     // pre-lock scene, blurred, drawn fullscreen below the lock
     // surfaces (last in the space list is bottommost). The rounding
@@ -2512,16 +2516,20 @@ fn collect_drm_elements_gles(
             elements.push(DrmGlesRenderElements::Memory(backdrop));
         }
     }
-    // Generic backdrop-blur regions (bridge `backdrop-blur`).
+    // Generic backdrop-blur regions (bridge `backdrop-blur`):
+    // below cursor/popups/Top/Overlay, above the rest; menu and
+    // overlays insert above it below.
     {
         let scale = state.output_scale_for(output);
-        for blur in
+        let blur: Vec<DrmGlesRenderElements> =
             crate::blur::region_blur_elements::<GlesRenderer, GlesTexture, DrmGlesRenderElements>(
                 state, renderer, output, scale,
             )
-        {
-            elements.insert(0, DrmGlesRenderElements::Memory(blur));
-        }
+            .into_iter()
+            .map(DrmGlesRenderElements::Memory)
+            .collect();
+        elements =
+            crate::render::insert_backdrop_blur_elements(elements, blur, output, protected_prefix);
     }
     if let Some(program) = rounded_program {
         let roundable = roundable_windows(state);
