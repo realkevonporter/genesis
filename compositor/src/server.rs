@@ -1015,14 +1015,7 @@ impl GenesisState {
     /// pointer may have been standing on the gone output).
     pub fn clamp_pointer_to_union(&mut self) {
         let union = self.union_rect();
-        self.pointer_location = Point::from((
-            self.pointer_location
-                .x
-                .clamp(union.loc.x as f64, (union.loc.x + union.size.w) as f64),
-            self.pointer_location
-                .y
-                .clamp(union.loc.y as f64, (union.loc.y + union.size.h) as f64),
-        ));
+        self.pointer_location = crate::display::clamp_point_to_rect(self.pointer_location, union);
     }
 
     /// Migrate every window that lived on a removed output

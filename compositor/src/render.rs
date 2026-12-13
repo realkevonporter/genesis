@@ -36,7 +36,7 @@ use crate::{
     accessibility::{MagnifierMode, MAGNIFIER_BORDER_RGB, MAGNIFIER_BORDER_THICKNESS},
     animation::AnimatedTransform,
     color::pipeline::ColorElement,
-    cursor::{resolve_themed_cursor, CURSOR_SIZE},
+    cursor::{cursor_logical_size, cursor_scaled_hotspot, resolve_themed_cursor, CURSOR_SIZE},
     frame::{FrameElement, ShadowElement},
     menu::MenuElement,
     pixman_round::PixmanRoundedElement,
@@ -1686,12 +1686,20 @@ where
         return None;
     }
     let (surface, hotspot) = state.cursor_surface.clone()?;
-    let location =
-        Point::<f64, Logical>::from((pointer.x - hotspot.x as f64, pointer.y - hotspot.y as f64));
+    // The location is physical pixels: the logical pointer minus
+    // the hotspot, scaled by the output scale — the same rule the
+    // default cursor follows (C2). Unscaled, a client cursor sat
+    // at half its correct position on a scale-2 output (and at
+    // the wrong spot on any output whose scale differed from the
+    // one the client assumed when crossing displays).
+    let location = Point::<i32, Physical>::from((
+        ((pointer.x - hotspot.x as f64) * scale).round() as i32,
+        ((pointer.y - hotspot.y as f64) * scale).round() as i32,
+    ));
     let mut elements = render_elements_from_surface_tree(
         renderer,
         &surface,
-        Point::<i32, Physical>::from((location.x as i32, location.y as i32)),
+        location,
         scale,
         1.0,
         smithay::backend::renderer::element::Kind::Cursor,
@@ -1733,12 +1741,24 @@ where
 /// The `scale` is the output scale: the location is computed in
 /// physical pixels from the logical pointer location (C2 — the
 /// unscaled location placed the cursor at half its correct position
-/// at scale 2). The size stays logical — Smithay scales it in
-/// `physical_size()`.
+/// at scale 2).
+///
+/// `effective_cursor_scale` is the per-output DPI/resolution
+/// cursor factor (`cursor::effective_cursor_scale`): the size
+/// handed to Smithay is the nominal size scaled by
+/// `effective / scale`, so after Smithay's own
+/// `physical_size(scale)` the cursor lands at
+/// `nominal * effective` physical pixels on THIS output — a 4K
+/// TV in extend gets a double-size cursor (same relative size as
+/// the 1080p primary), a HiDPI panel at scale 1 gets a
+/// physically consistent one, and a scale-2 output is unchanged.
+/// The hotspot scales by the same ratio so the tip stays on the
+/// pointer.
 pub fn default_cursor_element<R: Renderer + ImportAll + ImportMem>(
     state: &GenesisState,
     renderer: &mut R,
     scale: f64,
+    effective_cursor_scale: f64,
     client_cursor_rendered: bool,
     pointer: Point<f64, Logical>,
 ) -> Option<MemoryRenderBufferRenderElement<R>>
@@ -1770,10 +1790,12 @@ where
         Some(themed) => (&themed.buffer, themed.hotspot, themed.size),
         None => (&state.default_cursor, (0, 0), (CURSOR_SIZE, CURSOR_SIZE)),
     };
+    let hotspot = cursor_scaled_hotspot(hotspot, effective_cursor_scale, scale);
     let location = Point::<f64, Physical>::from((
-        (pointer.x - hotspot.0 as f64) * scale,
-        (pointer.y - hotspot.1 as f64) * scale,
+        (pointer.x - hotspot.0) * scale,
+        (pointer.y - hotspot.1) * scale,
     ));
+    let size = cursor_logical_size(size, effective_cursor_scale, scale);
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,
         location,

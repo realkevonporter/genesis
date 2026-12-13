@@ -485,6 +485,34 @@ pub fn migrate_location(
     ))
 }
 
+/// Clamp a logical point inside a rect (the pointer union clamp).
+/// Panic-proof (drag-to-TV hardening): a degenerate rect (zero
+/// size — an output removed mid-drag) clamps to its
+/// origin edge instead of panicking in `f64::clamp` (min > max),
+/// and a non-finite coordinate (a bad absolute-device report, a
+/// zero scale upstream) lands on the origin edge instead of
+/// poisoning the pointer location with NaN forever.
+pub fn clamp_point_to_rect(
+    point: Point<f64, Logical>,
+    rect: Rectangle<i32, Logical>,
+) -> Point<f64, Logical> {
+    let min_x = rect.loc.x as f64;
+    let max_x = (rect.loc.x + rect.size.w.max(0)) as f64;
+    let min_y = rect.loc.y as f64;
+    let max_y = (rect.loc.y + rect.size.h.max(0)) as f64;
+    let clamp_axis = |value: f64, min: f64, max: f64| {
+        if value.is_finite() {
+            value.clamp(min, max)
+        } else {
+            min
+        }
+    };
+    Point::from((
+        clamp_axis(point.x, min_x, max_x),
+        clamp_axis(point.y, min_y, max_y),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,5 +993,38 @@ mod tests {
         // Unknown primary.
         let pos = positions(&[("SEVYN-1", (0, 0), (1920, 1080))]);
         assert_eq!(arrangement_for_positions(&pos, "SEVYN-9"), None);
+    }
+
+    #[test]
+    fn clamp_point_crosses_onto_the_secondary() {
+        // Extend union: primary + 4K TV. A point on the TV is
+        // inside; a point past it clamps to the TV's far edge.
+        let union = rect(0, 0, 1920 + 3840, 2160);
+        assert_eq!(
+            clamp_point_to_rect(Point::from((3000.0, 500.0)), union),
+            Point::from((3000.0, 500.0))
+        );
+        assert_eq!(
+            clamp_point_to_rect(Point::from((9000.0, 500.0)), union),
+            Point::from(((1920 + 3840) as f64, 500.0))
+        );
+    }
+
+    #[test]
+    fn clamp_point_survives_degenerate_rect_and_nan() {
+        // Output removed mid-drag: zero-size union clamps to its
+        // origin, never panics.
+        assert_eq!(
+            clamp_point_to_rect(Point::from((3000.0, 500.0)), rect(0, 0, 0, 0)),
+            Point::from((0.0, 0.0))
+        );
+        // A NaN/inf coordinate lands on the origin edge.
+        assert_eq!(
+            clamp_point_to_rect(
+                Point::from((f64::NAN, f64::INFINITY)),
+                rect(0, 0, 1920, 1080)
+            ),
+            Point::from((0.0, 0.0))
+        );
     }
 }
