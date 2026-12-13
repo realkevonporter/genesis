@@ -545,6 +545,7 @@ impl GenesisState {
         // (a no-op when none is active): the switcher is modal, and
         // the client must not keep a touch point it will never see
         // released.
+        self.touch_frame_pending = false;
         let touch = self.touch.clone();
         touch.cancel(self);
         let items = switcher_items(self, mode);

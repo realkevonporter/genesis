@@ -325,6 +325,12 @@ struct BridgeRequest {
     /// Clear the explicit DPMS policy, for `dpms-set` only
     /// (`true` = back to idle-driven).
     auto: Option<bool>,
+    /// The key-repeat rate (repeats/sec, 0 disables), for
+    /// `key-repeat-set` only; omitted keeps the current value.
+    repeat_rate: Option<i32>,
+    /// The key-repeat delay in ms, for `key-repeat-set` only;
+    /// omitted keeps the current value.
+    repeat_delay_ms: Option<i32>,
 }
 
 /// One output in a `display-status` reply.
@@ -1871,7 +1877,35 @@ fn handle_bridge_request(
         }
         // C18: the keyboard layout query — the current selection
         // (see `xkb.rs`).
-        "xkb-state" => Some(BridgeResponse::xkb_ok("xkb-state", state.xkb_layout.json())),
+        "xkb-state" => Some(BridgeResponse::xkb_ok(
+            "xkb-state",
+            state.xkb_layout.json_with_repeat(state.key_repeat),
+        )),
+        // Key-repeat query / set (`{"v":1,"op":"key-repeat-set",
+        // "repeat_rate":30,"repeat_delay_ms":200}` — either field
+        // optional, omitted keeps its current value; rate 0
+        // disables repeat). Out-of-range values are refused and
+        // the current configuration stays.
+        "key-repeat-state" => Some(BridgeResponse::xkb_ok(
+            "key-repeat-state",
+            state.xkb_layout.json_with_repeat(state.key_repeat),
+        )),
+        "key-repeat-set" => {
+            if request.repeat_rate.is_none() && request.repeat_delay_ms.is_none() {
+                return Some(BridgeResponse::err("key-repeat-set", "malformed request"));
+            }
+            let next = crate::xkb::KeyRepeat {
+                rate: request.repeat_rate.unwrap_or(state.key_repeat.rate),
+                delay_ms: request.repeat_delay_ms.unwrap_or(state.key_repeat.delay_ms),
+            };
+            match state.set_key_repeat(next) {
+                Ok(()) => Some(BridgeResponse::xkb_ok(
+                    "key-repeat-set",
+                    state.xkb_layout.json_with_repeat(state.key_repeat),
+                )),
+                Err(error) => Some(BridgeResponse::err("key-repeat-set", &error)),
+            }
+        }
         // C18: switch the keyboard layout at runtime
         // (`{"v":1,"op":"xkb-layout","layout":"de"}` — `variant` /
         // `model` / `options` optional, omitted fields keep their
@@ -1904,7 +1938,7 @@ fn handle_bridge_request(
             match state.set_xkb_layout(next) {
                 Ok(()) => Some(BridgeResponse::xkb_ok(
                     "xkb-layout",
-                    state.xkb_layout.json(),
+                    state.xkb_layout.json_with_repeat(state.key_repeat),
                 )),
                 Err(error) => Some(BridgeResponse::err("xkb-layout", &error)),
             }

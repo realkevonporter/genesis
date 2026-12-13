@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Text clipboard — the `wl_data_device` selection (copy/paste).
+//! Text clipboard — the `wl_data_device` selection (copy/paste),
+//! primary selection (select / middle-click paste), and data
+//! control (clipboard-manager access without focus).
 //!
 //! The compositor advertises `wl_data_device_manager` (Smithay's
 //! `selection` module) so one client can set the selection and
@@ -24,11 +26,19 @@
 //!   of its own (Phase C11).
 
 use smithay::{
-    delegate_data_device,
+    delegate_data_control, delegate_data_device, delegate_ext_data_control,
+    delegate_primary_selection,
     input::Seat,
     reexports::wayland_server::{protocol::wl_surface::WlSurface, Client, Resource},
     wayland::selection::{
         data_device::{set_data_device_focus, DataDeviceHandler, DataDeviceState},
+        ext_data_control::{
+            DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
+        },
+        primary_selection::{set_primary_focus, PrimarySelectionHandler, PrimarySelectionState},
+        wlr_data_control::{
+            DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
+        },
         SelectionHandler, SelectionSource, SelectionTarget,
     },
 };
@@ -47,15 +57,16 @@ impl SelectionHandler for GenesisState {
         source: Option<SelectionSource>,
         _seat: Seat<Self>,
     ) {
-        if ty != SelectionTarget::Clipboard {
-            return;
-        }
+        let label = match ty {
+            SelectionTarget::Clipboard => "CLIPBOARD SELECTION",
+            SelectionTarget::Primary => "PRIMARY SELECTION",
+        };
         match source {
-            None => marker!("CLIPBOARD SELECTION cleared"),
+            None => marker!("{label} cleared"),
             Some(source) => {
                 let mimes = source.mime_types();
                 marker!(
-                    "CLIPBOARD SELECTION mime={}",
+                    "{label} mime={}",
                     if mimes.is_empty() {
                         "(none)".to_string()
                     } else {
@@ -75,6 +86,43 @@ impl DataDeviceHandler for GenesisState {
 
 delegate_data_device!(GenesisState);
 
+/// Primary selection (`zwp_primary_selection_device_manager_v1`):
+/// select-to-copy / middle-click paste, the X11 tradition every
+/// mature desktop keeps. Same focus rule as the clipboard —
+/// only the keyboard-focused client may set it, and the offer
+/// follows keyboard focus (`note_keyboard_focus`).
+impl PrimarySelectionHandler for GenesisState {
+    fn primary_selection_state(&self) -> &PrimarySelectionState {
+        &self.primary_selection_state
+    }
+}
+
+delegate_primary_selection!(GenesisState);
+
+/// Data control (`zwlr_data_control_manager_v1` +
+/// `ext_data_control_manager_v1`): clipboard-manager access —
+/// read/set the selection (and primary selection) without
+/// holding keyboard focus. This is how clipboard history /
+/// sync tools work on every mature desktop. Clients here are
+/// same-uid platform processes (the session-lock / IME filter
+/// precedent), so the globals are open; contents still never
+/// pass through or get logged by the compositor.
+impl WlrDataControlHandler for GenesisState {
+    fn data_control_state(&self) -> &WlrDataControlState {
+        &self.wlr_data_control_state
+    }
+}
+
+delegate_data_control!(GenesisState);
+
+impl ExtDataControlHandler for GenesisState {
+    fn data_control_state(&self) -> &ExtDataControlState {
+        &self.ext_data_control_state
+    }
+}
+
+delegate_ext_data_control!(GenesisState);
+
 /// Route the clipboard (data-device) focus to the client owning the
 /// newly keyboard-focused surface, or clear it when keyboard focus
 /// is gone. Called from `SeatHandler::focus_changed`: the current
@@ -86,5 +134,6 @@ pub fn note_keyboard_focus(
     focused: Option<&WlSurface>,
 ) {
     let client: Option<Client> = focused.and_then(|surface| surface.client());
-    set_data_device_focus(&state.dh, seat, client);
+    set_data_device_focus(&state.dh, seat, client.clone());
+    set_primary_focus(&state.dh, seat, client);
 }
