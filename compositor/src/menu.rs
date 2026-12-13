@@ -136,13 +136,13 @@ pub const MENU_SUBMENU_HOVER_MS: u64 = 300;
 /// with this id is rejected as malformed (see `Menu::validate`).
 pub const INLINE_MENU_ID: &str = "inline";
 
-// --- Colors (M2, the dark menu) -------------------------------------------
+// --- Colors (M2 dark variant; light variant + accent, gap fill 3) --------
 //
-// Genesis has NO light/dark mode concept and NO accent channel (the
-// frame is dark-only), so M2 renders the dark variant; the light
-// variant and the dynamic accent are M4/M5 follow-ups (the design
-// §5.3). Every value cites the manifest §7 token it mirrors
-// (`tokens.js` accent default is violet).
+// The Shell owns appearance policy (light/dark + the user's accent)
+// and sends it over the bridge (`menu-appearance`); Genesis owns the
+// palettes. The default is the M2 dark variant with the violet
+// accent, byte-identical to before. Every value cites the manifest
+// §7 token it mirrors (`tokens.js` accent default is violet).
 
 /// Menu surface (manifest §7: dark surface).
 pub const MENU_SURFACE: [u8; 3] = [0x1F, 0x29, 0x37];
@@ -159,13 +159,136 @@ pub const MENU_SEPARATOR: [u8; 3] = [0x4B, 0x55, 0x63];
 pub const MENU_ACCENT_FILL: [u8; 3] = [0x8B, 0x8B, 0xFF];
 /// Label on the hover fill (manifest §7: label on fill, dark).
 pub const MENU_ACCENT_ON_FILL: [u8; 3] = [0x14, 0x14, 0x1A];
-/// Checkmark (accent dark fill, readable on the dark surface).
-pub const MENU_CHECKMARK: [u8; 3] = [0x8B, 0x8B, 0xFF];
 /// Edge ring (borderHairline `#FFFFFF14`, the same value as the
 /// frame's `RING_RGB` / `RING_ALPHA` in `frame.rs`).
 pub const MENU_RING: [u8; 3] = [0xFF, 0xFF, 0xFF];
 /// Edge ring alpha (0x14 = 20/255, as the frame's `RING_ALPHA`).
 pub const MENU_RING_ALPHA: f32 = 0x14 as f32 / 255.0;
+/// Light menu surface (manifest §7: light surface `#FFFFFF`, the
+/// design §5.3 value).
+pub const MENU_LIGHT_SURFACE: [u8; 3] = [0xFF, 0xFF, 0xFF];
+/// Light menu label (manifest §7: light textPrimary).
+pub const MENU_LIGHT_TEXT_PRIMARY: [u8; 3] = [0x11, 0x18, 0x27];
+/// Light shortcut / disabled text (manifest §7: light textMuted).
+pub const MENU_LIGHT_TEXT_MUTED: [u8; 3] = [0x6B, 0x72, 0x80];
+/// Light separator rule (manifest §7: light border).
+pub const MENU_LIGHT_SEPARATOR: [u8; 3] = [0xE5, 0xE7, 0xEB];
+/// Light edge ring: black at the same hairline alpha as the dark
+/// ring (a white ring on a white surface would be invisible).
+pub const MENU_LIGHT_RING: [u8; 3] = [0x00, 0x00, 0x00];
+
+/// The menu appearance the Shell last sent (bridge
+/// `menu-appearance`): light or dark, plus the user's accent as an
+/// RGB triple. Session-wide, not per-menu — appearance is a user
+/// setting, every menu follows it. The default (dark, violet) is
+/// the M2 rendering, so a Shell that never sends the op sees no
+/// change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuAppearance {
+    pub light: bool,
+    pub accent: [u8; 3],
+}
+
+impl Default for MenuAppearance {
+    fn default() -> Self {
+        Self {
+            light: false,
+            accent: MENU_ACCENT_FILL,
+        }
+    }
+}
+
+impl MenuAppearance {
+    /// Parse an accent from the bridge wire form `"#RRGGBB"`.
+    /// Anything else is `None` — the op is refused as malformed
+    /// rather than guessing a color.
+    pub fn parse_accent(text: &str) -> Option<[u8; 3]> {
+        let hex = text.strip_prefix('#')?;
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+        Some([channel(0)?, channel(2)?, channel(4)?])
+    }
+
+    /// The resolved palette for one raster. High contrast (C14)
+    /// wins over both variants — it is an accessibility override,
+    /// not a theme. The accent is the hover fill and the
+    /// checkmark; the on-fill label flips by the accent's
+    /// luminance so a dark accent (violet `#5B5BD6`) gets a white
+    /// label and a light one (the default `#8B8BFF`) keeps the
+    /// dark label.
+    fn palette(&self, high_contrast: bool) -> MenuPalette {
+        use crate::accessibility::AccessibilityState;
+        if high_contrast {
+            return MenuPalette {
+                surface: AccessibilityState::hc_menu_bg(),
+                text_primary: MENU_TEXT_PRIMARY,
+                muted: AccessibilityState::hc_menu_muted_text(),
+                separator: AccessibilityState::hc_menu_separator(),
+                accent_fill: AccessibilityState::hc_accent(),
+                accent_on_fill: AccessibilityState::hc_accent_text(),
+                checkmark: AccessibilityState::hc_accent(),
+                ring: MENU_RING,
+                ring_alpha: 1.0,
+            };
+        }
+        let luminance = 0.299 * self.accent[0] as f32
+            + 0.587 * self.accent[1] as f32
+            + 0.114 * self.accent[2] as f32;
+        let accent_on_fill = if luminance > 120.0 {
+            MENU_ACCENT_ON_FILL
+        } else {
+            [0xFF, 0xFF, 0xFF]
+        };
+        if self.light {
+            MenuPalette {
+                surface: MENU_LIGHT_SURFACE,
+                text_primary: MENU_LIGHT_TEXT_PRIMARY,
+                muted: MENU_LIGHT_TEXT_MUTED,
+                separator: MENU_LIGHT_SEPARATOR,
+                accent_fill: self.accent,
+                accent_on_fill,
+                checkmark: self.accent,
+                ring: MENU_LIGHT_RING,
+                ring_alpha: MENU_RING_ALPHA,
+            }
+        } else {
+            MenuPalette {
+                surface: MENU_SURFACE,
+                text_primary: MENU_TEXT_PRIMARY,
+                muted: MENU_TEXT_MUTED,
+                separator: MENU_SEPARATOR,
+                accent_fill: self.accent,
+                accent_on_fill,
+                checkmark: self.accent,
+                ring: MENU_RING,
+                ring_alpha: MENU_RING_ALPHA,
+            }
+        }
+    }
+}
+
+/// One resolved menu palette (see [`MenuAppearance::palette`]).
+struct MenuPalette {
+    surface: [u8; 3],
+    text_primary: [u8; 3],
+    muted: [u8; 3],
+    separator: [u8; 3],
+    accent_fill: [u8; 3],
+    accent_on_fill: [u8; 3],
+    checkmark: [u8; 3],
+    ring: [u8; 3],
+    ring_alpha: f32,
+}
+
+/// The registered menu id a right-click opens (gap fill 3): an app
+/// or the Shell registers its context menu under this id with
+/// `menu-set`, and Genesis opens it at the pointer on a frame /
+/// desktop right-click. No registered context menu means Genesis
+/// emits `context-menu-requested` instead and the owner answers
+/// with an inline `menu-open`.
+pub const CONTEXT_MENU_ID: &str = "context";
 
 // --- The wire model (design §2) -----------------------------------------
 //
@@ -185,8 +308,10 @@ pub struct MenuItem {
     /// Glyph in the 20px icon slot, left of the label.
     #[serde(default)]
     pub icon: Option<String>,
-    /// Right-aligned, 13 muted (e.g. `"⌘S"`). Display only — Genesis
-    /// never dispatches shortcuts (design §6.2).
+    /// Right-aligned, 13 muted (e.g. `"⌘S"`). Genesis dispatches
+    /// it: pressing the chord while the owning app is focused
+    /// queues the same `menu-picked` a click would (gap fill 3,
+    /// see `shortcuts.rs`).
     #[serde(default)]
     pub shortcut: Option<String>,
     /// Checkmark in the 20px slot, accent text color.
@@ -344,6 +469,25 @@ pub fn menu_dismissed_event(session: &SessionId, menu_id: &str) -> String {
     .to_string()
 }
 
+/// The user right-clicked where Genesis owns the trigger (a window
+/// frame, or bare desktop) and the owner has no registered
+/// `"context"` menu to open (gap fill 3). Sent to every connected
+/// bridge client; `session` / `app_id` name the window (empty on
+/// bare desktop), `x` / `y` are the global pointer position. The
+/// owner answers with an inline `menu-open` at that anchor, or
+/// ignores it.
+pub fn context_menu_requested_event(session: &str, app_id: &str, x: i32, y: i32) -> String {
+    serde_json::json!({
+        "v": 1,
+        "event": "context-menu-requested",
+        "session": session,
+        "app_id": app_id,
+        "x": x,
+        "y": y,
+    })
+    .to_string()
+}
+
 /// The keyboard-focused surface changed. `app_id` is the focused
 /// window's `xdg_toplevel` app id; `title` its title. Sent to every
 /// connected bridge client (the shell needs it; an app can ignore
@@ -409,6 +553,66 @@ impl GenesisState {
             .entry(session.clone())
             .or_default()
             .insert(menu.id.clone(), menu);
+    }
+
+    /// Apply a Shell-sent appearance (bridge `menu-appearance`).
+    /// A change drops every cached raster — the open menu (if any)
+    /// re-renders in the new variant on the next frame, the
+    /// instant-apply rule the layout manifest locks for appearance.
+    pub fn set_menu_appearance(&mut self, appearance: MenuAppearance) {
+        if self.menu_appearance == appearance {
+            return;
+        }
+        self.menu_appearance = appearance;
+        self.menu_buffers.clear();
+        self.needs_redraw = true;
+        marker!(
+            "MENU APPEARANCE mode={} accent=#{:02X}{:02X}{:02X}",
+            if appearance.light { "light" } else { "dark" },
+            appearance.accent[0],
+            appearance.accent[1],
+            appearance.accent[2]
+        );
+    }
+
+    /// Open the session's registered context menu at a GLOBAL
+    /// anchor (gap fill 3, the right-click trigger in `input.rs`).
+    /// Unlike `open_menu_by_id` the anchor is not translated: the
+    /// compositor read it off its own pointer. Returns false when
+    /// the session registered no `"context"` menu — the caller
+    /// emits `context-menu-requested` instead.
+    pub fn open_context_menu(&mut self, session: &SessionId, x: i32, y: i32) -> bool {
+        if !self
+            .menus
+            .get(session)
+            .is_some_and(|menus| menus.contains_key(CONTEXT_MENU_ID))
+        {
+            return false;
+        }
+        self.switcher_cancel();
+        self.overview_close();
+        self.open_menu = Some(OpenMenu {
+            menu_id: CONTEXT_MENU_ID.to_string(),
+            session: session.clone(),
+            x,
+            y,
+            inline_items: None,
+            hover: None,
+            pressed: None,
+            submenu: None,
+            scroll_offset: 0,
+            submenu_hover: None,
+        });
+        self.needs_redraw = true;
+        marker!("CONTEXT MENU OPEN session={session} x={x} y={y}");
+        true
+    }
+
+    /// Queue a `context-menu-requested` event (gap fill 3).
+    pub fn queue_context_menu_requested(&mut self, session: &str, app_id: &str, x: i32, y: i32) {
+        marker!("CONTEXT MENU REQUESTED session={session} x={x} y={y}");
+        self.pending_bridge_events
+            .push(context_menu_requested_event(session, app_id, x, y));
     }
 
     /// Remove all menus registered by a session (bridge `menu-clear`,
@@ -1642,6 +1846,9 @@ pub struct MenuKey {
     /// text, the separator, and the accent — a toggle must
     /// re-raster even when everything else matches.
     pub high_contrast: bool,
+    /// Gap fill 3: the light/dark variant + accent — an appearance
+    /// change must re-raster even when everything else matches.
+    pub appearance: MenuAppearance,
 }
 
 /// One cached rasterized menu, keyed by [`MenuKey`], stored in
@@ -1830,6 +2037,7 @@ struct MenuRenderOptions {
     pressed: Option<usize>,
     scroll_offset: i32,
     high_contrast: bool,
+    appearance: MenuAppearance,
 }
 
 /// `hover` is the highlighted row (M3); `pressed` renders the same
@@ -1846,6 +2054,7 @@ fn rasterize_menu(
         pressed,
         scroll_offset,
         high_contrast,
+        appearance,
     } = *opts;
     let s = scale as f32;
     let buf_w = size.w * scale;
@@ -1855,44 +2064,17 @@ fn rasterize_menu(
         return pixels;
     }
 
-    // Phase C14: high contrast resolves the palette once, here —
-    // surface black, muted text white, separator white, accent
-    // yellow on black (the default #8B8BFF on black fails contrast).
-    // The primary label is already near-white and stays.
-    use crate::accessibility::AccessibilityState;
-    let surface = if high_contrast {
-        AccessibilityState::hc_menu_bg()
-    } else {
-        MENU_SURFACE
-    };
-    let muted = if high_contrast {
-        AccessibilityState::hc_menu_muted_text()
-    } else {
-        MENU_TEXT_MUTED
-    };
-    let separator = if high_contrast {
-        AccessibilityState::hc_menu_separator()
-    } else {
-        MENU_SEPARATOR
-    };
-    let accent_fill = if high_contrast {
-        AccessibilityState::hc_accent()
-    } else {
-        MENU_ACCENT_FILL
-    };
-    let accent_on_fill = if high_contrast {
-        AccessibilityState::hc_accent_text()
-    } else {
-        MENU_ACCENT_ON_FILL
-    };
-    let checkmark = if high_contrast {
-        AccessibilityState::hc_accent()
-    } else {
-        MENU_CHECKMARK
-    };
-    // The edge ring is white at 20/255 over the surface by default;
-    // high contrast wants a full white hairline on the black fill.
-    let ring_alpha = if high_contrast { 1.0 } else { MENU_RING_ALPHA };
+    // The palette resolves once, here: high contrast (C14) over
+    // the Shell's light/dark + accent appearance (gap fill 3).
+    let palette = appearance.palette(high_contrast);
+    let surface = palette.surface;
+    let text_primary = palette.text_primary;
+    let muted = palette.muted;
+    let separator = palette.separator;
+    let accent_fill = palette.accent_fill;
+    let accent_on_fill = palette.accent_on_fill;
+    let checkmark = palette.checkmark;
+    let ring_alpha = palette.ring_alpha;
 
     // --- The surface + edge ring ---
     // Fast path (as the frame's rasterizer): the fill is flat
@@ -1929,9 +2111,9 @@ fn rasterize_menu(
                     let mut rgb = surface;
                     if ring > 0.0 {
                         rgb = [
-                            crate::text::blend_channel(MENU_RING[0], ring, rgb[0]),
-                            crate::text::blend_channel(MENU_RING[1], ring, rgb[1]),
-                            crate::text::blend_channel(MENU_RING[2], ring, rgb[2]),
+                            crate::text::blend_channel(palette.ring[0], ring, rgb[0]),
+                            crate::text::blend_channel(palette.ring[1], ring, rgb[1]),
+                            crate::text::blend_channel(palette.ring[2], ring, rgb[2]),
                         ];
                     }
                     (rgb, (cov * 255.0).round() as u8)
@@ -1996,7 +2178,7 @@ fn rasterize_menu(
         } else if item.disabled {
             muted
         } else {
-            MENU_TEXT_PRIMARY
+            text_primary
         };
         let label_baseline =
             row_y as f32 + text.baseline_offset(MENU_LABEL_PX, MENU_ROW_HEIGHT as f32);
@@ -2147,6 +2329,7 @@ fn menu_element(
         pressed,
         scroll_offset,
         high_contrast: state.accessibility.high_contrast,
+        appearance: state.menu_appearance,
     };
     let buffer = match state.menu_buffers.get(cache_key) {
         Some(cached) if cached.key == key => cached.buffer.clone(),
@@ -2161,6 +2344,7 @@ fn menu_element(
                     pressed,
                     scroll_offset,
                     high_contrast: state.accessibility.high_contrast,
+                    appearance: state.menu_appearance,
                 },
             );
             let buffer = MemoryRenderBuffer::from_slice(
@@ -2472,6 +2656,7 @@ mod tests {
                 pressed: None,
                 scroll_offset,
                 high_contrast: false,
+                appearance: MenuAppearance::default(),
             },
         );
         (pixels, width, height)
@@ -2645,6 +2830,7 @@ mod tests {
                 pressed: None,
                 scroll_offset: 0,
                 high_contrast: true,
+                appearance: MenuAppearance::default(),
             },
         );
         assert_eq!(pixel(&pixels, 220, 100, 46), [0, 0, 0, 255]);
@@ -2692,6 +2878,7 @@ mod tests {
             pressed: None,
             scroll_offset: 0,
             high_contrast: false,
+            appearance: MenuAppearance::default(),
         };
         assert_eq!(key, key.clone());
         let mut hovered = key.clone();
@@ -2706,6 +2893,69 @@ mod tests {
         let mut hc = key.clone();
         hc.high_contrast = true;
         assert_ne!(key, hc);
+        let mut light = key.clone();
+        light.appearance.light = true;
+        assert_ne!(key, light);
+    }
+
+    #[test]
+    fn light_menu_is_white_with_accent_hover() {
+        // Gap fill 3: the light variant renders the white surface
+        // and the Shell-sent accent as the hover fill.
+        let text = MenuText::load();
+        let pixels = rasterize_menu(
+            &test_menu_items(),
+            Size::from((220, 101)),
+            1,
+            &text,
+            &MenuRenderOptions {
+                hover: Some(0),
+                pressed: None,
+                scroll_offset: 0,
+                high_contrast: false,
+                appearance: MenuAppearance {
+                    light: true,
+                    accent: [0x5B, 0x5B, 0xD6],
+                },
+            },
+        );
+        // Hover fill is the accent (#5B5BD6 → [B, G, R, A]).
+        assert_eq!(pixel(&pixels, 220, 100, 18), [0xD6, 0x5B, 0x5B, 255]);
+        // Un-hovered rows sit on the white light surface.
+        assert_eq!(pixel(&pixels, 220, 100, 46), [0xFF, 0xFF, 0xFF, 255]);
+    }
+
+    #[test]
+    fn accent_parses_only_rrggbb() {
+        assert_eq!(
+            MenuAppearance::parse_accent("#5B5BD6"),
+            Some([0x5B, 0x5B, 0xD6])
+        );
+        assert_eq!(MenuAppearance::parse_accent("5B5BD6"), None);
+        assert_eq!(MenuAppearance::parse_accent("#5B5BD"), None);
+        assert_eq!(MenuAppearance::parse_accent("#GGGGGG"), None);
+        assert_eq!(MenuAppearance::parse_accent(""), None);
+    }
+
+    #[test]
+    fn context_menu_opens_registered_or_reports_missing() {
+        let mut state = test_state();
+        let session = test_session();
+        assert!(!state.open_context_menu(&session, 10, 20));
+        assert!(state.open_menu.is_none());
+        state.register_menu(
+            &session,
+            Menu {
+                id: CONTEXT_MENU_ID.to_string(),
+                title: String::new(),
+                items: vec![item("copy")],
+                width: None,
+            },
+        );
+        assert!(state.open_context_menu(&session, 10, 20));
+        let open = state.open_menu.as_ref().unwrap();
+        assert_eq!(open.menu_id, CONTEXT_MENU_ID);
+        assert_eq!((open.x, open.y), (10, 20));
     }
 
     #[test]

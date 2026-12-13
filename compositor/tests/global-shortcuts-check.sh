@@ -30,8 +30,10 @@
 #                      unchanged. Focus B: Ctrl+Left snaps (the
 #                      inhibitor is per-surface).
 #   8. conflict-menu   Bridge menu-set for B's session with a File
-#                      item shortcut "⌃←": focus B, Ctrl+Left reaches
-#                      B (KEY in B's log), no snap. menu-clear:
+#                      item shortcut "⌃←": focus B, Ctrl+Left
+#                      dispatches the item (gap fill 3 — "MENU
+#                      SHORTCUT" marker + menu-picked event, the raw
+#                      key does NOT reach B), no snap. menu-clear:
 #                      Ctrl+Left snaps again.
 #   9. lock-bypass     A focused (inhibitor active): Super+L still
 #                      emits "lock-requested" — the lock key bypasses
@@ -601,13 +603,15 @@ REPLY="$(bridge1 "{\"v\": 1, \"op\": \"menu-set\", \"session\": \"$B_SESSION\", 
 check_eq "$(jget "$REPLY" ok)" "true" "conflict-menu" "menu-set ok"
 BEFORE_KEY="$(count_matches "$B_LOG" "KEY evdev=105 state=1")"
 BEFORE_SNAP="$(count_matches "$COMPOSITOR_LOG1" "WINDOW SNAP")"
+BEFORE_EVENT="$(count_matches "$EVENTS_LOG" "menu-picked")"
 BEFORE_GEOM="$(wgeom "$B_SESSION")"
 xdotool key ctrl+Left
-wait_for_new "$B_LOG" "KEY evdev=105 state=1" "$BEFORE_KEY" "Left key reached B with the menu shortcut registered"
+wait_for_new "$COMPOSITOR_LOG1" "MENU SHORTCUT menu=file item=go-left" 0 "menu shortcut dispatched for Ctrl+Left"
+wait_for_new "$EVENTS_LOG" "menu-picked" "$BEFORE_EVENT" "menu-picked event for the dispatched shortcut"
 sleep 0.5
+check_absent_new "$B_LOG" "KEY evdev=105 state=1" "$BEFORE_KEY" "conflict-menu" "raw Left key did not reach B (dispatched, not forwarded)"
 check_absent_new "$COMPOSITOR_LOG1" "WINDOW SNAP" "$BEFORE_SNAP" "conflict-menu" "no snap while B's menu claims Ctrl+Left"
 check_eq "$(wgeom "$B_SESSION")" "$BEFORE_GEOM" "conflict-menu" "B's geometry unchanged"
-check_contains "$COMPOSITOR_LOG1" "SHORTCUT CONFLICT key=XK_Left source=menu" "conflict-menu" "conflict marker names the menu"
 REPLY="$(bridge1 "{\"v\": 1, \"op\": \"menu-clear\", \"session\": \"$B_SESSION\"}")"
 check_eq "$(jget "$REPLY" ok)" "true" "conflict-menu" "menu-clear ok"
 BEFORE_SNAP="$(count_matches "$COMPOSITOR_LOG1" "WINDOW SNAP")"

@@ -135,7 +135,7 @@ use crate::{
     icon::IconCache,
     input_method::ImeState,
     marker,
-    menu::{CachedMenuBuffer, MenuStore, OpenMenu},
+    menu::{CachedMenuBuffer, MenuAppearance, MenuStore, OpenMenu},
     output as output_mod,
     output_management::{ModeKey, OutputManagementState},
     pointer_constraints::PointerConstraints,
@@ -653,6 +653,18 @@ pub struct GenesisState {
     /// The regular-weight font the menu renderer draws with (M2) —
     /// loaded beside `frame_text` at startup.
     pub menu_text: MenuText,
+    /// The menu appearance (gap fill 3): light/dark + accent, as
+    /// last sent by the Shell (`menu-appearance`). Dark + violet
+    /// until the Shell says otherwise.
+    pub menu_appearance: MenuAppearance,
+    /// New-window placement policy (gap fill 3): cascade (the
+    /// historical default the checks pin) or centered, as set by
+    /// the Shell (`placement-policy`).
+    pub placement_policy: PlacementPolicy,
+    /// Remembered window locations by app id (gap fill 3): where
+    /// an app's last window sat when it closed, restored to its
+    /// next first window (see `refresh_metadata`).
+    pub placement_memory: HashMap<String, Point<i32, Logical>>,
 
     // --- Phase C6: switcher + overview + workspaces (see
     // `switcher.rs`, `overview.rs`, `workspaces.rs`).
@@ -1476,6 +1488,9 @@ impl GenesisState {
             last_focus_event: None,
             menu_buffers: HashMap::new(),
             menu_text,
+            menu_appearance: MenuAppearance::default(),
+            placement_policy: PlacementPolicy::Cascade,
+            placement_memory: HashMap::new(),
             workspaces: crate::workspaces::WorkspaceState::new(),
             mru: Vec::new(),
             switcher: None,
@@ -1532,16 +1547,23 @@ impl GenesisState {
         }
     }
 
-    /// Compositor-owned placement: cascade new windows down-right,
-    /// clamped inside the output. Clients never position
+    /// Compositor-owned placement. Clients never position
     /// themselves — see the module docs.
     ///
-    /// The on-screen footprint is the *frame*, not the client: the
-    /// clamp accounts for the frame insets (see
-    /// [`frame_size_for_client`]) or cascaded windows hang off the
-    /// output edge by the frame. The first window lands with its
-    /// frame at (0, 0) (client at (1, 41)); later windows cascade
-    /// from there — (48, 48), (96, 96), … — as before.
+    /// Cascade (the default): new windows step down-right, clamped
+    /// inside the output. The on-screen footprint is the *frame*,
+    /// not the client: the clamp accounts for the frame insets
+    /// (see [`frame_size_for_client`]) or cascaded windows hang
+    /// off the output edge by the frame. The first window lands
+    /// with its frame at (0, 0) (client at (1, 41)); later
+    /// windows cascade from there — (48, 48), (96, 96), ….
+    ///
+    /// Center (gap fill 3, `placement-policy`): the frame centers
+    /// in the primary output's work area, offset by the cascade
+    /// step per already-open window so a stack of new windows
+    /// does not land exactly on top of itself, clamped on-screen.
+    /// A remembered per-app location (see `placement_memory`)
+    /// still wins once the app id arrives (`refresh_metadata`).
     pub fn place_window(&mut self, window: &Window) {
         const CASCADE_STEP: i32 = 48;
         let count = self.space.elements().count() as i32;
@@ -1551,8 +1573,20 @@ impl GenesisState {
         let min_y = FRAME_TOP_INSET;
         let max_x = (self.output_size.w - frame_size.w + FRAME_BORDER_WIDTH).max(min_x);
         let max_y = (self.output_size.h - frame_size.h + FRAME_TOP_INSET).max(min_y);
-        let x = (count * CASCADE_STEP).clamp(min_x, max_x);
-        let y = (count * CASCADE_STEP).clamp(min_y, max_y);
+        let (x, y) = match self.placement_policy {
+            PlacementPolicy::Cascade => (
+                (count * CASCADE_STEP).clamp(min_x, max_x),
+                (count * CASCADE_STEP).clamp(min_y, max_y),
+            ),
+            PlacementPolicy::Center => {
+                let work = self.work_area_for(&self.output.clone());
+                let centered = centered_location(work, frame_size);
+                (
+                    (centered.x + count * CASCADE_STEP).clamp(min_x, max_x),
+                    (centered.y + count * CASCADE_STEP).clamp(min_y, max_y),
+                )
+            }
+        };
         self.space.map_element(window.clone(), (x, y), false);
     }
 
@@ -1828,6 +1862,22 @@ impl GenesisState {
             // completion guards on the record, but cancelling here
             // also stops the clock keeping `needs_redraw` set).
             self.cancel_animation(id);
+            // Gap fill 3: remember where the window sat, keyed by
+            // app id, so the app's next first window reopens there
+            // (`refresh_metadata`). A maximized / fullscreen /
+            // minimized window's location is a state, not a
+            // placement — it is not remembered.
+            if !app_id.is_empty()
+                && !self.manager_is_maximized(id)
+                && !self.manager_is_fullscreen(id)
+                && !self.manager_is_minimized(id)
+            {
+                if let Some(record) = self.registry.get(id) {
+                    if let Some(location) = self.space.element_location(&record.window) {
+                        self.placement_memory.insert(app_id.clone(), location);
+                    }
+                }
+            }
             if let Some(record) = self.registry.remove(id) {
                 self.space.unmap_elem(&record.window);
                 let reason = if close_requested {
@@ -1944,8 +1994,96 @@ impl GenesisState {
                 }
                 self.queue_minimized_changed_event_for(&session, &new_app_id, &new_title, true);
             }
+            // Gap fill 3: the app id just arrived — if this app has
+            // a remembered location and this is its only live
+            // window, reopen there instead of at the cascade /
+            // center slot `place_window` chose before the id was
+            // knowable. A second window of the same app keeps its
+            // placed slot (it must not land on its sibling), and a
+            // maximized / fullscreen / minimized window keeps its
+            // state geometry.
+            if old_app_id.is_empty() {
+                let app_id_now = self
+                    .registry
+                    .get(id)
+                    .map(|record| record.app_id.clone())
+                    .unwrap_or_default();
+                if !app_id_now.is_empty()
+                    && !self.manager_is_maximized(id)
+                    && !self.manager_is_fullscreen(id)
+                    && !self.manager_is_minimized(id)
+                {
+                    let siblings = self
+                        .registry
+                        .records()
+                        .iter()
+                        .filter(|record| record.app_id == app_id_now)
+                        .count();
+                    if siblings == 1 {
+                        if let Some(remembered) = self.placement_memory.get(&app_id_now).copied() {
+                            if let Some(window) =
+                                self.registry.get(id).map(|record| record.window.clone())
+                            {
+                                let size = window.geometry().size;
+                                let location = crate::window_ops::clamp_window_move(
+                                    remembered,
+                                    size,
+                                    self.union_rect(),
+                                );
+                                self.space.map_element(window, location, false);
+                                marker!(
+                                    "PLACEMENT REMEMBERED id={id} app_id={app_id_now} x={} y={}",
+                                    location.x,
+                                    location.y
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+/// New-window placement policy (gap fill 3). The Shell sets it
+/// with the `placement-policy` bridge op; cascade is the default
+/// so a Shell that never sends it sees the historical placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementPolicy {
+    Cascade,
+    Center,
+}
+
+impl PlacementPolicy {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "cascade" => Some(Self::Cascade),
+            "center" => Some(Self::Center),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cascade => "cascade",
+            Self::Center => "center",
+        }
+    }
+}
+
+/// The client-surface location that centers a frame of
+/// `frame_size` in `work_area` (gap fill 3): the frame's top-left
+/// is the work area's center minus half the frame, and the client
+/// sits inside it by the frame insets. A frame larger than the
+/// work area pins to the work area's origin (the caller's clamp
+/// keeps it reachable). Pure, for the unit tests.
+pub fn centered_location(
+    work_area: Rectangle<i32, Logical>,
+    frame_size: Size<i32, Logical>,
+) -> Point<i32, Logical> {
+    let frame_x = work_area.loc.x + ((work_area.size.w - frame_size.w) / 2).max(0);
+    let frame_y = work_area.loc.y + ((work_area.size.h - frame_size.h) / 2).max(0);
+    Point::from((frame_x + FRAME_BORDER_WIDTH, frame_y + FRAME_TOP_INSET))
 }
 
 /// Frame geometry (SCOPE.md §0): the frame is a per-window frame
@@ -2731,6 +2869,36 @@ mod tests {
         assert_eq!(zone(802.0, 20.0), None);
         assert_eq!(zone(401.0, -1.0), None);
         assert_eq!(zone(401.0, 342.0), None);
+    }
+
+    #[test]
+    fn centered_location_centers_the_frame_in_the_work_area() {
+        // Work area below a 32px top bar; an 802x542 frame (800x500
+        // client) centers: frame x = (1280-802)/2 = 239, frame
+        // y = 32 + (768-542)/2 = 145; client sits at +1/+41.
+        let work = Rectangle::new(Point::from((0, 32)), Size::from((1280, 768)));
+        let location = centered_location(work, Size::from((802, 542)));
+        assert_eq!(location, Point::from((240, 186)));
+    }
+
+    #[test]
+    fn centered_location_pins_an_oversized_frame_to_the_origin() {
+        let work = Rectangle::new(Point::from((0, 32)), Size::from((1280, 768)));
+        let location = centered_location(work, Size::from((2000, 1000)));
+        assert_eq!(location, Point::from((1, 73)));
+    }
+
+    #[test]
+    fn placement_policy_parses_its_names() {
+        assert_eq!(
+            PlacementPolicy::parse("cascade"),
+            Some(PlacementPolicy::Cascade)
+        );
+        assert_eq!(
+            PlacementPolicy::parse("center"),
+            Some(PlacementPolicy::Center)
+        );
+        assert_eq!(PlacementPolicy::parse("tile"), None);
     }
 
     #[test]
