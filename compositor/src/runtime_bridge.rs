@@ -339,6 +339,8 @@ struct BridgeRequest {
     /// The shortcuts to bind, for `global-shortcuts-bind` only
     /// (portal shape — see `global_shortcuts.rs`).
     shortcuts: Option<Vec<crate::global_shortcuts::ShortcutRequest>>,
+    /// Floating exception on / off, for `window-float` only.
+    floating: Option<bool>,
     /// The warp aim, for `pointer-warp` only (`"focused-window"` /
     /// `"primary-output"`; absent aims by `x`/`y`, `surface_id` /
     /// `session`, or `output` — see `pointer_warp.rs`).
@@ -518,6 +520,11 @@ struct BridgeResponse {
     /// `pointer-state` only (see `pointer_warp.rs`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pointer: Option<crate::pointer_warp::PointerJson>,
+    /// Whether persistent tiling mode is on, for `tiling-mode` /
+    /// `tiling-state` only (see `tiling.rs`); `current` carries
+    /// the workspace index and `windows` its windows' states.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tiling: Option<bool>,
 }
 
 /// The animation config, for `animation-config` replies (C9): the
@@ -562,6 +569,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -595,6 +603,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -628,6 +637,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -661,6 +671,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -705,6 +716,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -744,6 +756,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -779,6 +792,44 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
+        }
+    }
+
+    /// The `tiling-mode` / `tiling-state` reply: the mode in
+    /// effect for one workspace (`tiling` + `current` = its
+    /// index) and its windows' resulting states.
+    fn tiling_ok(op: &str, status: crate::tiling::TilingStatus) -> Self {
+        Self {
+            v: BRIDGE_PROTOCOL_VERSION,
+            ok: true,
+            op: op.to_string(),
+            session: None,
+            error: None,
+            width: None,
+            height: None,
+            path: None,
+            locked: None,
+            mode: None,
+            side: None,
+            outputs: None,
+            window: None,
+            windows: Some(status.windows),
+            workspaces: None,
+            current: Some(status.workspace),
+            pid: None,
+            animation: None,
+            summoned: None,
+            tablets: None,
+            accessibility: None,
+            power: None,
+            remote: None,
+            color: None,
+            xkb: None,
+            idle: None,
+            shortcuts: None,
+            pointer: None,
+            tiling: Some(status.enabled),
         }
     }
 
@@ -814,6 +865,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -849,6 +901,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -891,6 +944,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -924,6 +978,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -957,6 +1012,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -990,6 +1046,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -1023,6 +1080,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -1056,6 +1114,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -1091,6 +1150,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -1126,6 +1186,7 @@ impl BridgeResponse {
             idle: None,
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 
@@ -1162,6 +1223,7 @@ impl BridgeResponse {
             idle: Some(idle),
             shortcuts: None,
             pointer: None,
+            tiling: None,
         }
     }
 }
@@ -2607,6 +2669,64 @@ fn handle_bridge_request(
             "window-tile",
             state.window_tile(),
         )),
+        // Persistent tiling mode (see `tiling.rs`): `tiling-mode`
+        // sets it (`"enabled": true/false`) or toggles it (field
+        // absent) on the current workspace, or on `"index"` when
+        // given (creating workspaces up to it, the dynamic
+        // model); `tiling-state` reads it back. The reply
+        // carries `tiling`, `current` (the workspace index), and
+        // `windows` (its windows' states). A negative index is
+        // "malformed request". Super+T toggles the current
+        // workspace from the keyboard — the same path.
+        "tiling-mode" => {
+            let index = match request.index {
+                Some(index) if index < 0 => {
+                    return Some(BridgeResponse::err("tiling-mode", "malformed request"));
+                }
+                Some(index) => index as usize,
+                None => state.workspaces.current,
+            };
+            Some(BridgeResponse::tiling_ok(
+                "tiling-mode",
+                state.set_tiling_mode(index, request.enabled),
+            ))
+        }
+        "tiling-state" => {
+            let index = match request.index {
+                Some(index) if index < 0 => {
+                    return Some(BridgeResponse::err("tiling-state", "malformed request"));
+                }
+                Some(index) => index as usize,
+                None => state.workspaces.current,
+            };
+            Some(BridgeResponse::tiling_ok(
+                "tiling-state",
+                state.tiling_status(index),
+            ))
+        }
+        // Float / re-join (see `tiling.rs`): `window-float` with
+        // `"floating": true` takes the named window out of its
+        // workspace's tiling grid (the rest re-tile);
+        // `false` re-joins it. A missing field is "malformed
+        // request".
+        "window-float" => {
+            let Some(floating) = request.floating else {
+                return Some(BridgeResponse::err("window-float", "malformed request"));
+            };
+            let surface_id =
+                match state.resolve_window(request.session.as_deref(), request.surface_id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(BridgeResponse::err("window-float", error)),
+                };
+            match state.window_float(surface_id, floating) {
+                Ok(status) => Some(BridgeResponse::window_ok(
+                    "window-float",
+                    request.session,
+                    status,
+                )),
+                Err(error) => Some(BridgeResponse::err("window-float", error)),
+            }
+        }
         // Workspaces (Phase C6, see `workspaces.rs`):
         // `workspace-list` / `workspace-switch` /
         // `workspace-move-window`. Every reply carries the resulting
@@ -3400,6 +3520,50 @@ mod tests {
         runtime_pid: Option<u32>,
     ) -> BridgeResponse {
         handle_bridge_request(state, line.as_bytes(), peer_pid, runtime_pid).expect("bridge reply")
+    }
+
+    #[test]
+    fn tiling_mode_toggle_state_and_float_errors_over_the_bridge() {
+        let (_display, mut state) = two_output_state();
+        // Default floating; toggle on, read back, toggle off.
+        let response = bridge(&mut state, r#"{"v":1,"op":"tiling-state"}"#);
+        assert!(response.ok);
+        assert_eq!(response.tiling, Some(false));
+        assert_eq!(response.current, Some(0));
+        let response = bridge(&mut state, r#"{"v":1,"op":"tiling-mode"}"#);
+        assert!(response.ok);
+        assert_eq!(response.tiling, Some(true));
+        assert!(state.workspaces.current_tiling());
+        // Explicit set is idempotent; a named index creates and
+        // tiles that workspace without switching to it.
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"tiling-mode","enabled":true,"index":2}"#,
+        );
+        assert!(response.ok);
+        assert_eq!(response.tiling, Some(true));
+        assert_eq!(response.current, Some(2));
+        assert!(state.workspaces.tiling_at(2));
+        assert_eq!(state.workspaces.current, 0);
+        let response = bridge(&mut state, r#"{"v":1,"op":"tiling-mode","enabled":false}"#);
+        assert_eq!(response.tiling, Some(false));
+        assert!(!state.workspaces.current_tiling());
+        // Negative indices and a missing floating field refuse.
+        for line in [
+            r#"{"v":1,"op":"tiling-mode","index":-1}"#,
+            r#"{"v":1,"op":"tiling-state","index":-1}"#,
+            r#"{"v":1,"op":"window-float","surface_id":7}"#,
+        ] {
+            let response = bridge(&mut state, line);
+            assert!(!response.ok, "line {line} must fail");
+            assert_eq!(response.error.as_deref(), Some("malformed request"));
+        }
+        let response = bridge(
+            &mut state,
+            r#"{"v":1,"op":"window-float","surface_id":7,"floating":true}"#,
+        );
+        assert!(!response.ok);
+        assert_eq!(response.error.as_deref(), Some("unknown window"));
     }
 
     #[test]

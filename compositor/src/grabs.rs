@@ -713,14 +713,19 @@ pub fn start_move_grab(data: &mut GenesisState, window: Window, serial: smithay:
         .find(|record| record.window == window)
         .map(|record| record.id);
     let pre_snap = id.and_then(|id| data.snap_record(id).map(|record| record.pre_snap));
+    // Persistent tiling: dragging a managed window floats it and
+    // restores its pre-tile geometry instantly (like un-snapping
+    // above), and the grid closes the gap. That rect is also the
+    // drag's snap restore point.
+    let pre_tile = id.and_then(|id| data.float_for_move_grab(id));
     if let Some(id) = id {
-        let _ = data.window_unsnap(id);
+        let _ = data.window_unsnap_instant(id);
     }
     let start_window_location = data
         .space
         .element_location(&window)
         .unwrap_or(Point::from((0, 0)));
-    let start_geometry = match pre_snap {
+    let start_geometry = match pre_snap.or(pre_tile) {
         Some(rect) => rect,
         // The committed geometry (see `window_committed_rect`):
         // while a geometry animation is in flight the space
@@ -773,6 +778,8 @@ pub fn start_resize_grab(
     };
     // C7: a resize leaves the snap rect — the snap record goes (the
     // window keeps its current geometry; it is no longer snapped).
+    // Persistent tiling: a resize drag floats a managed window
+    // from its cell geometry, and the grid closes the gap.
     if let Some(id) = data
         .registry
         .records()
@@ -781,6 +788,9 @@ pub fn start_resize_grab(
         .map(|record| record.id)
     {
         data.clear_snap(id);
+        if data.float_for_geometry_op(id) {
+            data.retile_current_workspace();
+        }
     }
     let pointer = data.pointer.clone();
     let start_data = grab_start_data(&pointer);

@@ -6,7 +6,7 @@
 //! key (Print, gap unit 24), the volume keys (XF86Audio*, gap
 //! unit 25) and the brightness keys (XF86MonBrightness*, gap
 //! unit 27), the snap keys
-//! (C10 decision 2), the overview key and the switcher triggers
+//! (C10 decision 2), the tiling-mode key (Super+T), the overview key and the switcher triggers
 //! (Phase C6), and the workspace chords (C6, moved one modifier over
 //! by C10). `input.rs::handle_global_key` consults the table instead
 //! of a chain of ad-hoc predicates, so a later unit adds a binding by
@@ -61,6 +61,10 @@ pub enum KeyAction {
     /// a snapped window un-snaps, a maximized window restores,
     /// anything else takes the bottom half — see the dispatch.
     Snap(SnapZone),
+    /// Toggle persistent tiling mode on the current workspace
+    /// (Super+T — the same toggle the bridge `tiling-mode` op
+    /// drives; see `tiling.rs`).
+    TilingToggle,
     /// Open the overview (Mission Control).
     Overview,
     /// Open the window switcher in a mode.
@@ -256,6 +260,17 @@ pub static KEYBINDINGS: &[Keybinding] = &[
         action: KeyAction::Snap(SnapZone::Bottom),
         bypass_conflict: false,
         label: "ctrl+down",
+    },
+    // Tiling-mode key: Super+T toggles persistent tiling on the
+    // current workspace. Not a bypass — an app that registered
+    // Super+T in its menus, or holds a shortcuts inhibitor, wins
+    // (the conflict rule), like the snap keys.
+    Keybinding {
+        mods: m(false, false, false, true),
+        keysym: Keysym::t,
+        action: KeyAction::TilingToggle,
+        bypass_conflict: false,
+        label: "super+t",
     },
     // Overview key (Phase C6): F3, no modifiers — the C6 decision
     // is "F3 AND three-finger swipe up, NO hot corner".
@@ -554,6 +569,30 @@ mod tests {
     }
 
     #[test]
+    fn tiling_toggle_key_is_exact() {
+        assert_eq!(
+            action(Keysym::t, false, false, false, true),
+            Some(KeyAction::TilingToggle)
+        );
+        // Shift (Super+Shift+T), Ctrl, Alt, or no modifier: not
+        // the tiling key. The uppercase keysym is not either.
+        assert_eq!(action(Keysym::t, false, false, true, true), None);
+        assert_eq!(action(Keysym::t, true, false, false, true), None);
+        assert_eq!(action(Keysym::t, false, true, false, true), None);
+        assert_eq!(action(Keysym::t, false, false, false, false), None);
+        assert_eq!(action(Keysym::T, false, false, false, true), None);
+        assert_eq!(
+            match_keybinding(Keysym::t, &mods(false, false, false, true)).map(|b| b.label),
+            Some("super+t")
+        );
+        assert!(
+            !match_keybinding(Keysym::t, &mods(false, false, false, true))
+                .map(|b| b.bypass_conflict)
+                .unwrap_or(true)
+        );
+    }
+
+    #[test]
     fn overview_key_is_exact() {
         assert_eq!(
             action(Keysym::F3, false, false, false, false),
@@ -644,7 +683,7 @@ mod tests {
             }
         }
         // The table claims exactly the chords it documents.
-        assert_eq!(KEYBINDINGS.len(), 22);
+        assert_eq!(KEYBINDINGS.len(), 23);
     }
 
     #[test]

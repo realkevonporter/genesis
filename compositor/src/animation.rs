@@ -30,8 +30,12 @@
 //!   the frame is always correct and never stretched. The client
 //!   re-renders at each intermediate size, as it does during a drag.
 //!
-//! Snap / tile / move / resize stay instant (not in the scope's
-//! list); only the eight transitions above animate.
+//! Snap / unsnap / tile / move / resize are geometry animations
+//! too (the tiling gap fill): the same eased configure+move ticks
+//! carry a window to its snap rect, tile cell, or programmatic
+//! move/resize target instead of teleporting it. Pointer drags
+//! stay pointer-following (no animation — the window is under the
+//! user's hand); only the release snap eases.
 //!
 //! One animation per window at most. Starting a new one cancels any
 //! in-flight animation for that window WITHOUT running its
@@ -116,6 +120,11 @@ pub enum AnimationKind {
     Unmaximize,
     Fullscreen,
     Unfullscreen,
+    Snap,
+    Unsnap,
+    Move,
+    Resize,
+    Tile,
 }
 
 impl AnimationKind {
@@ -139,7 +148,12 @@ impl AnimationKind {
     /// The duration factor over the configured base duration.
     pub fn duration_factor(self) -> f32 {
         match self {
-            AnimationKind::Open => 1.0,
+            AnimationKind::Open
+            | AnimationKind::Snap
+            | AnimationKind::Unsnap
+            | AnimationKind::Move
+            | AnimationKind::Resize
+            | AnimationKind::Tile => 1.0,
             AnimationKind::Close => 0.75,
             _ => 1.25,
         }
@@ -165,6 +179,11 @@ impl AnimationKind {
             AnimationKind::Unmaximize => "unmaximize",
             AnimationKind::Fullscreen => "fullscreen",
             AnimationKind::Unfullscreen => "unfullscreen",
+            AnimationKind::Snap => "snap",
+            AnimationKind::Unsnap => "unsnap",
+            AnimationKind::Move => "move",
+            AnimationKind::Resize => "resize",
+            AnimationKind::Tile => "tile",
         }
     }
 }
@@ -506,7 +525,12 @@ impl GenesisState {
             AnimationKind::Maximize
             | AnimationKind::Unmaximize
             | AnimationKind::Fullscreen
-            | AnimationKind::Unfullscreen => {
+            | AnimationKind::Unfullscreen
+            | AnimationKind::Snap
+            | AnimationKind::Unsnap
+            | AnimationKind::Move
+            | AnimationKind::Resize
+            | AnimationKind::Tile => {
                 // The final configure + move to the target rect —
                 // exactly the instant apply.
                 let window = record.window.clone();
@@ -525,8 +549,33 @@ impl GenesisState {
                         pending.states.contains(ToplevelState::Fullscreen),
                     )
                 });
-                if !maximized && !fullscreen {
+                // Only the expanded-state kinds consume the saved
+                // restore point: a snap/move/resize/tile landing
+                // while windowed must not eat a maximize restore
+                // point saved for later.
+                if matches!(
+                    anim.kind,
+                    AnimationKind::Maximize
+                        | AnimationKind::Unmaximize
+                        | AnimationKind::Fullscreen
+                        | AnimationKind::Unfullscreen
+                ) && !maximized
+                    && !fullscreen
+                {
                     self.manager_take_saved(surface_id);
+                }
+                // Leaving an expanded state into a tiling workspace
+                // re-tiles: the window takes its cell (the animated
+                // path deferred the re-tile to here so it could not
+                // cancel this animation and strand the saved
+                // restore point — see `manager_set_maximized`).
+                if matches!(
+                    anim.kind,
+                    AnimationKind::Unmaximize | AnimationKind::Unfullscreen
+                ) && !maximized
+                    && !fullscreen
+                {
+                    self.retile_current_workspace();
                 }
             }
         }
@@ -590,6 +639,14 @@ impl GenesisState {
     /// buffer / is not mapped yet.
     pub(crate) fn start_open_animation(&mut self, surface_id: u64) {
         if !self.animations.config.enabled || self.is_locked() {
+            return;
+        }
+        // A window whose first commit already started a geometry
+        // animation (it opened into a tiling workspace and is
+        // easing into its cell) keeps that animation: starting
+        // the Open transform would cancel it mid-flight and
+        // strand the window between rects.
+        if self.geometry_target_for(surface_id).is_some() {
             return;
         }
         let Some(record) = self.registry.get(surface_id) else {
@@ -784,7 +841,9 @@ impl GenesisState {
         self.needs_redraw = true;
     }
 
-    /// Start a geometry animation for a maximize/fullscreen op.
+    /// Start a geometry animation (maximize/fullscreen, and the
+    /// snap/unsnap/move/resize/tile ops in `tiling.rs` /
+    /// `window_ops.rs`).
     /// Returns false when the instant path must run instead
     /// (animations off, locked, the window unmapped, or `from ==
     /// to` — arming maximized underneath fullscreen, and
@@ -811,7 +870,18 @@ impl GenesisState {
         let Some(location) = self.space.element_location(&window) else {
             return false;
         };
-        let from = Rectangle::new(location, window.geometry().size);
+        // Chaining: a geometry op that arrives mid-animation
+        // starts from where the pixels are now (the in-flight
+        // animation's current rect), not from the committed
+        // geometry — no visual jump back to the start or forward
+        // to the old target. Otherwise the committed geometry:
+        // the space location + the committed size (NOT the
+        // pending size — a maximize caller has already set the
+        // pending size to the target).
+        let from = match self.animations.animations.get(&surface_id) {
+            Some(old) if old.kind.is_geometry() => old.rect_at(Instant::now()),
+            _ => Rectangle::new(location, window.geometry().size),
+        };
         if from == to {
             return false;
         }
@@ -1191,6 +1261,21 @@ mod tests {
         assert!(AnimationKind::Close.is_transform());
         assert!(!AnimationKind::Maximize.is_transform());
         assert!(AnimationKind::Maximize.is_geometry());
+        // Snap / move / resize / tile are geometry kinds at the
+        // base duration on the ease-in-out default.
+        for kind in [
+            AnimationKind::Snap,
+            AnimationKind::Unsnap,
+            AnimationKind::Move,
+            AnimationKind::Resize,
+            AnimationKind::Tile,
+        ] {
+            assert!(kind.is_geometry(), "{kind:?}");
+            assert_eq!(kind.duration_factor(), 1.0, "{kind:?}");
+            assert_eq!(kind.default_curve(), AnimationCurve::EaseInOut, "{kind:?}");
+        }
+        assert_eq!(AnimationKind::Snap.name(), "snap");
+        assert_eq!(AnimationKind::Tile.name(), "tile");
     }
 
     #[test]

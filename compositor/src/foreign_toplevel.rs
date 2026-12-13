@@ -768,6 +768,21 @@ impl GenesisState {
         }
     }
 
+    /// Retarget a minimized window's restore location (persistent
+    /// tiling: un-snapping or toggling tiling off while minimized
+    /// moves where the window will reappear, without unmapping
+    /// anything now).
+    pub(crate) fn manager_set_minimized_location(
+        &mut self,
+        surface_id: u64,
+        location: Point<i32, Logical>,
+    ) {
+        self.ensure_entry_for_record(surface_id);
+        if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
+            entry.minimized_location = Some(location);
+        }
+    }
+
     /// Take the location saved by `manager_save_workspace_location`
     /// (Phase C6): the workspace remap consumes it, so a later
     /// unminimize / unmaximize cannot mistake it for its own saved
@@ -1567,6 +1582,12 @@ impl GenesisState {
         // the unchanged early-return above emits nothing.
         self.queue_minimized_changed_event(surface_id, minimized);
         marker!("MANAGER MINIMIZE id={surface_id} minimized={minimized}");
+        // Persistent tiling: minimizing closes the grid gap
+        // behind the window; unminimizing re-joins it (the
+        // geometry ease to its cell replaces the dock-grow
+        // transform — one animation per window). No-op on a
+        // floating workspace.
+        self.retile_current_workspace();
     }
 
     /// Manager `set_maximized` / `unset_maximized`: set the
@@ -1646,6 +1667,15 @@ impl GenesisState {
             if self.try_start_geometry_animation(kind, surface_id, target) {
                 self.send_manager_state(surface_id);
                 marker!("MANAGER MAXIMIZE id={surface_id} maximized={maximized}");
+                // Persistent tiling: entering maximized frees the
+                // cell for the rest at once. Leaving defers the
+                // re-tile to the animation's completion (see
+                // `complete_animation`) — re-tiling now would
+                // cancel the unmaximize ease and strand the saved
+                // restore point.
+                if maximized {
+                    self.retile_current_workspace();
+                }
                 return;
             }
         }
@@ -1661,6 +1691,9 @@ impl GenesisState {
         self.move_for_expanded_state(surface_id, &window, maximized, false, &output);
         self.send_manager_state(surface_id);
         marker!("MANAGER MAXIMIZE id={surface_id} maximized={maximized}");
+        // Persistent tiling (instant path): entering frees the
+        // cell, leaving re-joins it.
+        self.retile_current_workspace();
     }
 
     /// Manager `set_fullscreen` / `unset_fullscreen`: set the
@@ -1749,6 +1782,11 @@ impl GenesisState {
                     "MANAGER FULLSCREEN id={surface_id} fullscreen={fullscreen} output={}",
                     target.name()
                 );
+                // Persistent tiling: as maximize — entering frees
+                // the cell now, leaving re-tiles at completion.
+                if fullscreen {
+                    self.retile_current_workspace();
+                }
                 return;
             }
         }
@@ -1767,6 +1805,8 @@ impl GenesisState {
             "MANAGER FULLSCREEN id={surface_id} fullscreen={fullscreen} output={}",
             target.name()
         );
+        // Persistent tiling (instant path): as maximize.
+        self.retile_current_workspace();
     }
 
     /// Whether the toplevel currently carries the Maximized state

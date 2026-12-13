@@ -36,10 +36,16 @@ use smithay::utils::Point;
 
 use crate::{marker, server::GenesisState};
 
-/// One workspace: the window ids (registry ids) in it, in mapping order.
+/// One workspace: the window ids (registry ids) in it, in mapping
+/// order, and whether persistent tiling mode is on for it (the
+/// tiling gap fill — each workspace tiles or floats independently,
+/// like a Space remembering its layout; the flag lives here so it
+/// moves with the workspace when empty-workspace pruning shifts
+/// indices).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Workspace {
     pub windows: Vec<u64>,
+    pub tiling: bool,
 }
 
 /// The workspace model. `current` is always a valid index into
@@ -74,6 +80,32 @@ impl WorkspaceState {
     /// The windows in the current workspace, in mapping order.
     pub fn current_windows(&self) -> &[u64] {
         &self.workspaces[self.current].windows
+    }
+
+    /// Whether persistent tiling mode is on for the workspace at
+    /// `index` (false when it does not exist).
+    pub fn tiling_at(&self, index: usize) -> bool {
+        self.workspaces
+            .get(index)
+            .map(|w| w.tiling)
+            .unwrap_or(false)
+    }
+
+    /// Whether persistent tiling mode is on for the current
+    /// workspace.
+    pub fn current_tiling(&self) -> bool {
+        self.tiling_at(self.current)
+    }
+
+    /// Set persistent tiling mode on the workspace at `index`,
+    /// creating workspaces up to it when needed (the dynamic
+    /// model: naming an index creates it, like `switch_to`).
+    /// Returns the previous value.
+    pub fn set_tiling(&mut self, index: usize, tiling: bool) -> bool {
+        self.ensure_workspace(index);
+        let previous = self.workspaces[index].tiling;
+        self.workspaces[index].tiling = tiling;
+        previous
     }
 
     /// Add a window to the current workspace. A no-op when the window
@@ -176,6 +208,8 @@ pub struct WorkspaceList {
 pub struct WorkspaceInfo {
     pub index: usize,
     pub windows: Vec<u64>,
+    /// Whether persistent tiling mode is on for this workspace.
+    pub tiling: bool,
 }
 
 impl GenesisState {
@@ -190,6 +224,7 @@ impl GenesisState {
                 .map(|(index, workspace)| WorkspaceInfo {
                     index,
                     windows: workspace.windows.clone(),
+                    tiling: workspace.tiling,
                 })
                 .collect(),
             current: self.workspaces.current,
@@ -288,6 +323,11 @@ impl GenesisState {
             })
             .cloned();
         self.set_keyboard_focus(topmost.as_ref());
+        // Persistent tiling: arriving on a tiling workspace
+        // re-tiles it (windows moved in while it was hidden, or
+        // the work area changed since it was last visible, take
+        // their cells now — eased, from where they remapped).
+        self.retile_current_workspace();
         self.needs_redraw = true;
         marker!(
             "WORKSPACE SWITCH current={settled} count={}",
@@ -336,6 +376,11 @@ impl GenesisState {
                 .cloned();
             self.set_keyboard_focus(topmost.as_ref());
         }
+        // Persistent tiling: the source workspace closes the gap
+        // and, when the target is the visible one, the moved
+        // window takes a cell. (A hidden tiling target re-tiles
+        // on switch — see `workspace_switch`.)
+        self.retile_current_workspace();
         self.needs_redraw = true;
         marker!("WORKSPACE MOVE id={id} to={index}");
         Ok(self.workspace_list())
@@ -485,6 +530,43 @@ mod tests {
         let mut state = state_with(&[&[1, 2]]);
         assert!(state.move_window(1, 0));
         assert_eq!(state.workspaces[0].windows, &[1, 2]);
+    }
+
+    #[test]
+    fn tiling_defaults_off_and_sets_per_workspace() {
+        let mut state = state_with(&[&[1], &[2]]);
+        assert!(!state.tiling_at(0));
+        assert!(!state.current_tiling());
+        assert!(!state.set_tiling(1, true));
+        assert!(state.tiling_at(1));
+        assert!(!state.tiling_at(0));
+        // Setting again reports the previous value.
+        assert!(state.set_tiling(1, true));
+        assert!(state.set_tiling(1, false));
+        assert!(!state.tiling_at(1));
+        // Naming a workspace past the end creates it (floating
+        // intermediates, tiling target).
+        assert!(!state.set_tiling(3, true));
+        assert_eq!(state.workspaces.len(), 4);
+        assert!(!state.tiling_at(2));
+        assert!(state.tiling_at(3));
+        assert!(!state.tiling_at(99));
+    }
+
+    #[test]
+    fn tiling_flag_moves_with_its_workspace_across_a_prune() {
+        // 0=[1] tiling, 1=[] (current), 2=[2] tiling — switching
+        // to 2 prunes 1, so the [2] workspace shifts to index 1
+        // and its tiling flag shifts with it.
+        let mut state = state_with(&[&[1], &[], &[2]]);
+        state.set_tiling(0, true);
+        state.set_tiling(2, true);
+        state.current = 1;
+        let settled = state.switch_to(2);
+        assert_eq!(settled, 1);
+        assert!(state.tiling_at(0));
+        assert!(state.tiling_at(1));
+        assert!(state.current_tiling());
     }
 
     #[test]
