@@ -285,16 +285,14 @@ impl XdgShellHandler for GenesisState {
             state.geometry = geometry;
             state.positioner = positioner;
         });
-        match surface.send_repositioned(token) {
-            Ok(_) => marker!(
-                "POPUP REPOSITIONED x={} y={} w={} h={}",
-                geometry.loc.x,
-                geometry.loc.y,
-                geometry.size.w,
-                geometry.size.h
-            ),
-            Err(err) => marker!("POPUP REPOSITION FAILED error={err:?}"),
-        }
+        surface.send_repositioned(token);
+        marker!(
+            "POPUP REPOSITIONED x={} y={} w={} h={}",
+            geometry.loc.x,
+            geometry.loc.y,
+            geometry.size.w,
+            geometry.size.h
+        );
         self.needs_redraw = true;
     }
 
@@ -362,13 +360,13 @@ pub fn constrain_popup_geometry(
     parent_location: Point<i32, Logical>,
     union: Rectangle<i32, Logical>,
 ) -> Rectangle<i32, Logical> {
-    let global = Point::from((
+    let global: Point<i32, Logical> = Point::from((
         parent_location.x + geometry.loc.x,
         parent_location.y + geometry.loc.y,
     ));
     let max_x = (union.loc.x + union.size.w - geometry.size.w).max(union.loc.x);
     let max_y = (union.loc.y + union.size.h - geometry.size.h).max(union.loc.y);
-    let clamped = Point::from((
+    let clamped: Point<i32, Logical> = Point::from((
         global.x.clamp(union.loc.x, max_x),
         global.y.clamp(union.loc.y, max_y),
     ));
