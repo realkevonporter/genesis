@@ -30,11 +30,11 @@ use smithay::{
     delegate_compositor, delegate_content_type, delegate_cursor_shape, delegate_dmabuf,
     delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
     delegate_idle_notify, delegate_input_method_manager, delegate_keyboard_shortcuts_inhibit,
-    delegate_layer_shell, delegate_output, delegate_pointer_constraints, delegate_presentation,
-    delegate_relative_pointer, delegate_seat, delegate_session_lock, delegate_shm,
-    delegate_single_pixel_buffer, delegate_tablet_manager, delegate_text_input_manager,
-    delegate_viewporter, delegate_virtual_keyboard_manager, delegate_xdg_activation,
-    delegate_xdg_shell,
+    delegate_layer_shell, delegate_output, delegate_pointer_constraints, delegate_pointer_gestures,
+    delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_session_lock,
+    delegate_shm, delegate_single_pixel_buffer, delegate_tablet_manager,
+    delegate_text_input_manager, delegate_viewporter, delegate_virtual_keyboard_manager,
+    delegate_xdg_activation, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface, PopupManager, Space, Window, WindowSurfaceType},
     input::{
         pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
@@ -60,9 +60,15 @@ use smithay::{
         idle_notify::{IdleNotifierHandler, IdleNotifierState},
         input_method::InputMethodManagerState,
         output::{OutputHandler, OutputManagerState},
+        pointer_gestures::PointerGesturesState,
         presentation::PresentationState,
         seat::WaylandFocus,
-        selection::data_device::DataDeviceState,
+        selection::{
+            data_device::DataDeviceState,
+            ext_data_control::DataControlState as ExtDataControlState,
+            primary_selection::PrimarySelectionState,
+            wlr_data_control::DataControlState as WlrDataControlState,
+        },
         session_lock::SessionLockManagerState,
         shell::{
             wlr_layer::{
@@ -262,6 +268,23 @@ pub struct GenesisState {
     /// The compositor never reads clipboard contents — the marker
     /// in `new_selection` lists MIME types only.
     pub data_device_state: DataDeviceState,
+    /// Primary selection + data control (see `clipboard.rs`):
+    /// the `zwp_primary_selection_device_manager_v1`,
+    /// `zwlr_data_control_manager_v1`, and
+    /// `ext_data_control_manager_v1` globals. Retained so the
+    /// globals stay advertised.
+    #[allow(dead_code)]
+    pub primary_selection_state: PrimarySelectionState,
+    #[allow(dead_code)]
+    pub wlr_data_control_state: WlrDataControlState,
+    #[allow(dead_code)]
+    pub ext_data_control_state: ExtDataControlState,
+    /// Pointer gestures (`zwp_pointer_gestures_v1`): trackpad
+    /// swipe / pinch / hold, delivered to the pointer-focused
+    /// client (see `input.rs` gesture routing). Retained so the
+    /// global stays advertised.
+    #[allow(dead_code)]
+    pub pointer_gestures_state: PointerGesturesState,
     /// Session lock (`ext-session-lock-v1`, see `session_lock.rs`):
     /// the manager global + the compositor-side lock state (locked
     /// flag, live lock surfaces, pending confirmation). Created at
@@ -330,6 +353,15 @@ pub struct GenesisState {
     /// the four xkb config fields, from the `SEVYN_XKB_*` env vars
     /// at startup and from the `xkb-layout` bridge op after that.
     pub xkb_layout: crate::xkb::XkbLayout,
+    /// The key-repeat configuration in effect (see `xkb.rs`):
+    /// from `SEVYN_KEY_REPEAT_*` at startup, bridge
+    /// `key-repeat-set` after that.
+    pub key_repeat: crate::xkb::KeyRepeat,
+    /// A touch event was delivered since the last `wl_touch.frame`
+    /// (libinput frame batching — see `input.rs`): the frame is
+    /// sent once per libinput `TouchFrame`, not per event, so a
+    /// multi-touch sequence arrives at the client atomically.
+    pub touch_frame_pending: bool,
     /// The seat's pointer handle.
     pub pointer: smithay::input::pointer::PointerHandle<Self>,
     /// The seat's touch handle (Stage 3: libinput touch; nested mode
@@ -1149,8 +1181,9 @@ impl GenesisState {
         // C18: the keyboard layout comes from the `SEVYN_XKB_*`
         // env vars (empty = the xkb default, us) — see `xkb.rs`.
         let xkb_layout = crate::xkb::XkbLayout::from_env();
+        let key_repeat = crate::xkb::KeyRepeat::from_env();
         let keyboard = seat
-            .add_keyboard(xkb_layout.to_config(), 200, 200)
+            .add_keyboard(xkb_layout.to_config(), key_repeat.delay_ms, key_repeat.rate)
             .expect("seat keyboard");
         let pointer = seat.add_pointer();
         let touch = seat.add_touch();
@@ -1254,12 +1287,20 @@ impl GenesisState {
             [1, 2, 3, 4, 5, 6, 7, 8].into_iter(),
             [1, 2, 3, 4, 5, 6].into_iter(),
         );
-        // Clipboard: the `wl_data_device_manager` global (see
-        // `clipboard.rs`). Data-control (`zwlr_`/`ext-`) is
-        // deliberately not advertised: no clipboard-manager client
-        // exists yet, and `wl_data_device` covers client-to-client
-        // copy/paste (including Chromium, once Stage 5 lands).
+        // Clipboard: the `wl_data_device_manager` global, plus
+        // primary selection and both data-control managers (see
+        // `clipboard.rs`). Data control is given the primary
+        // selection state so clipboard managers can read/set the
+        // primary selection too.
         let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
+        let wlr_data_control_state =
+            WlrDataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
+        let ext_data_control_state =
+            ExtDataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
+        // Pointer gestures: `zwp_pointer_gestures_v1` (swipe /
+        // pinch / hold from libinput trackpads — see `input.rs`).
+        let pointer_gestures_state = PointerGesturesState::new::<Self>(&dh);
         // Session lock: the `ext_session_lock_manager_v1` global (see
         // `session_lock.rs`). Every client may bind it — the lock
         // client is a same-uid platform process, like every other
@@ -1400,6 +1441,10 @@ impl GenesisState {
             fractional_scale_state,
             pointer_constraints,
             data_device_state,
+            primary_selection_state,
+            wlr_data_control_state,
+            ext_data_control_state,
+            pointer_gestures_state,
             session_lock_state,
             session_lock: SessionLock::default(),
             text_input_state,
@@ -1418,6 +1463,8 @@ impl GenesisState {
             seat,
             keyboard,
             xkb_layout,
+            key_repeat,
+            touch_frame_pending: false,
             pointer,
             touch,
             space,
@@ -2770,6 +2817,7 @@ delegate_virtual_keyboard_manager!(GenesisState);
 delegate_compositor!(GenesisState);
 delegate_shm!(GenesisState);
 delegate_seat!(GenesisState);
+delegate_pointer_gestures!(GenesisState);
 delegate_output!(GenesisState);
 delegate_xdg_shell!(GenesisState);
 delegate_layer_shell!(GenesisState);

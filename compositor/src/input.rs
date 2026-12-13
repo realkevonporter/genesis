@@ -111,6 +111,7 @@ use smithay::{
     backend::{
         input::{
             AbsolutePositionEvent, Axis, AxisRelativeDirection, AxisSource, ButtonState, Event,
+            GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent,
             InputBackend, InputEvent, KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent,
             PointerButtonEvent, PointerMotionEvent, ProximityState, TabletToolDescriptor,
             TabletToolEvent, TabletToolProximityEvent, TouchEvent, TouchSlot,
@@ -121,7 +122,12 @@ use smithay::{
     desktop::{layer_map_for_output, LayerSurface, Window, WindowSurfaceType},
     input::{
         keyboard::{FilterResult, Keysym, ModifiersState},
-        pointer::{AxisFrame, ButtonEvent, CursorIcon, MotionEvent, RelativeMotionEvent},
+        pointer::{
+            AxisFrame, ButtonEvent, CursorIcon, GestureHoldBeginEvent, GestureHoldEndEvent,
+            GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent as PinchUpdate,
+            GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent as SwipeUpdate,
+            MotionEvent, RelativeMotionEvent,
+        },
         touch::{DownEvent, MotionEvent as TouchMotion, UpEvent},
     },
     reexports::{
@@ -1896,7 +1902,7 @@ pub fn touch_down(
     };
     let touch = state.touch.clone();
     touch.down(state, focus, &event);
-    touch.frame(state);
+    state.touch_frame_pending = true;
 }
 
 /// Route a touch-motion event to the surface under the touch point.
@@ -1960,7 +1966,7 @@ pub fn touch_motion(
     };
     let touch = state.touch.clone();
     touch.motion(state, drag_focus, &event);
-    touch.frame(state);
+    state.touch_frame_pending = true;
 }
 
 /// Route a touch-up event, then frame the sequence to the client.
@@ -1985,15 +1991,31 @@ pub fn touch_up(state: &mut GenesisState, slot: TouchSlot, serial: Serial, time:
     let event = UpEvent { slot, serial, time };
     let touch = state.touch.clone();
     touch.up(state, &event);
-    touch.frame(state);
+    state.touch_frame_pending = true;
 }
 
 /// Route a touch-cancel event (the touch sequence is void).
 pub fn touch_cancel(state: &mut GenesisState) {
     // Phase C6: the swipe tracker resets with the sequence.
     state.swipe_tracker.cancel();
+    state.touch_frame_pending = false;
     let touch = state.touch.clone();
     touch.cancel(state);
+}
+
+/// Flush the pending `wl_touch.frame` (libinput `TouchFrame`):
+/// every down/motion/up since the last frame was delivered
+/// unframed, so the client sees the whole multi-touch sequence
+/// atomically — the frame-grab semantics `wl_touch` specifies.
+/// A frame with nothing pending is a no-op (libinput may frame
+/// sequences the modal overlays swallowed).
+pub fn touch_frame(state: &mut GenesisState) {
+    if !state.touch_frame_pending {
+        return;
+    }
+    state.touch_frame_pending = false;
+    let touch = state.touch.clone();
+    touch.frame(state);
 }
 
 // --- Tablet routing (Phase C13) -----------------------------------------
@@ -2432,8 +2454,114 @@ pub fn dispatch_libinput_event(state: &mut GenesisState, event: InputEvent<Libin
             touch_cancel(state);
         }
         InputEvent::TouchFrame { .. } => {
-            // Touch events are framed immediately after each down/motion/
-            // up above, so a separate frame event has nothing to add.
+            touch_frame(state);
+        }
+        // Pointer gestures (`zwp_pointer_gestures_v1`): libinput
+        // trackpad swipe / pinch / hold, delivered to the
+        // pointer-focused client through Smithay's gesture
+        // routing (focus + grab aware). The compositor's own
+        // three-finger overview swipe is the *touch* tracker
+        // above; trackpad gestures belong to the client, as on
+        // every mature desktop.
+        InputEvent::GestureSwipeBegin { event } => {
+            let serial = state.next_serial();
+            marker!("GESTURE SWIPE BEGIN fingers={}", event.fingers());
+            let pointer = state.pointer.clone();
+            pointer.gesture_swipe_begin(
+                state,
+                &GestureSwipeBeginEvent {
+                    serial,
+                    time: event.time_msec(),
+                    fingers: event.fingers(),
+                },
+            );
+        }
+        InputEvent::GestureSwipeUpdate { event } => {
+            let pointer = state.pointer.clone();
+            pointer.gesture_swipe_update(
+                state,
+                &SwipeUpdate {
+                    time: event.time_msec(),
+                    delta: event.delta(),
+                },
+            );
+        }
+        InputEvent::GestureSwipeEnd { event } => {
+            let serial = state.next_serial();
+            marker!("GESTURE SWIPE END cancelled={}", event.cancelled());
+            let pointer = state.pointer.clone();
+            pointer.gesture_swipe_end(
+                state,
+                &GestureSwipeEndEvent {
+                    serial,
+                    time: event.time_msec(),
+                    cancelled: event.cancelled(),
+                },
+            );
+        }
+        InputEvent::GesturePinchBegin { event } => {
+            let serial = state.next_serial();
+            marker!("GESTURE PINCH BEGIN fingers={}", event.fingers());
+            let pointer = state.pointer.clone();
+            pointer.gesture_pinch_begin(
+                state,
+                &GesturePinchBeginEvent {
+                    serial,
+                    time: event.time_msec(),
+                    fingers: event.fingers(),
+                },
+            );
+        }
+        InputEvent::GesturePinchUpdate { event } => {
+            let pointer = state.pointer.clone();
+            pointer.gesture_pinch_update(
+                state,
+                &PinchUpdate {
+                    time: event.time_msec(),
+                    delta: event.delta(),
+                    scale: event.scale(),
+                    rotation: event.rotation(),
+                },
+            );
+        }
+        InputEvent::GesturePinchEnd { event } => {
+            let serial = state.next_serial();
+            marker!("GESTURE PINCH END cancelled={}", event.cancelled());
+            let pointer = state.pointer.clone();
+            pointer.gesture_pinch_end(
+                state,
+                &GesturePinchEndEvent {
+                    serial,
+                    time: event.time_msec(),
+                    cancelled: event.cancelled(),
+                },
+            );
+        }
+        InputEvent::GestureHoldBegin { event } => {
+            let serial = state.next_serial();
+            marker!("GESTURE HOLD BEGIN fingers={}", event.fingers());
+            let pointer = state.pointer.clone();
+            pointer.gesture_hold_begin(
+                state,
+                &GestureHoldBeginEvent {
+                    serial,
+                    time: event.time_msec(),
+                    fingers: event.fingers(),
+                },
+            );
+        }
+        InputEvent::GestureHoldEnd { event } => {
+            let serial = state.next_serial();
+            marker!("GESTURE HOLD END cancelled={}", event.cancelled());
+            let pointer = state.pointer.clone();
+            pointer.gesture_hold_end(
+                state,
+                &GestureHoldEndEvent {
+                    serial,
+                    time: event.time_msec(),
+                    cancelled: event.cancelled(),
+                },
+            );
         }
         InputEvent::DeviceAdded { device } => {
             diag!("input device added: {device:?}");

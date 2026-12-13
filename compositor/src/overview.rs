@@ -456,6 +456,7 @@ impl GenesisState {
         // the client must not keep a touch point it will never see
         // released. The three-finger swipe itself is the common case
         // — its downs were delivered before the gesture fired.
+        self.touch_frame_pending = false;
         let touch = self.touch.clone();
         touch.cancel(self);
         if self.overview.is_some() {

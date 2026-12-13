@@ -82,23 +82,84 @@ impl XkbLayout {
     }
 
     /// The bridge reply payload.
-    pub fn json(&self) -> XkbStateJson {
+    pub fn json_with_repeat(&self, repeat: KeyRepeat) -> XkbStateJson {
         XkbStateJson {
             layout: self.layout.clone(),
             variant: self.variant.clone(),
             model: self.model.clone(),
             options: self.options.clone(),
+            repeat_rate: repeat.rate,
+            repeat_delay_ms: repeat.delay_ms,
         }
     }
 }
 
-/// One layout in a `xkb-state` / `xkb-layout` reply (C18).
+/// One layout in a `xkb-state` / `xkb-layout` reply (C18), plus
+/// the key-repeat configuration in effect.
 #[derive(Debug, Serialize)]
 pub struct XkbStateJson {
     pub layout: String,
     pub variant: String,
     pub model: String,
     pub options: String,
+    pub repeat_rate: i32,
+    pub repeat_delay_ms: i32,
+}
+
+/// Key-repeat configuration: `rate` repeats per second once
+/// repeating starts (0 disables repeat, per `wl_keyboard`), after
+/// `delay_ms` of holding. Startup from `SEVYN_KEY_REPEAT_RATE` /
+/// `SEVYN_KEY_REPEAT_DELAY_MS`; runtime via the bridge
+/// `key-repeat-set` op. The pre-gap default passed rate=200
+/// (200 repeats/sec — a bug, not a feel); 30/s after 200 ms is
+/// the sane desktop default this replaces it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyRepeat {
+    pub rate: i32,
+    pub delay_ms: i32,
+}
+
+pub const MAX_REPEAT_RATE: i32 = 100;
+pub const MAX_REPEAT_DELAY_MS: i32 = 2000;
+
+impl Default for KeyRepeat {
+    fn default() -> Self {
+        Self {
+            rate: 30,
+            delay_ms: 200,
+        }
+    }
+}
+
+impl KeyRepeat {
+    pub fn from_env() -> Self {
+        let d = Self::default();
+        let rate = std::env::var("SEVYN_KEY_REPEAT_RATE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d.rate);
+        let delay_ms = std::env::var("SEVYN_KEY_REPEAT_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d.delay_ms);
+        Self { rate, delay_ms }.validated().unwrap_or(d)
+    }
+
+    pub fn validated(self) -> Result<Self, String> {
+        if !(0..=MAX_REPEAT_RATE).contains(&self.rate) {
+            return Err(format!(
+                "repeat rate {} out of range 0..={MAX_REPEAT_RATE}",
+                self.rate
+            ));
+        }
+        if !(0..=MAX_REPEAT_DELAY_MS).contains(&self.delay_ms) {
+            return Err(format!(
+                "repeat delay {}ms out of range 0..={MAX_REPEAT_DELAY_MS}",
+                self.delay_ms
+            ));
+        }
+        Ok(self)
+    }
 }
 
 impl GenesisState {
@@ -121,6 +182,22 @@ impl GenesisState {
         self.xkb_layout = layout;
         Ok(())
     }
+
+    /// Apply a key-repeat configuration (bridge `key-repeat-set`):
+    /// validates, pushes `wl_keyboard.repeat_info` to every bound
+    /// keyboard (Smithay `change_repeat_info`), and records it.
+    pub fn set_key_repeat(&mut self, repeat: KeyRepeat) -> Result<(), String> {
+        let repeat = repeat.validated()?;
+        self.keyboard
+            .change_repeat_info(repeat.rate, repeat.delay_ms);
+        marker!(
+            "KEY REPEAT rate={} delay_ms={}",
+            repeat.rate,
+            repeat.delay_ms
+        );
+        self.key_repeat = repeat;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +217,53 @@ mod tests {
         assert_eq!(config.variant, "neo");
         assert_eq!(config.model, "pc105");
         assert_eq!(config.options, Some("ctrl:nocaps".to_string()));
+    }
+
+    #[test]
+    fn key_repeat_defaults_and_validation() {
+        assert_eq!(
+            KeyRepeat::default(),
+            KeyRepeat {
+                rate: 30,
+                delay_ms: 200
+            }
+        );
+        assert!(KeyRepeat {
+            rate: 0,
+            delay_ms: 0
+        }
+        .validated()
+        .is_ok());
+        assert!(KeyRepeat {
+            rate: 100,
+            delay_ms: 2000
+        }
+        .validated()
+        .is_ok());
+        assert!(KeyRepeat {
+            rate: 101,
+            delay_ms: 200
+        }
+        .validated()
+        .is_err());
+        assert!(KeyRepeat {
+            rate: -1,
+            delay_ms: 200
+        }
+        .validated()
+        .is_err());
+        assert!(KeyRepeat {
+            rate: 30,
+            delay_ms: 2001
+        }
+        .validated()
+        .is_err());
+        assert!(KeyRepeat {
+            rate: 30,
+            delay_ms: -1
+        }
+        .validated()
+        .is_err());
     }
 
     #[test]
