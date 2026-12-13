@@ -546,6 +546,25 @@ pub fn pointer_motion(
     );
 }
 
+/// Warp the pointer to `location` (bridge `pointer-warp`, see
+/// `pointer_warp.rs`): the same motion router as device motion —
+/// constraint enforcement, hit test, pointer focus — but with a
+/// zero relative delta, so no relative-motion event is synthesized
+/// for a move no device made.
+pub fn pointer_warp_motion(state: &mut GenesisState, location: Point<f64, Logical>) {
+    let serial = state.next_serial();
+    let time = state.start_time.elapsed().as_millis() as u32;
+    route_pointer_motion(
+        state,
+        location,
+        serial,
+        time,
+        Point::from((0.0, 0.0)),
+        Point::from((0.0, 0.0)),
+        (time as u64) * 1000,
+    );
+}
+
 /// Route a relative pointer motion event (libinput): the backend
 /// reports real accelerated + unaccelerated deltas, and the absolute
 /// location accumulates the accelerated one. The constraint
@@ -1489,6 +1508,13 @@ fn handle_global_key(
             return GlobalKey::Swallowed;
         }
     }
+    // Wave 2: releasing a held app global shortcut deactivates it
+    // before everything else — even locked or modal — so the
+    // owning app never wedges in the held state (push-to-talk).
+    // The release is swallowed: its press never reached a client.
+    if !pressed && state.global_shortcut_release(keysym) {
+        return GlobalKey::Swallowed;
+    }
     // While locked, nothing else fires — including the screenshot
     // key (gap unit 24: a screenshot of the lock surface must never
     // be taken; the capture path refuses sensitive surfaces too,
@@ -1636,9 +1662,21 @@ fn handle_global_key(
             return GlobalKey::Swallowed;
         }
     }
-    // Is this key a global trigger at all? Only a trigger consults
-    // the conflict rule — ordinary keys forward without it.
+    // Wave 2: an app-bound global shortcut (see
+    // `global_shortcuts.rs`). System chords are reserved at bind
+    // time, so a binding can only match when no system row did.
+    // The conflict rule still applies: an active inhibitor means
+    // the focused app keeps its keys raw. A focused text field
+    // does NOT block an app chord (unlike the snap keys) — a
+    // push-to-talk key that stops working while typing is useless,
+    // and the chord needed a real modifier to bind at all.
     let Some(b) = binding else {
+        if state.pointer_constraints.shortcuts_inhibited() {
+            return GlobalKey::Forward;
+        }
+        if state.global_shortcut_press(keysym, modifiers) {
+            return GlobalKey::Swallowed;
+        }
         return GlobalKey::Forward;
     };
     let action = b.action;

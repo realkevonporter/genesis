@@ -673,6 +673,10 @@ pub struct GenesisState {
     /// shell's `"system"` menu. M1 is the store + protocol only —
     /// rendering (M2) and input (M3) read it.
     pub menus: MenuStore,
+    /// App-bindable global shortcuts (Wave 2): the portal-style
+    /// registry sessions bind chords into over the bridge, plus
+    /// the chords held right now (see `global_shortcuts.rs`).
+    pub global_shortcuts: crate::global_shortcuts::GlobalShortcuts,
     /// The currently open menu, if any: which menu and where it was
     /// anchored, plus hover/pressed state (M3). At most one menu
     /// (plus its submenu chain) is open at a time.
@@ -1566,6 +1570,7 @@ impl GenesisState {
             pending_bridge_events: Vec::new(),
             runtime_degraded: false,
             menus: MenuStore::new(),
+            global_shortcuts: crate::global_shortcuts::GlobalShortcuts::new(),
             open_menu: None,
             last_focus_event: None,
             menu_buffers: HashMap::new(),

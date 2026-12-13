@@ -783,6 +783,60 @@ end_case "volume-keys"
 # takes no modifier). The real path is libinput on hardware:
 # GF65 brightness-key proof is owed after the pin bump + nightly.
 
+
+# --- 18. app-global-shortcuts -------------------------------------------------
+# Wave 2: an app binds its own chords over the bridge (portal
+# shape). F9 + Ctrl+Alt+T bind; Super+L is refused (reserved by
+# the system lock chord — an app can never shadow it). Pressing
+# F9 queues activated + deactivated on the bridge listener and
+# the key does not reach the focused client; after unbind, F9
+# forwards again and no event fires.
+begin_case
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"global-shortcuts-bind\", \"session\": \"runtime:4242\", \"shortcuts\": [{\"id\": \"talk\", \"description\": \"Push to talk\", \"preferred_trigger\": \"F9\"}, {\"id\": \"term\", \"description\": \"Terminal\", \"preferred_trigger\": \"CTRL+ALT+t\"}, {\"id\": \"lock-steal\", \"description\": \"Nope\", \"preferred_trigger\": \"LOGO+l\"}]}")"
+check_eq "$(jget "$REPLY" ok)" "true" "app-global-shortcuts" "bind reply ok"
+case "$REPLY" in
+    *"reserved by system shortcut super+l"*) ;;
+    *) CASE_FAIL=1; ledger_fail "app-global-shortcuts" "Super+L bind not refused as reserved: $REPLY" ;;
+esac
+BEFORE_ACT="$(count_matches "$EVENTS_LOG" "global-shortcut-activated")"
+BEFORE_DEACT="$(count_matches "$EVENTS_LOG" "global-shortcut-deactivated")"
+BEFORE_KEY="$(count_matches "$B_LOG" "KEY evdev=67 state=1")"
+xdotool key F9
+wait_for_new "$EVENTS_LOG" "global-shortcut-activated" "$BEFORE_ACT" "F9 activated event"
+wait_for_new "$EVENTS_LOG" "global-shortcut-deactivated" "$BEFORE_DEACT" "F9 deactivated event on release"
+check_contains "$COMPOSITOR_LOG1" "GLOBAL SHORTCUT ACTIVATED session=runtime:4242 id=talk trigger=F9" "app-global-shortcuts" "activation marker names session/id/trigger"
+sleep 0.5
+check_absent_new "$B_LOG" "KEY evdev=67 state=1" "$BEFORE_KEY" "app-global-shortcuts" "F9 did not reach the focused client"
+xdotool key ctrl+alt+t
+wait_for_new "$EVENTS_LOG" '"id":"term"' "$BEFORE_ACT" "Ctrl+Alt+T activated event"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"global-shortcuts-unbind\", \"session\": \"runtime:4242\"}")"
+check_eq "$(jget "$REPLY" ok)" "true" "app-global-shortcuts" "unbind reply ok"
+BEFORE_ACT="$(count_matches "$EVENTS_LOG" "global-shortcut-activated")"
+xdotool key F9
+sleep 0.5
+check_absent_new "$EVENTS_LOG" "global-shortcut-activated" "$BEFORE_ACT" "app-global-shortcuts" "F9 after unbind fires nothing"
+end_case "app-global-shortcuts"
+
+# --- 19. pointer-warp ----------------------------------------------------------
+# Wave 2: bridge pointer-warp to a point, clamped off-screen, and
+# to a window centre; pointer-state reads the landing back.
+begin_case
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"pointer-warp\", \"x\": 100, \"y\": 120}")"
+check_eq "$(jget "$REPLY" pointer x)" "100.0" "pointer-warp" "warp lands at x=100"
+check_eq "$(jget "$REPLY" pointer clamped)" "false" "pointer-warp" "in-bounds warp not clamped"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"pointer-state\"}")"
+check_eq "$(jget "$REPLY" pointer y)" "120.0" "pointer-warp" "pointer-state reads y=120"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"pointer-warp\", \"x\": 99999, \"y\": -50}")"
+check_eq "$(jget "$REPLY" pointer clamped)" "true" "pointer-warp" "off-screen warp reports clamped"
+check_eq "$(jget "$REPLY" pointer x)" "1280.0" "pointer-warp" "off-screen warp clamps to the output union"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"pointer-warp\", \"session\": \"$B_SESSION\"}")"
+check_eq "$(jget "$REPLY" pointer target)" "window" "pointer-warp" "window-centre warp by session"
+check_eq "$(jget "$REPLY" pointer clamped)" "false" "pointer-warp" "window centre is in bounds"
+REPLY="$(bridge1 "{\"v\": 1, \"op\": \"pointer-warp\", \"x\": 10, \"y\": 10, \"output\": \"SEVYN-1\"}")"
+check_eq "$(jget "$REPLY" ok)" "false" "pointer-warp" "two aims at once is malformed"
+check_contains "$COMPOSITOR_LOG1" "POINTER WARP target=point" "pointer-warp" "warp marker present"
+end_case "pointer-warp"
+
 # --- Shutdown ------------------------------------------------------------------
 kill "$A_PID" "$B_PID" "$EVENTS_PID" 2>/dev/null || true
 sleep 1
