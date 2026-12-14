@@ -1321,6 +1321,43 @@ pub fn keyboard_key(
     time: u32,
 ) {
     use crate::accessibility::AccessibilityState;
+    // Power / sleep keys, matched on the raw evdev code first
+    // (KEY_POWER = 116, KEY_SLEEP = 142; Smithay's `Keycode::raw()`
+    // is evdev + 8 on both backends — see `handle_global_key`).
+    // The keymap does not always map these to XF86PowerOff /
+    // XF86Sleep, and a power key must work regardless of layout,
+    // lock state, modal state, or the accessibility pipeline
+    // (bounce / slow keys must never delay or drop it). Short
+    // press = sleep. The press, its repeats, and the release are
+    // all consumed here — never forwarded to a client, and the
+    // press does not count as input activity (it is putting the
+    // machine to sleep, not waking it). Keysym-mapped presses
+    // that arrive under a different raw code take the
+    // `handle_global_key` branch instead; both share the
+    // held-edge tracking in `power.rs`, so a press can only fire
+    // once however it is matched.
+    let suspend_key = match keycode.raw() {
+        124 => Some(crate::keybindings::SuspendKey::Power),
+        150 => Some(crate::keybindings::SuspendKey::Sleep),
+        _ => None,
+    };
+    if let Some(key) = suspend_key {
+        let pressed = key_state == KeyState::Pressed;
+        if state
+            .power
+            .suspend_key_edge(key == crate::keybindings::SuspendKey::Sleep, pressed)
+        {
+            marker!(
+                "{} KEY",
+                match key {
+                    crate::keybindings::SuspendKey::Power => "POWER",
+                    crate::keybindings::SuspendKey::Sleep => "SLEEP",
+                }
+            );
+            state.request_suspend(key.reason());
+        }
+        return;
+    }
     // C18: a key belongs to the focused surface's output (else the
     // output under the pointer) — typing wakes only that output.
     let output = state
@@ -1498,6 +1535,32 @@ fn handle_global_key(
     // release commits the switcher), and anything else forwards so
     // the client's modifier state stays in sync.
     let binding = match_keybinding(keysym, modifiers);
+    // Power / sleep keys (keysym-mapped presses the raw evdev
+    // match in `keyboard_key` did not claim): fire before
+    // everything — locked, modal, typing, fullscreen — because
+    // putting a locked machine to sleep is the point of the key.
+    // Press, repeats, and release are all swallowed (never a
+    // client's key); the held-edge tracking in `power.rs` makes
+    // exactly the first press fire, so holding the key through a
+    // suspend/resume cycle cannot immediately re-suspend.
+    if let Some(b) = binding.filter(|b| matches!(b.action, KeyAction::Suspend(_))) {
+        if let KeyAction::Suspend(key) = b.action {
+            if state
+                .power
+                .suspend_key_edge(key == crate::keybindings::SuspendKey::Sleep, pressed)
+            {
+                marker!(
+                    "{} KEY",
+                    match key {
+                        crate::keybindings::SuspendKey::Power => "POWER",
+                        crate::keybindings::SuspendKey::Sleep => "SLEEP",
+                    }
+                );
+                state.request_suspend(key.reason());
+            }
+        }
+        return GlobalKey::Swallowed;
+    }
     // Gap units 25/27: the volume and brightness keys fire before
     // everything — locked, modal, typing, fullscreen. Media keys
     // are never the app's, and neither volume nor brightness is a
@@ -1730,7 +1793,8 @@ fn handle_global_key(
         | KeyAction::Launcher
         | KeyAction::Screenshot
         | KeyAction::Volume(_)
-        | KeyAction::Brightness(_) => {
+        | KeyAction::Brightness(_)
+        | KeyAction::Suspend(_) => {
             unreachable!("bypass chords return before dispatch")
         }
         KeyAction::Snap(zone) => {

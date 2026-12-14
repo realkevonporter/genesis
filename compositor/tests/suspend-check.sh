@@ -19,7 +19,9 @@
 #
 #   1. power-state-default  power-state replies ok: lid open,
 #                         policy clamshell, phase awake, 0 suspends,
-#                         0 resumes, DPMS on.
+#                         0 resumes, DPMS on, idle-suspend defaults
+#                         (900 s battery / 1800 s AC), lid_action
+#                         suspend.
 #   2. lid-close-no-external-sleeps
 #                         lid-simulate closed=true with no external
 #                         display: the default clamshell policy
@@ -44,6 +46,22 @@
 #                         carries SUSPENDING reason=menu.
 #   6. malformed-policy   power-lid-policy with a bogus policy (and
 #                         with no policy) replies ok=false.
+#   9. power-policy-set   power-policy-set round-trips the
+#                         idle-suspend thresholds + lid_action,
+#                         a partial set changes only the provided
+#                         field, and a bogus lid_action / over-cap
+#                         threshold is malformed and changes
+#                         nothing.
+#  10. lid-action-lock-ignore
+#                         lid_action=lock: a lid close requests a
+#                         lock and does not suspend;
+#                         lid_action=ignore: a lid close does
+#                         neither. Back to suspend after.
+#  11. idle-suspend       both idle-suspend thresholds set to 2 s
+#                         with the machine already idle longer:
+#                         SUSPENDING reason=idle, one more
+#                         suspend/resume cycle; thresholds then
+#                         set to 0 (never) so it does not repeat.
 #   8. logind-simulate   logind-simulate prepare-sleep queues the
 #                         lock request (LOGIND PREPARE-FOR-SLEEP),
 #                         resumed arms the resume re-modeset
@@ -54,13 +72,23 @@
 #   7. lid-simulate-gated a second boot WITHOUT SEVYN_TEST_LID=1:
 #                         lid-simulate replies ok=false (the test
 #                         hook must not fire in production), while
-#                         power-state still works.
+#                         power-state still works. This boot also
+#                         carries SEVYN_IDLE_SUSPEND_*_SECS env
+#                         overrides, proving the startup values.
 #
 # What this check does NOT prove: a real lid switch event reaching
-# the compositor (no switch device in the sandbox), the sysfs write
-# to /sys/power/state on real hardware, the DRM pause/activate
-# around a real suspend, or the desktop surviving a real resume.
-# Those are GF65 proofs, owed after merge.
+# the compositor (no switch device in the sandbox), a real
+# power/sleep key press (no input device to inject one — the
+# keybinding rows and held-edge tracking are unit-tested, the
+# dispatch follows the volume-key shape), an idle inhibitor
+# holding off idle suspend (needs a client holding
+# zwp_idle_inhibit — the decision table is unit-tested), AC vs
+# battery threshold selection on real hardware (the supply
+# parsing is unit-tested; the sandbox has no power supplies, so
+# it reads as AC), the sysfs write to /sys/power/state on real
+# hardware, the DRM pause/activate around a real suspend, or the
+# desktop surviving a real resume. Those are GF65 proofs, owed
+# after merge.
 #
 # The parent stack is the same as tablet-check.sh: Xvfb ->
 # headless Weston (x11 backend) -> nested compositor.
@@ -328,6 +356,9 @@ check_eq "$(jget "$reply" power phase)" "awake" "power-state-default" "phase awa
 check_eq "$(jget "$reply" power suspend_count)" "0" "power-state-default" "no suspends yet"
 check_eq "$(jget "$reply" power resume_count)" "0" "power-state-default" "no resumes yet"
 check_eq "$(jget "$reply" power dpms_on)" "true" "power-state-default" "DPMS on at boot"
+check_eq "$(jget "$reply" power idle_suspend_battery_secs)" "900" "power-state-default" "idle-suspend battery default is 900s"
+check_eq "$(jget "$reply" power idle_suspend_ac_secs)" "1800" "power-state-default" "idle-suspend AC default is 1800s"
+check_eq "$(jget "$reply" power lid_action)" "suspend" "power-state-default" "lid_action defaults to suspend"
 end_case "power-state-default"
 
 # --- 2. lid-close-no-external-sleeps --------------------------------------
@@ -406,6 +437,83 @@ reply="$(bridge1 "{\"v\": 1, \"op\": \"power-lid-policy\"}")" || fail "power-lid
 check_eq "$(jget "$reply" ok)" "false" "malformed-policy" "missing policy rejected"
 end_case "malformed-policy"
 
+# --- 9. power-policy-set ----------------------------------------------------
+begin_case
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-policy-set\", \"idle_suspend_battery_secs\": 600, \"idle_suspend_ac_secs\": 1200, \"lid_action\": \"lock\"}")" || fail "power-policy-set bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "power-policy-set" "power-policy-set ok"
+check_eq "$(jget "$reply" power idle_suspend_battery_secs)" "600" "power-policy-set" "battery threshold set"
+check_eq "$(jget "$reply" power idle_suspend_ac_secs)" "1200" "power-policy-set" "AC threshold set"
+check_eq "$(jget "$reply" power lid_action)" "lock" "power-policy-set" "lid_action set to lock"
+# Round-trip through power-state.
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" power idle_suspend_battery_secs)" "600" "power-policy-set" "battery threshold round-trips"
+check_eq "$(jget "$reply" power lid_action)" "lock" "power-policy-set" "lid_action round-trips"
+# A partial set changes only the provided field.
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-policy-set\", \"idle_suspend_ac_secs\": 0}")" || fail "power-policy-set bridge failed"
+check_eq "$(jget "$reply" power idle_suspend_ac_secs)" "0" "power-policy-set" "partial set: AC threshold now 0 (never)"
+check_eq "$(jget "$reply" power idle_suspend_battery_secs)" "600" "power-policy-set" "partial set: battery threshold unchanged"
+check_eq "$(jget "$reply" power lid_action)" "lock" "power-policy-set" "partial set: lid_action unchanged"
+# Malformed values change nothing.
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-policy-set\", \"lid_action\": \"bogus\"}")" || fail "power-policy-set bridge failed"
+check_eq "$(jget "$reply" ok)" "false" "power-policy-set" "bogus lid_action rejected"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-policy-set\", \"idle_suspend_battery_secs\": 86401}")" || fail "power-policy-set bridge failed"
+check_eq "$(jget "$reply" ok)" "false" "power-policy-set" "over-cap threshold rejected"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" power idle_suspend_battery_secs)" "600" "power-policy-set" "malformed sets changed nothing"
+check_eq "$(jget "$reply" power lid_action)" "lock" "power-policy-set" "lid_action still lock for the next case"
+end_case "power-policy-set"
+
+# --- 10. lid-action-lock-ignore ---------------------------------------------
+# lid_action=lock (from the previous case): a lid close with no
+# external display requests a lock and does NOT suspend.
+begin_case
+reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": true}")" || fail "lid-simulate bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "lid-action-lock-ignore" "lid-simulate ok (lock)"
+check_eq "$(jget "$reply" power phase)" "awake" "lid-action-lock-ignore" "lid_action=lock does not suspend"
+check_contains "$COMPOSITOR_LOG1" "LID CLOSED action=lock" "lid-action-lock-ignore" "lock action marker"
+sleep 2
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" power suspend_count)" "2" "lid-action-lock-ignore" "still two suspends after the lock lid close"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": false}")" || fail "lid-simulate bridge failed"
+check_eq "$(jget "$reply" power lid_closed)" "false" "lid-action-lock-ignore" "lid reopened (lock)"
+# lid_action=ignore: a lid close does nothing at all.
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-policy-set\", \"lid_action\": \"ignore\"}")" || fail "power-policy-set bridge failed"
+check_eq "$(jget "$reply" power lid_action)" "ignore" "lid-action-lock-ignore" "lid_action set to ignore"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": true}")" || fail "lid-simulate bridge failed"
+check_eq "$(jget "$reply" power phase)" "awake" "lid-action-lock-ignore" "lid_action=ignore does not suspend"
+check_eq "$(jget "$reply" power internal_panel_off)" "false" "lid-action-lock-ignore" "lid_action=ignore does not hold the panel off"
+check_contains "$COMPOSITOR_LOG1" "LID CLOSED action=ignore" "lid-action-lock-ignore" "ignore action marker"
+sleep 2
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" power suspend_count)" "2" "lid-action-lock-ignore" "still two suspends after the ignore lid close"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"lid-simulate\", \"closed\": false}")" || fail "lid-simulate bridge failed"
+check_eq "$(jget "$reply" power lid_closed)" "false" "lid-action-lock-ignore" "lid reopened (ignore)"
+# Restore the default lid action.
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-policy-set\", \"lid_action\": \"suspend\"}")" || fail "power-policy-set bridge failed"
+check_eq "$(jget "$reply" power lid_action)" "suspend" "lid-action-lock-ignore" "lid_action back to suspend (the default)"
+end_case "lid-action-lock-ignore"
+
+# --- 11. idle-suspend -------------------------------------------------------
+# No input has arrived all boot, so global idle time is already
+# well past 2 s: setting both thresholds to 2 s (the sandbox has
+# no power supplies, so it reads as AC — set both so the case
+# does not depend on that) must suspend with reason=idle. The
+# thresholds go back to 0 (never) as soon as the suspend fires,
+# before the post-resume idle clock can reach 2 s again.
+begin_case
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-policy-set\", \"idle_suspend_battery_secs\": 2, \"idle_suspend_ac_secs\": 2}")" || fail "power-policy-set bridge failed"
+check_eq "$(jget "$reply" ok)" "true" "idle-suspend" "tiny thresholds set"
+wait_for "$COMPOSITOR_LOG1" "SUSPENDING reason=idle" "idle suspend firing"
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-policy-set\", \"idle_suspend_battery_secs\": 0, \"idle_suspend_ac_secs\": 0}")" || fail "power-policy-set bridge failed"
+check_eq "$(jget "$reply" power idle_suspend_ac_secs)" "0" "idle-suspend" "thresholds back to 0 (never)"
+sleep 3
+reply="$(bridge1 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
+check_eq "$(jget "$reply" power phase)" "awake" "idle-suspend" "phase awake after the idle suspend cycle"
+check_eq "$(jget "$reply" power suspend_count)" "3" "idle-suspend" "exactly one idle suspend (no repeat at 0)"
+check_eq "$(jget "$reply" power resume_count)" "3" "idle-suspend" "three resumes after the idle suspend"
+check_contains "$COMPOSITOR_LOG1" "RESUMED after 3 suspends" "idle-suspend" "RESUMED marker after the idle suspend"
+end_case "idle-suspend"
+
 # --- 8. logind-simulate -----------------------------------------------------
 begin_case
 reply="$(bridge1 "{\"v\": 1, \"op\": \"logind-simulate\", \"reason\": \"prepare-sleep\"}")" || fail "logind-simulate bridge failed"
@@ -431,8 +539,12 @@ stop_stack "$WORK/boot1"
 
 # ============================ BOOT 2 =======================================
 # The lid-simulate test hook is OFF for this boot: the op must refuse.
+# The idle-suspend env overrides are ON, proving the startup values
+# (both far above this boot's lifetime, so nothing idle-suspends).
 unset SEVYN_TEST_LID
 unset SEVYN_TEST_LOGIND
+export SEVYN_IDLE_SUSPEND_BATTERY_SECS=1234
+export SEVYN_IDLE_SUSPEND_AC_SECS=2345
 start_stack "$WORK/boot2" "$((DISPLAY_NUMBER + 1))"
 
 # --- 7. lid-simulate-gated --------------------------------------------------
@@ -443,6 +555,8 @@ check_contains <(echo "$reply") "SEVYN_TEST_LID" "lid-simulate-gated" "refusal n
 reply="$(bridge2 "{\"v\": 1, \"op\": \"power-state\"}")" || fail "power-state bridge failed"
 check_eq "$(jget "$reply" ok)" "true" "lid-simulate-gated" "power-state still works on the gated boot"
 check_eq "$(jget "$reply" power lid_closed)" "false" "lid-simulate-gated" "lid still open — the gated simulate did nothing"
+check_eq "$(jget "$reply" power idle_suspend_battery_secs)" "1234" "lid-simulate-gated" "battery threshold from SEVYN_IDLE_SUSPEND_BATTERY_SECS"
+check_eq "$(jget "$reply" power idle_suspend_ac_secs)" "2345" "lid-simulate-gated" "AC threshold from SEVYN_IDLE_SUSPEND_AC_SECS"
 reply="$(bridge2 "{\"v\": 1, \"op\": \"logind-simulate\", \"reason\": \"prepare-sleep\"}")" || fail "logind-simulate bridge failed"
 check_eq "$(jget "$reply" ok)" "false" "lid-simulate-gated" "logind-simulate refused without SEVYN_TEST_LOGIND=1"
 check_contains <(echo "$reply") "SEVYN_TEST_LOGIND" "lid-simulate-gated" "logind refusal names the gate"
@@ -456,4 +570,4 @@ if [ "$FAIL_COUNT" -gt 0 ]; then
     echo "suspend-check: FAIL — $FAIL_COUNT case(s) failed" >&2
     exit 1
 fi
-echo "suspend-check: PASS — suspend + lid proven (power-state + lid-close-no-external-sleeps + lid-open-wakes + clamshell-default + menu suspend + malformed policy + logind simulate + gated simulate)"
+echo "suspend-check: PASS — suspend + lid proven (power-state + lid-close-no-external-sleeps + lid-open-wakes + clamshell-default + menu suspend + malformed policy + power-policy-set + lid-action lock/ignore + idle suspend + logind simulate + gated simulate)"

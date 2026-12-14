@@ -10,6 +10,20 @@
 //! decision point, settable via the `power-lid-policy` bridge op
 //! (see DESIGN.md).
 //!
+//! Three triggers feed the same machine: the lid (above), the
+//! power / sleep keys (`input.rs` — a short press sleeps, the keys
+//! are consumed and never reach clients), and the **idle-suspend
+//! policy**: after a long stretch with no input and no idle
+//! inhibitor, the machine suspends on its own. Idle suspend is the
+//! final stage of the idle ladder — per-output DPMS-off (5 min
+//! default, `idle.rs`) and the shell-side lock happen first; this
+//! only stops a locked, dark machine from staying awake forever.
+//! Its threshold depends on AC vs battery (15 min on battery,
+//! 30 min on AC by default, `0` = never), settable via the
+//! `power-policy-set` bridge op, which also carries the lid action
+//! (`"suspend"` / `"lock"` / `"ignore"` — what a lid close does
+//! before the clamshell policy above applies).
+//!
 //! Suspend itself is the **direct kernel path**: the backend writes
 //! `"mem"` to `/sys/power/state`. The write blocks until resume, so
 //! the pre-suspend work (lock request, DPMS off, DRM pause) happens
@@ -65,6 +79,45 @@ pub const SUSPEND_STATE_PATH_ENV: &str = "SEVYN_SUSPEND_STATE_PATH";
 /// exactly `"1"`, never set by init or by the image.
 pub const LID_SIMULATE_ENV: &str = "SEVYN_TEST_LID";
 
+/// Default idle-suspend threshold on battery, in seconds (15 min).
+/// `0` means never idle-suspend.
+pub const IDLE_SUSPEND_BATTERY_SECS_DEFAULT: u64 = 900;
+
+/// Default idle-suspend threshold on AC power, in seconds
+/// (30 min). Longer than battery: a plugged-in machine is usually
+/// a desktop or a docked laptop someone may come back to.
+/// `0` means never idle-suspend.
+pub const IDLE_SUSPEND_AC_SECS_DEFAULT: u64 = 1800;
+
+/// Env vars overriding the startup idle-suspend thresholds, in
+/// seconds (`0` = never; invalid / over the cap = the default).
+/// Same shape as `SEVYN_IDLE_TIMEOUT_SECS` (see `idle.rs`); the
+/// runtime value is set via the `power-policy-set` bridge op.
+pub const IDLE_SUSPEND_BATTERY_ENV: &str = "SEVYN_IDLE_SUSPEND_BATTERY_SECS";
+pub const IDLE_SUSPEND_AC_ENV: &str = "SEVYN_IDLE_SUSPEND_AC_SECS";
+
+/// Where AC state is read from: one directory per power supply,
+/// each with `type` (`Mains` / `USB` / `Battery` / …) and, for
+/// supplies that can be online, `online` (`1` / `0`).
+pub const POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
+
+/// How often the AC state is re-scanned. The scan is a handful of
+/// small sysfs reads, but `poll_power` runs every backend round —
+/// unplug detection within half a minute is plenty for a threshold
+/// measured in minutes.
+pub const AC_RESCAN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Read a startup idle-suspend threshold from the environment.
+/// `0` means never; invalid / absent / over the cap (one day, the
+/// `idle.rs` cap) = the default.
+pub fn idle_suspend_secs_from_env(var: &str, default: u64) -> u64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&secs| secs <= crate::idle::MAX_IDLE_TIMEOUT_SECS)
+        .unwrap_or(default)
+}
+
 /// The lid policy — the single decision point (see DESIGN.md).
 /// `Clamshell` is the default; it stays awake on an external
 /// display with the internal panel off, and falls back to `Sleep`
@@ -82,6 +135,33 @@ impl LidPolicy {
         match text {
             "sleep" => Some(LidPolicy::Sleep),
             "clamshell" => Some(LidPolicy::Clamshell),
+            _ => None,
+        }
+    }
+}
+
+/// What a lid close does, as set by the user (the `lid_action`
+/// field of `power-policy-set`). This sits **above** `LidPolicy`:
+/// `Suspend` is the historical behavior — the clamshell policy
+/// decides (stay awake on an external display, sleep otherwise);
+/// `Lock` only requests a lock and never suspends; `Ignore` does
+/// nothing at all (the `lid-changed` event still goes out, so the
+/// Shell can react itself). The default is `Suspend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LidActionSetting {
+    Suspend,
+    Lock,
+    Ignore,
+}
+
+impl LidActionSetting {
+    /// Parse a `power-policy-set` `lid_action` value.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "suspend" => Some(LidActionSetting::Suspend),
+            "lock" => Some(LidActionSetting::Lock),
+            "ignore" => Some(LidActionSetting::Ignore),
             _ => None,
         }
     }
@@ -143,6 +223,70 @@ pub fn is_internal_panel(connector: &str) -> bool {
     connector.starts_with("eDP") || connector.starts_with("LVDS")
 }
 
+/// Whether the machine is on AC power, from the power-supply
+/// entries `(type, online)` (pure — unit-tested; `online` is the
+/// trimmed `online` file, `None` when the supply has none):
+///
+/// * any `Mains` / `USB` supply with `online == "1"` → AC;
+/// * supplies exist but none is online (a battery, an unplugged
+///   mains adapter) → battery;
+/// * no supplies at all → AC. A desktop (or a VM, or a sandbox)
+///   reports no power supplies; treating it as battery would pick
+///   the shorter threshold on exactly the machines that never run
+///   out of power, so unknown means the longer, desktop-safe
+///   timeout.
+pub fn ac_online_from_supplies(supplies: &[(&str, Option<&str>)]) -> bool {
+    let any_online = supplies
+        .iter()
+        .any(|(kind, online)| matches!(*kind, "Mains" | "USB") && *online == Some("1"));
+    any_online || supplies.is_empty()
+}
+
+/// Scan a power-supply directory (normally
+/// `/sys/class/power_supply`) and decide AC vs battery. An
+/// unreadable directory means no supplies could be seen, which
+/// `ac_online_from_supplies` reads as AC (desktop-safe). Entries
+/// whose `type` cannot be read are skipped; a supply with no
+/// readable `online` counts as present but not online.
+pub fn scan_ac_online(dir: &std::path::Path) -> bool {
+    let mut owned: Vec<(String, Option<String>)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
+                continue;
+            };
+            let online = std::fs::read_to_string(path.join("online"))
+                .ok()
+                .map(|text| text.trim().to_string());
+            owned.push((kind.trim().to_string(), online));
+        }
+    }
+    let supplies: Vec<(&str, Option<&str>)> = owned
+        .iter()
+        .map(|(kind, online)| (kind.as_str(), online.as_deref()))
+        .collect();
+    ac_online_from_supplies(&supplies)
+}
+
+/// The idle-suspend decision (pure — unit-tested): suspend when
+/// the machine is awake, nothing inhibits idle (a video player
+/// holding an idle inhibitor must never be suspended under), the
+/// threshold for the current power source is non-zero (`0` =
+/// never), and global idle time has reached it. DPMS-off and the
+/// shell-side lock are earlier stages of the same ladder (see the
+/// module docs); by the time this fires the screen is already
+/// dark and the session already locked, so the suspend's lock
+/// grace normally completes instantly.
+pub fn should_idle_suspend(
+    awake: bool,
+    inhibited: bool,
+    idle: Duration,
+    threshold_secs: u64,
+) -> bool {
+    awake && !inhibited && threshold_secs > 0 && idle >= Duration::from_secs(threshold_secs)
+}
+
 /// What the per-round `poll_power` asks the backend to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerAction {
@@ -184,6 +328,32 @@ pub struct PowerState {
     /// (`use_mode` + `reset_state`) on its next round and clears
     /// this. Nested mode just clears it (no modeset exists there).
     pub resume_modeset_pending: bool,
+    /// Idle-suspend threshold on battery, in seconds (`0` =
+    /// never). Startup value from
+    /// `SEVYN_IDLE_SUSPEND_BATTERY_SECS`, runtime value from the
+    /// `power-policy-set` bridge op.
+    pub idle_suspend_battery_secs: u64,
+    /// Idle-suspend threshold on AC power, in seconds (`0` =
+    /// never). Startup value from `SEVYN_IDLE_SUSPEND_AC_SECS`,
+    /// runtime value from the `power-policy-set` bridge op.
+    pub idle_suspend_ac_secs: u64,
+    /// What a lid close does (default `Suspend` — the clamshell
+    /// policy decides). Set via `power-policy-set`.
+    pub lid_action: LidActionSetting,
+    /// Cached AC state (see `scan_ac_online`); starts as AC (the
+    /// desktop-safe reading) and is refreshed by `poll_power` at
+    /// most every `AC_RESCAN_INTERVAL`.
+    pub on_ac: bool,
+    /// When `on_ac` was last scanned (`None` = never; the first
+    /// poll scans).
+    pub last_ac_check: Option<Instant>,
+    /// The power key is currently held. Repeat presses while held
+    /// are ignored, so holding the key through a suspend/resume
+    /// cycle cannot immediately re-suspend the machine.
+    pub power_key_held: bool,
+    /// The sleep key is currently held (same rule as
+    /// `power_key_held`).
+    pub sleep_key_held: bool,
 }
 
 impl Default for PowerState {
@@ -198,6 +368,19 @@ impl Default for PowerState {
             dpms_dirty: false,
             simulated_external: None,
             resume_modeset_pending: false,
+            idle_suspend_battery_secs: idle_suspend_secs_from_env(
+                IDLE_SUSPEND_BATTERY_ENV,
+                IDLE_SUSPEND_BATTERY_SECS_DEFAULT,
+            ),
+            idle_suspend_ac_secs: idle_suspend_secs_from_env(
+                IDLE_SUSPEND_AC_ENV,
+                IDLE_SUSPEND_AC_SECS_DEFAULT,
+            ),
+            lid_action: LidActionSetting::Suspend,
+            on_ac: true,
+            last_ac_check: None,
+            power_key_held: false,
+            sleep_key_held: false,
         }
     }
 }
@@ -278,6 +461,53 @@ impl PowerState {
     pub fn abort_suspend(&mut self) {
         self.phase = SuspendPhase::Awake;
     }
+
+    /// The idle-suspend threshold for the cached power source, in
+    /// seconds (`0` = never).
+    pub fn idle_suspend_threshold_secs(&self) -> u64 {
+        if self.on_ac {
+            self.idle_suspend_ac_secs
+        } else {
+            self.idle_suspend_battery_secs
+        }
+    }
+
+    /// Refresh the cached AC state when the last scan is stale
+    /// (or never happened). Called from `poll_power`; the scan
+    /// itself is `scan_ac_online` over `POWER_SUPPLY_DIR`.
+    pub fn refresh_ac(&mut self, now: Instant) {
+        let stale = self
+            .last_ac_check
+            .map(|last| now.duration_since(last) >= AC_RESCAN_INTERVAL)
+            .unwrap_or(true);
+        if stale {
+            self.on_ac = scan_ac_online(std::path::Path::new(POWER_SUPPLY_DIR));
+            self.last_ac_check = Some(now);
+        }
+    }
+
+    /// A power / sleep key edge arrived. Returns true exactly
+    /// once per physical press — the first press, never a repeat
+    /// while held and never the release — which is when the
+    /// caller requests the suspend. The key is consumed either
+    /// way (see `input.rs`).
+    pub fn suspend_key_edge(&mut self, sleep: bool, pressed: bool) -> bool {
+        let held = if sleep {
+            &mut self.sleep_key_held
+        } else {
+            &mut self.power_key_held
+        };
+        if pressed {
+            if *held {
+                return false;
+            }
+            *held = true;
+            true
+        } else {
+            *held = false;
+            false
+        }
+    }
 }
 
 /// Where the suspend write goes.
@@ -339,6 +569,18 @@ pub struct PowerStateJson {
     pub logind_inhibitor_held: bool,
     /// A resume re-modeset is armed and not yet applied.
     pub resume_modeset_pending: bool,
+    /// Idle-suspend threshold on battery, in seconds (`0` =
+    /// never) — the `power-policy-set` value in effect.
+    pub idle_suspend_battery_secs: u64,
+    /// Idle-suspend threshold on AC power, in seconds (`0` =
+    /// never) — the `power-policy-set` value in effect.
+    pub idle_suspend_ac_secs: u64,
+    /// What a lid close does (`"suspend"` / `"lock"` /
+    /// `"ignore"`) — the `power-policy-set` value in effect.
+    pub lid_action: LidActionSetting,
+    /// The cached AC state the idle-suspend threshold is chosen
+    /// by (refreshed at most every `AC_RESCAN_INTERVAL`).
+    pub on_ac: bool,
 }
 
 /// Build the `power-state` reply body from the state.
@@ -355,6 +597,10 @@ pub fn power_json(state: &GenesisState) -> PowerStateJson {
         logind_connected: state.logind.connected,
         logind_inhibitor_held: state.logind.inhibitor_held,
         resume_modeset_pending: state.power.resume_modeset_pending,
+        idle_suspend_battery_secs: state.power.idle_suspend_battery_secs,
+        idle_suspend_ac_secs: state.power.idle_suspend_ac_secs,
+        lid_action: state.power.lid_action,
+        on_ac: state.power.on_ac,
     }
 }
 
@@ -471,18 +717,43 @@ impl GenesisState {
         self.pending_bridge_events.push(lid_changed_event(closed));
         marker!("LID {}", if closed { "CLOSED" } else { "OPENED" });
         if closed {
-            match lid_close_action(self.power.lid_policy, self.has_external_output()) {
-                LidAction::Suspend => self.request_suspend("lid-closed"),
-                LidAction::ClamshellOff => {
-                    self.power.internal_panel_off = true;
-                    self.power.dpms_dirty = true;
-                    diag!("lid closed (clamshell): internal panel off, staying awake");
+            // The user's lid action sits above the clamshell
+            // policy: `lock` / `ignore` never reach it.
+            match self.power.lid_action {
+                LidActionSetting::Suspend => {
+                    match lid_close_action(self.power.lid_policy, self.has_external_output()) {
+                        LidAction::Suspend => self.request_suspend("lid-closed"),
+                        LidAction::ClamshellOff => {
+                            self.power.internal_panel_off = true;
+                            self.power.dpms_dirty = true;
+                            diag!("lid closed (clamshell): internal panel off, staying awake");
+                        }
+                    }
+                }
+                LidActionSetting::Lock => {
+                    // Lock only: the Shell locks, the machine
+                    // stays awake (idle suspend may still take it
+                    // later — that is the policy working, not the
+                    // lid).
+                    self.queue_lock_requested_event();
+                    marker!("LID CLOSED action=lock");
+                }
+                LidActionSetting::Ignore => {
+                    // Nothing beyond the `lid-changed` event
+                    // already queued above.
+                    marker!("LID CLOSED action=ignore");
                 }
             }
             return;
         }
-        // Opened.
-        if self.power.cancel_suspend() {
+        // Opened. Only a lid-initiated suspend is cancelled by the
+        // lid opening — a power-key / idle / menu suspend pending
+        // in its lock grace is not the lid's to cancel.
+        let lid_suspend_pending = matches!(
+            &self.power.phase,
+            SuspendPhase::PreSuspend { reason, .. } if reason == "lid-closed"
+        );
+        if lid_suspend_pending && self.power.cancel_suspend() {
             // The lid opened during the lock grace: the suspend is
             // off. The `suspending` event already went out, so the
             // Shell learns it was cancelled.
@@ -518,16 +789,84 @@ impl GenesisState {
         self.wants_dpms = Some(false);
     }
 
-    /// The per-round power poll, for the backends' run callbacks
-    /// (same position as `poll_idle_outputs` / `poll_slow_keys`).
-    pub fn poll_power(&mut self) -> PowerAction {
-        self.power.poll(self.is_locked(), Instant::now())
+    /// Apply a `power-policy-set` update: only the provided
+    /// fields change. The bridge validates before calling (values
+    /// over the cap or an unknown lid action are malformed and
+    /// nothing changes), so this only assigns and markers.
+    pub fn apply_power_policy(
+        &mut self,
+        idle_suspend_battery_secs: Option<u64>,
+        idle_suspend_ac_secs: Option<u64>,
+        lid_action: Option<LidActionSetting>,
+    ) {
+        if let Some(secs) = idle_suspend_battery_secs {
+            self.power.idle_suspend_battery_secs = secs;
+        }
+        if let Some(secs) = idle_suspend_ac_secs {
+            self.power.idle_suspend_ac_secs = secs;
+        }
+        if let Some(action) = lid_action {
+            self.power.lid_action = action;
+        }
+        marker!(
+            "POWER POLICY idle_suspend_battery_secs={} idle_suspend_ac_secs={} lid_action={:?}",
+            self.power.idle_suspend_battery_secs,
+            self.power.idle_suspend_ac_secs,
+            self.power.lid_action,
+        );
     }
 
-    /// The lock-grace deadline, when a suspend is pending — what
-    /// the standalone backend arms its one-shot timer on.
+    /// The per-round power poll, for the backends' run callbacks
+    /// (same position as `poll_idle_outputs` / `poll_slow_keys`).
+    /// The idle-suspend policy is evaluated here, before the
+    /// machine poll, so a threshold crossed this round arms the
+    /// lock grace in the same round: global idle time (no input
+    /// on any output) against the AC/battery threshold, held off
+    /// entirely by an idle inhibitor. This is the final stage of
+    /// the idle ladder — DPMS-off (5 min default) and the
+    /// shell-side lock happen first (see the module docs).
+    pub fn poll_power(&mut self) -> PowerAction {
+        let now = Instant::now();
+        if matches!(self.power.phase, SuspendPhase::Awake) {
+            self.power.refresh_ac(now);
+            let threshold = self.power.idle_suspend_threshold_secs();
+            if should_idle_suspend(true, self.idle_inhibited(), self.global_idle(), threshold) {
+                diag!(
+                    "idle suspend: {}s idle >= {threshold}s threshold (on_ac={})",
+                    self.global_idle().as_secs(),
+                    self.power.on_ac,
+                );
+                self.request_suspend("idle");
+            }
+        }
+        self.power.poll(self.is_locked(), now)
+    }
+
+    /// The next instant the standalone backend must wake for
+    /// power: the lock-grace deadline when a suspend is pending,
+    /// else the idle-suspend deadline (last activity + the
+    /// current threshold) when one is armed — what the standalone
+    /// backend arms its one-shot timer on, so a quiet machine
+    /// still reaches idle suspend with no input or client event
+    /// to wake the loop. An idle deadline already past reports
+    /// `None`: `poll_power` ran first this round and either armed
+    /// the grace (the grace deadline wins above) or an inhibitor
+    /// is holding suspend off, and arming a past deadline would
+    /// spin the loop re-firing the timer. The inhibitor release
+    /// is itself an event that wakes the loop and re-arms.
     pub fn power_deadline(&self) -> Option<Instant> {
-        self.power.deadline()
+        if let Some(deadline) = self.power.deadline() {
+            return Some(deadline);
+        }
+        if !matches!(self.power.phase, SuspendPhase::Awake) || !self.idle_inhibitors.is_empty() {
+            return None;
+        }
+        let threshold = self.power.idle_suspend_threshold_secs();
+        if threshold == 0 {
+            return None;
+        }
+        let deadline = self.last_activity + Duration::from_secs(threshold);
+        (deadline > Instant::now()).then_some(deadline)
     }
 
     /// Mark the suspend as happening (the backend calls this just
@@ -739,6 +1078,133 @@ mod tests {
     #[test]
     fn dry_run_writes_nothing() {
         assert!(execute_suspend(&SuspendTarget::DryRun).is_ok());
+    }
+
+    #[test]
+    fn lid_action_setting_parses() {
+        assert_eq!(
+            LidActionSetting::parse("suspend"),
+            Some(LidActionSetting::Suspend)
+        );
+        assert_eq!(
+            LidActionSetting::parse("lock"),
+            Some(LidActionSetting::Lock)
+        );
+        assert_eq!(
+            LidActionSetting::parse("ignore"),
+            Some(LidActionSetting::Ignore)
+        );
+        assert_eq!(LidActionSetting::parse("clamshell"), None);
+        assert_eq!(LidActionSetting::parse(""), None);
+        // The shipped default is the historical behavior.
+        assert_eq!(PowerState::default().lid_action, LidActionSetting::Suspend);
+    }
+
+    #[test]
+    fn ac_detection_from_supplies() {
+        // Mains online: AC, whatever the battery says.
+        assert!(ac_online_from_supplies(&[
+            ("Mains", Some("1")),
+            ("Battery", None),
+        ]));
+        // USB-C power delivery online counts as AC.
+        assert!(ac_online_from_supplies(&[
+            ("USB", Some("1")),
+            ("Battery", None),
+        ]));
+        // Mains present but unplugged, battery present: battery.
+        assert!(!ac_online_from_supplies(&[
+            ("Mains", Some("0")),
+            ("Battery", None),
+        ]));
+        // Battery only: battery.
+        assert!(!ac_online_from_supplies(&[("Battery", None)]));
+        // No supplies at all (desktop / VM): AC — the longer,
+        // desktop-safe threshold.
+        assert!(ac_online_from_supplies(&[]));
+        // A supply with no readable `online` is not online.
+        assert!(!ac_online_from_supplies(&[("Mains", None)]));
+        // One online supply among offline ones wins.
+        assert!(ac_online_from_supplies(&[
+            ("Mains", Some("0")),
+            ("USB", Some("1")),
+        ]));
+    }
+
+    #[test]
+    fn ac_scan_reads_a_supply_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("genesis-power-supply-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Missing directory: unreadable = no supplies = AC.
+        assert!(scan_ac_online(&dir));
+        std::fs::create_dir_all(dir.join("AC")).unwrap();
+        std::fs::create_dir_all(dir.join("BAT0")).unwrap();
+        std::fs::write(dir.join("AC/type"), "Mains\n").unwrap();
+        std::fs::write(dir.join("AC/online"), "0\n").unwrap();
+        std::fs::write(dir.join("BAT0/type"), "Battery\n").unwrap();
+        assert!(!scan_ac_online(&dir));
+        std::fs::write(dir.join("AC/online"), "1\n").unwrap();
+        assert!(scan_ac_online(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn idle_suspend_decision_table() {
+        let idle = Duration::from_secs(900);
+        // Awake, uninhibited, threshold reached: suspend.
+        assert!(should_idle_suspend(true, false, idle, 900));
+        assert!(should_idle_suspend(true, false, idle, 60));
+        // Not yet at the threshold.
+        assert!(!should_idle_suspend(
+            true,
+            false,
+            Duration::from_secs(899),
+            900
+        ));
+        // An inhibitor (video playback) holds it off.
+        assert!(!should_idle_suspend(true, true, idle, 900));
+        // Already suspending / suspended: never re-request.
+        assert!(!should_idle_suspend(false, false, idle, 900));
+        // 0 = never, however long the idle.
+        assert!(!should_idle_suspend(
+            true,
+            false,
+            Duration::from_secs(86_400),
+            0
+        ));
+    }
+
+    #[test]
+    fn idle_suspend_threshold_follows_power_source() {
+        let mut power = PowerState {
+            idle_suspend_battery_secs: 900,
+            idle_suspend_ac_secs: 1800,
+            ..Default::default()
+        };
+        power.on_ac = true;
+        assert_eq!(power.idle_suspend_threshold_secs(), 1800);
+        power.on_ac = false;
+        assert_eq!(power.idle_suspend_threshold_secs(), 900);
+    }
+
+    #[test]
+    fn suspend_key_edge_fires_once_per_press() {
+        let mut power = PowerState::default();
+        // First press fires; repeats while held and the release
+        // do not.
+        assert!(power.suspend_key_edge(false, true));
+        assert!(!power.suspend_key_edge(false, true));
+        assert!(!power.suspend_key_edge(false, true));
+        assert!(!power.suspend_key_edge(false, false));
+        // A fresh press after release fires again.
+        assert!(power.suspend_key_edge(false, true));
+        assert!(!power.suspend_key_edge(false, false));
+        // The sleep key tracks independently of the power key.
+        assert!(power.suspend_key_edge(true, true));
+        assert!(!power.suspend_key_edge(true, true));
+        assert!(!power.suspend_key_edge(true, false));
+        assert!(power.suspend_key_edge(true, true));
     }
 
     #[test]
