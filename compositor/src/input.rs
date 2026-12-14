@@ -2785,8 +2785,22 @@ pub fn dispatch_libinput_event(state: &mut GenesisState, event: InputEvent<Libin
                 },
             );
         }
-        InputEvent::DeviceAdded { device } => {
+        InputEvent::DeviceAdded { mut device } => {
             diag!("input device added: {device:?}");
+            // libinput ships tap-to-click disabled by default; the
+            // compositor must opt each touchpad in. Without this a
+            // tap produces no button event at all (physical click is
+            // hardware and keeps working), which is exactly the
+            // GF65/Mac symptom. Tap-and-drag rides along so a tap
+            // followed by a finger-down drags, matching macOS.
+            let tap_fingers = device.config_tap_finger_count();
+            if tap_fingers > 0 {
+                let tap = device.config_tap_set_enabled(true);
+                let drag = device.config_tap_set_drag_enabled(true);
+                diag!(
+                    "tap-to-click fingers={tap_fingers} enabled={tap:?} drag={drag:?} device={device:?}"
+                );
+            }
             if device.has_capability(InputDeviceCapability::TabletTool) {
                 tablet_device_added(state, TabletDescriptor::from(&device));
             }
