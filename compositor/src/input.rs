@@ -747,6 +747,7 @@ fn route_pointer_motion(
     // deltas alongside the position they belong to. A zero delta
     // (a re-delivered absolute position, or a libinput event with no
     // movement) emits nothing — the client already has that position.
+    let mut sent = false;
     if rel_delta != Point::from((0.0, 0.0)) || rel_unaccel != Point::from((0.0, 0.0)) {
         let relative = RelativeMotionEvent {
             delta: rel_delta,
@@ -755,6 +756,7 @@ fn route_pointer_motion(
         };
         let pointer = state.pointer.clone();
         pointer.relative_motion(state, drag_focus.clone(), &relative);
+        sent = true;
     }
     // No absolute motion while locked: the pointer did not move, and
     // Smithay sends a `wl_pointer.motion` event for every
@@ -771,6 +773,21 @@ fn route_pointer_motion(
         };
         let pointer = state.pointer.clone();
         pointer.motion(state, drag_focus, &event);
+        sent = true;
+    }
+    // wl_pointer.frame after motion (damage-limited present,
+    // 2026-12-14): button and axis already framed their events,
+    // motion never did — so a client pacing work per frame group
+    // (the shell host coalesces pointer motion to one delivery per
+    // frame, latest position wins) only ever flushed on its
+    // dispatch-round backstop, and a dock drag rendered at whatever
+    // rate the dispatch loop happened to turn over instead of one
+    // fresh position per frame. Frame every motion group that sent
+    // an event, exactly as button/axis do. A locked motion with no
+    // relative delta sent nothing and frames nothing.
+    if sent {
+        let pointer = state.pointer.clone();
+        pointer.frame(state);
     }
 }
 
