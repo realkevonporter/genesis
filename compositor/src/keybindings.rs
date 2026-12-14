@@ -2,7 +2,9 @@
 //! The global-keybinding registry (gap unit 19).
 //!
 //! Every chord the compositor claims, in one table: the lock keys
-//! (C10 decision 1), the launcher key (C10 follow-up), the screenshot
+//! (C10 decision 1), the power / sleep keys (a short press
+//! suspends — see `power.rs`), the launcher key (C10 follow-up),
+//! the screenshot
 //! key (Print, gap unit 24), the volume keys (XF86Audio*, gap
 //! unit 25) and the brightness keys (XF86MonBrightness*, gap
 //! unit 27), the snap keys
@@ -46,6 +48,11 @@ pub enum KeyAction {
     /// Open the shell's launcher (bridge event
     /// `launcher-requested` — the Shell acts on it).
     Launcher,
+    /// Suspend the machine (a short press of the power or sleep
+    /// key — see `power.rs`). Consumed, never forwarded to
+    /// clients, and it fires even while locked or modal: putting
+    /// a locked machine to sleep is the point of the key.
+    Suspend(SuspendKey),
     /// Take a screenshot (bridge event `screenshot-requested` —
     /// the Shell runs unit 23's `sevyn screenshot`; Genesis stays a
     /// key router, it does not write user files).
@@ -73,6 +80,24 @@ pub enum KeyAction {
     WorkspaceSwitch { left: bool },
     /// Move the focused window to the adjacent workspace.
     WorkspaceMove { left: bool },
+}
+
+/// Which suspend key fired. The suspend reason carries the name
+/// (`"power-key"` / `"sleep-key"` — the `suspending` bridge event
+/// and the `SUSPENDING` marker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspendKey {
+    Power,
+    Sleep,
+}
+
+impl SuspendKey {
+    pub fn reason(self) -> &'static str {
+        match self {
+            SuspendKey::Power => "power-key",
+            SuspendKey::Sleep => "sleep-key",
+        }
+    }
 }
 
 /// Which volume key fired (gap unit 25). The bridge event carries
@@ -154,6 +179,30 @@ pub static KEYBINDINGS: &[Keybinding] = &[
         action: KeyAction::Lock,
         bypass_conflict: true,
         label: "super+l",
+    },
+    // Power / sleep keys: XF86PowerOff (evdev KEY_POWER) and
+    // XF86Sleep (evdev KEY_SLEEP), no modifiers, exact. A
+    // lock-style bypass, and stronger: the dispatch fires them
+    // before the locked and modal branches and swallows the
+    // release too — a power key is never a client's key, and
+    // holding it must not re-suspend after resume (the held-edge
+    // tracking in `power.rs` ignores repeats). Short press =
+    // sleep; there is no long-press action. `input.rs` also
+    // matches the raw evdev codes, for keymaps that do not map
+    // these keysyms.
+    Keybinding {
+        mods: m(false, false, false, false),
+        keysym: Keysym::XF86_PowerOff,
+        action: KeyAction::Suspend(SuspendKey::Power),
+        bypass_conflict: true,
+        label: "xf86power-off",
+    },
+    Keybinding {
+        mods: m(false, false, false, false),
+        keysym: Keysym::XF86_Sleep,
+        action: KeyAction::Suspend(SuspendKey::Sleep),
+        bypass_conflict: true,
+        label: "xf86sleep",
     },
     // Launcher key (C10 follow-up, Kevon 2026-12-06): Cmd+Space
     // opens the shell's Spotlight. A lock-style bypass, not an
@@ -415,6 +464,35 @@ mod tests {
         assert!(match_keybinding(Keysym::q, &mods(true, false, false, true))
             .map(|b| b.bypass_conflict)
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn suspend_keys_are_exact() {
+        assert_eq!(
+            action(Keysym::XF86_PowerOff, false, false, false, false),
+            Some(KeyAction::Suspend(SuspendKey::Power))
+        );
+        assert_eq!(
+            action(Keysym::XF86_Sleep, false, false, false, false),
+            Some(KeyAction::Suspend(SuspendKey::Sleep))
+        );
+        // Any modifier held: not the power / sleep key.
+        assert_eq!(
+            action(Keysym::XF86_PowerOff, true, false, false, false),
+            None
+        );
+        assert_eq!(action(Keysym::XF86_Sleep, false, false, true, false), None);
+        assert_eq!(
+            action(Keysym::XF86_PowerOff, false, false, false, true),
+            None
+        );
+        for keysym in [Keysym::XF86_PowerOff, Keysym::XF86_Sleep] {
+            assert!(match_keybinding(keysym, &mods(false, false, false, false))
+                .map(|b| b.bypass_conflict)
+                .unwrap_or(false));
+        }
+        assert_eq!(SuspendKey::Power.reason(), "power-key");
+        assert_eq!(SuspendKey::Sleep.reason(), "sleep-key");
     }
 
     #[test]
@@ -683,7 +761,7 @@ mod tests {
             }
         }
         // The table claims exactly the chords it documents.
-        assert_eq!(KEYBINDINGS.len(), 23);
+        assert_eq!(KEYBINDINGS.len(), 25);
     }
 
     #[test]

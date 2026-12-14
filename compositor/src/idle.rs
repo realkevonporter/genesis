@@ -60,7 +60,11 @@
 //! hold the display on forever — Smithay only calls `uninhibit` on
 //! an explicit `Destroy` request, so the prune is the safety net.
 //! An inhibitor holds ALL outputs on (it is seat-global, like the
-//! notifier) — per-output inhibit is not a protocol concept.
+//! notifier) — per-output inhibit is not a protocol concept. It
+//! also holds off **idle suspend** (the final stage of the idle
+//! ladder, in `power.rs`): DPMS-off here and the shell-side lock
+//! happen first, and only a machine idle far longer than either,
+//! with nothing inhibiting, suspends itself.
 
 use std::time::{Duration, Instant};
 
@@ -386,6 +390,23 @@ impl GenesisState {
         self.idle_inhibitors
             .retain(|inhibitor| inhibitor.id() != surface.id());
         self.prune_inhibitors();
+    }
+
+    /// Whether idle is currently inhibited, after pruning dead
+    /// inhibitor surfaces. The idle-suspend policy (`power.rs`)
+    /// consults this every round: a video player holding an
+    /// inhibitor must never be suspended under.
+    pub fn idle_inhibited(&mut self) -> bool {
+        self.prune_inhibitors();
+        !self.idle_inhibitors.is_empty()
+    }
+
+    /// Global idle time: how long since the last input activity
+    /// on any output (the seat-global clock every input choke
+    /// point resets). The idle-suspend policy's clock; DPMS uses
+    /// the per-output clocks instead.
+    pub fn global_idle(&self) -> Duration {
+        self.last_activity.elapsed()
     }
 
     /// Drop inhibitors whose surfaces are dead (client gone without

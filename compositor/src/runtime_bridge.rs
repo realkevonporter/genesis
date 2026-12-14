@@ -300,6 +300,20 @@ struct BridgeRequest {
     /// The suspend reason, for `power-suspend` only (free text;
     /// defaults to `"bridge"`).
     reason: Option<String>,
+    /// The idle-suspend threshold on battery in seconds, for
+    /// `power-policy-set` only. `0` means never idle-suspend on
+    /// battery; refused above `MAX_IDLE_TIMEOUT_SECS` (one day).
+    /// Absent keeps the current value.
+    idle_suspend_battery_secs: Option<u64>,
+    /// The idle-suspend threshold on AC power in seconds, for
+    /// `power-policy-set` only. `0` means never idle-suspend on
+    /// AC; refused above `MAX_IDLE_TIMEOUT_SECS` (one day).
+    /// Absent keeps the current value.
+    idle_suspend_ac_secs: Option<u64>,
+    /// What a lid close does, for `power-policy-set` only
+    /// (`"suspend"` / `"lock"` / `"ignore"`). Absent keeps the
+    /// current value.
+    lid_action: Option<String>,
     /// The remote session id, for `remote-revoke` only.
     remote_session: Option<u64>,
     /// HDR signalling on / off, for `color-set` only.
@@ -493,8 +507,9 @@ struct BridgeResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     accessibility: Option<crate::accessibility::AccessibilityStateJson>,
     /// The power state, for the `power-state` / `power-suspend` /
-    /// `power-lid-policy` / `lid-simulate` ops only (Phase C15):
-    /// lid, policy, phase, counts, DPMS.
+    /// `power-lid-policy` / `power-policy-set` / `lid-simulate`
+    /// ops only (Phase C15): lid, policy, phase, counts, DPMS,
+    /// idle-suspend thresholds, lid action, AC state.
     #[serde(skip_serializing_if = "Option::is_none")]
     power: Option<crate::power::PowerStateJson>,
     /// The remote sessions, for the `remote-state` /
@@ -3017,12 +3032,15 @@ fn handle_bridge_request(
         }
         // Power / lid (Phase C15, see `power.rs`):
         // `{"v": 1, "op": "power-state"}` reports the lid, policy,
-        // phase, counts and DPMS; `power-suspend` (optional
+        // phase, counts, DPMS, the idle-suspend thresholds, the
+        // lid action and the AC state; `power-suspend` (optional
         // `"reason"`) requests a suspend (the system-menu path);
         // `power-lid-policy` (`"policy": "sleep" | "clamshell"`)
-        // sets the lid policy; `lid-simulate` (`"closed": bool`,
-        // optional `"external": bool`) injects a lid event — test
-        // only, gated on `SEVYN_TEST_LID=1`.
+        // sets the lid policy; `power-policy-set` sets the
+        // idle-suspend policy and lid action (below);
+        // `lid-simulate` (`"closed": bool`, optional
+        // `"external": bool`) injects a lid event — test only,
+        // gated on `SEVYN_TEST_LID=1`.
         "power-state" => Some(BridgeResponse::power_ok(
             "power-state",
             crate::power::power_json(state),
@@ -3046,6 +3064,48 @@ fn handle_bridge_request(
             state.power.lid_policy = policy;
             Some(BridgeResponse::power_ok(
                 "power-lid-policy",
+                crate::power::power_json(state),
+            ))
+        }
+        // The idle-suspend policy + lid action (see `power.rs`):
+        // `{"v": 1, "op": "power-policy-set",
+        // "idle_suspend_battery_secs": 900,
+        // "idle_suspend_ac_secs": 1800, "lid_action": "suspend"}`.
+        // Every field is optional — only the provided fields
+        // change, so Settings can send one setting at a time (an
+        // empty set is a no-op that still replies with the power
+        // state). `0` seconds means never idle-suspend on that
+        // power source. An unknown `lid_action` or a threshold
+        // over the one-day cap is "malformed request" and nothing
+        // changes (all fields are validated before any applies).
+        "power-policy-set" => {
+            let lid_action = match request.lid_action.as_deref() {
+                None => None,
+                Some(text) => match crate::power::LidActionSetting::parse(text) {
+                    Some(action) => Some(action),
+                    None => {
+                        return Some(BridgeResponse::err("power-policy-set", "malformed request"));
+                    }
+                },
+            };
+            for secs in [
+                request.idle_suspend_battery_secs,
+                request.idle_suspend_ac_secs,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if secs > crate::idle::MAX_IDLE_TIMEOUT_SECS {
+                    return Some(BridgeResponse::err("power-policy-set", "malformed request"));
+                }
+            }
+            state.apply_power_policy(
+                request.idle_suspend_battery_secs,
+                request.idle_suspend_ac_secs,
+                lid_action,
+            );
+            Some(BridgeResponse::power_ok(
+                "power-policy-set",
                 crate::power::power_json(state),
             ))
         }
