@@ -1599,16 +1599,55 @@ pub fn send_frames(state: &GenesisState, time: u32) {
     }
 }
 
-/// Whether a window mapped in the space is visible on `output`:
+/// Whether a window mapped in the space is released (frame
+/// callback + presentation feedback) by `output`'s VBlank:
 /// Smithay's own overlap answer (`outputs_for_element`), so mirror
 /// (every output at the origin) reports every output and extend
-/// reports only the outputs the window actually overlaps. Pure
-/// decision over the reported set — unit-tested below.
-fn window_visible_on(
+/// reports only the outputs the window actually overlaps.
+///
+/// An EMPTY reported set falls back to the primary output. That is
+/// the regression this guards: `outputs_for_element` reads the
+/// per-element output map that only `Space::refresh()` populates,
+/// and the DRM backend never refreshed — so every mapped window
+/// reported no outputs, no VBlank ever released it, and apps drew
+/// one frame then stalled forever (shell layer surfaces, released
+/// unconditionally, stayed alive). The DRM loop now refreshes
+/// every round, but the fallback keeps a mapped window releasable
+/// even if the map is ever stale again — and covers a window
+/// genuinely off every output in extend, which must not stall
+/// either. It mirrors the primary fallback in
+/// `fractional_scale::output_for_surface`. A window reported on
+/// some OTHER output is never stolen by the primary: extend
+/// windows keep their own output's pacing. Pure decision over the
+/// reported set — unit-tested below against a real unrefreshed
+/// `Space`.
+fn window_released_on(
     reported: &[smithay::output::Output],
     output: &smithay::output::Output,
+    is_primary: bool,
 ) -> bool {
+    if reported.is_empty() {
+        if is_primary {
+            log_unreported_window_fallback_once();
+        }
+        return is_primary;
+    }
     reported.iter().any(|candidate| candidate == output)
+}
+
+/// Bounded logging for the unreported-window fallback above: one
+/// line per process, never one per frame. If this fires in the
+/// field, the space's output map was stale at VBlank time — the
+/// fallback saved the client, but the refresh path wants a look.
+fn log_unreported_window_fallback_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        crate::diag!(
+            "FRAME CALLBACK FALLBACK: mapped window reported no outputs; \
+             releasing on the primary output (space output map stale?)"
+        );
+    }
 }
 
 /// Send `wl_surface.frame` callbacks for the surfaces presented on
@@ -1622,8 +1661,10 @@ fn window_visible_on(
 /// surfaces visible on it; draining the callback list makes the
 /// first presenting output win for a mirrored surface, so no surface
 /// is released twice for one frame. A toplevel not mapped in the
-/// space (minimised / unmapped) is released by the primary output
-/// only, so it can never stall waiting for an output it is not on.
+/// space (minimised / unmapped) — and a mapped window the space
+/// reports on no output (see `window_released_on`) — is released by
+/// the primary output only, so it can never stall waiting for an
+/// output it is not on.
 /// While locked, only the lock surface rendered on this output is
 /// released.
 pub fn send_frames_for_output(state: &GenesisState, output: &smithay::output::Output, time: u32) {
@@ -1640,7 +1681,7 @@ pub fn send_frames_for_output(state: &GenesisState, output: &smithay::output::Ou
             continue;
         };
         mapped.insert(surface.id());
-        if window_visible_on(&state.space.outputs_for_element(window), output) {
+        if window_released_on(&state.space.outputs_for_element(window), output, is_primary) {
             send_frames_surface_tree(&surface, time);
         }
     }
@@ -2093,9 +2134,11 @@ pub fn send_presentation_feedback(state: &GenesisState) {
 /// visible on this output are `presented` on it, at its refresh;
 /// while locked the lock surface rendered here is presented and the
 /// hidden toplevels/layers are discarded (draining makes the first
-/// presenting output resolve them). Unmapped toplevels resolve on
-/// the primary output, mirroring the frame-callback rule, so no
-/// feedback callback can wait forever on an output it is not on.
+/// presenting output resolve them). Unmapped toplevels — and mapped
+/// windows reported on no output (see `window_released_on`) —
+/// resolve on the primary output, mirroring the frame-callback
+/// rule, so no feedback callback can wait forever on an output it
+/// is not on.
 pub fn send_presentation_feedback_for_output(
     state: &GenesisState,
     output: &smithay::output::Output,
@@ -2119,7 +2162,7 @@ pub fn send_presentation_feedback_for_output(
             continue;
         };
         mapped.insert(surface.id());
-        if window_visible_on(&state.space.outputs_for_element(window), output) {
+        if window_released_on(&state.space.outputs_for_element(window), output, is_primary) {
             send_presentation_for_surface(&surface, true, output, time, refresh, seq);
         }
     }
@@ -2214,5 +2257,152 @@ mod tests {
         // hidden even when no client cursor rendered.
         assert!(!default_cursor_needed(true, false));
         assert!(!default_cursor_needed(true, true));
+    }
+
+    // --- Frame-callback release regression (the 13632cb freeze) ---
+    //
+    // A real `Space` with a mapped element, deliberately NOT
+    // refreshed: exactly the standalone DRM state that froze every
+    // app window after its first frame. `Window` needs a live
+    // Wayland client, so the element is a minimal `SpaceElement`
+    // stand-in — the space mechanics under test (the per-element
+    // output map `outputs_for_element` reads, and `refresh()`
+    // populating it) are Smithay's own, not the stand-in's. The
+    // decision under test is shared by the frame-callback and
+    // presentation-feedback release paths.
+
+    #[derive(Clone, PartialEq)]
+    struct FrameCallbackTestElement {
+        bbox: Rectangle<i32, Logical>,
+    }
+
+    impl smithay::utils::IsAlive for FrameCallbackTestElement {
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    impl smithay::desktop::space::SpaceElement for FrameCallbackTestElement {
+        fn bbox(&self) -> Rectangle<i32, Logical> {
+            self.bbox
+        }
+        fn is_in_input_region(&self, _point: &Point<f64, Logical>) -> bool {
+            true
+        }
+        fn set_activate(&self, _activated: bool) {}
+        fn output_enter(
+            &self,
+            _output: &smithay::output::Output,
+            _overlap: Rectangle<i32, Logical>,
+        ) {
+        }
+        fn output_leave(&self, _output: &smithay::output::Output) {}
+    }
+
+    fn frame_callback_test_output(name: &str) -> smithay::output::Output {
+        let output = smithay::output::Output::new(
+            name.to_string(),
+            smithay::output::PhysicalProperties {
+                size: Size::from((320, 200)),
+                subpixel: smithay::output::Subpixel::Unknown,
+                make: "SevynOS".to_string(),
+                model: "frame-callback test".to_string(),
+            },
+        );
+        output.change_current_state(
+            Some(smithay::output::Mode {
+                size: Size::from((1280, 800)),
+                refresh: 60_000,
+            }),
+            None,
+            None,
+            None,
+        );
+        output
+    }
+
+    #[test]
+    fn frame_callback_unrefreshed_space_releases_mapped_window_on_primary() {
+        let primary = frame_callback_test_output("primary");
+        let secondary = frame_callback_test_output("secondary");
+        let mut space = smithay::desktop::Space::default();
+        space.map_output(&primary, (0, 0));
+        space.map_output(&secondary, (1280, 0));
+        let window = FrameCallbackTestElement {
+            bbox: Rectangle::new(Point::from((100, 100)), Size::from((400, 300))),
+        };
+        space.map_element(window.clone(), (100, 100), false);
+
+        // The regression condition: mapped and overlapping the
+        // primary, but no refresh() has run, so the space reports
+        // it on NO output. The old rule released it nowhere and
+        // the client stalled after one frame.
+        let reported = space.outputs_for_element(&window);
+        assert!(
+            reported.is_empty(),
+            "unrefreshed space must report no outputs (the regression condition)"
+        );
+        assert!(
+            window_released_on(&reported, &primary, true),
+            "unreported mapped window must release on the primary"
+        );
+        assert!(
+            !window_released_on(&reported, &secondary, false),
+            "unreported mapped window must not release on a secondary"
+        );
+
+        // The other half of the fix: refresh() populates the map,
+        // and the window then releases on its real output only.
+        space.refresh();
+        let reported = space.outputs_for_element(&window);
+        assert_eq!(reported, vec![primary.clone()]);
+        assert!(window_released_on(&reported, &primary, true));
+        assert!(!window_released_on(&reported, &secondary, false));
+    }
+
+    #[test]
+    fn frame_callback_window_reported_on_secondary_is_not_stolen_by_primary() {
+        // Extend: a window the space reports on the secondary must
+        // keep the secondary's pacing — the empty-set fallback must
+        // not pull it onto the primary.
+        let primary = frame_callback_test_output("primary");
+        let secondary = frame_callback_test_output("secondary");
+        let reported = vec![secondary.clone()];
+        assert!(!window_released_on(&reported, &primary, true));
+        assert!(window_released_on(&reported, &secondary, false));
+    }
+
+    #[test]
+    fn frame_callback_mirror_window_releases_once_across_outputs() {
+        // Mirror: both outputs at the origin, so after refresh the
+        // window is reported on both and BOTH VBlanks pass the
+        // decision. No double release: both release paths drain
+        // the callback list (`frame_callbacks.drain(..)` /
+        // `mem::take` of the feedback callbacks), so the first
+        // presenting output wins and the second finds nothing.
+        // Model that drain here: one pending callback, released
+        // exactly once across both outputs.
+        let primary = frame_callback_test_output("primary");
+        let secondary = frame_callback_test_output("secondary");
+        let mut space = smithay::desktop::Space::default();
+        space.map_output(&primary, (0, 0));
+        space.map_output(&secondary, (0, 0));
+        let window = FrameCallbackTestElement {
+            bbox: Rectangle::new(Point::from((100, 100)), Size::from((400, 300))),
+        };
+        space.map_element(window.clone(), (100, 100), false);
+        space.refresh();
+        let reported = space.outputs_for_element(&window);
+        assert_eq!(reported.len(), 2, "mirror reports every output");
+
+        let mut pending = 1;
+        let mut released = 0;
+        for (output, is_primary) in [(&primary, true), (&secondary, false)] {
+            if window_released_on(&reported, output, is_primary) {
+                released += pending;
+                pending = 0;
+            }
+        }
+        assert_eq!(released, 1, "one frame, one release, however many outputs");
     }
 }
