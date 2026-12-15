@@ -767,6 +767,19 @@ fn recovery_backoff(attempts: u32) -> Duration {
     Duration::from_secs(1u64 << shift)
 }
 
+/// Earliest instant the next watchdog recovery may run after an
+/// attempt (failed OR successful): `now + recovery_backoff`. A
+/// successful recovery used to set no deadline, so an output whose
+/// VBlank stays lost after every reset re-modeset — blacking the
+/// screen — once per recovery budget (1–2 s) forever. Bounding
+/// the success path too spaces repeated resets 1 s, 2 s, 4 s,
+/// then 8 s apart; any presented frame (VBlank) clears the
+/// attempt count and the deadline, so a transient loss that
+/// recovers and presents is never delayed. Pure — unit-tested.
+fn next_recovery_deadline(now: Instant, attempts: u32) -> Instant {
+    now + recovery_backoff(attempts)
+}
+
 /// The pacing decision for one output: `pending_age` is how long
 /// its queued frame has awaited a page-flip (`None` = no flip
 /// outstanding). Pure — the unit tests pin the boundaries. The
@@ -3244,10 +3257,11 @@ where
 /// have corrupted — re-apply its mode, and force the next frame
 /// full-damage with cleared buffer ages. On success the pacing
 /// state is abandoned and the caller renders one fresh frame onto
-/// the reset compositor. On failure the flip stays outstanding,
-/// the attempt count grows, and the next recovery waits out its
-/// backoff — a dead output is reset at a bounded rate, never
-/// modeset-spammed, and never rendered over.
+/// the reset compositor. On failure the flip stays outstanding.
+/// Either way the attempt count grows and the next recovery waits
+/// out its backoff (`next_recovery_deadline`) — a dead output is
+/// reset at a bounded rate, never modeset-spammed, and never
+/// rendered over.
 fn recover_output(output: &mut DrmOutput, now: Instant) -> bool {
     output.recovery_attempts = output.recovery_attempts.saturating_add(1);
     let attempt = output.recovery_attempts;
@@ -3272,6 +3286,13 @@ fn recover_output(output: &mut DrmOutput, now: Instant) -> bool {
             output.compositor.reset_buffer_ages();
             output.compositor.reset_buffers();
             output.abandon_flip();
+            // Bound the NEXT recovery even though this one
+            // succeeded (see `next_recovery_deadline`): if the
+            // fresh frame's VBlank is lost too, the reset that
+            // follows waits out the backoff instead of blacking
+            // the output once per recovery budget. Set after
+            // `abandon_flip`, which clears the deadline.
+            output.next_recovery_at = Some(next_recovery_deadline(now, attempt));
             output.redraw_pending = true;
             marker!(
                 "FRAME WATCHDOG RECOVERED output={} attempt={attempt} reset=clear+modeset",
@@ -3281,7 +3302,7 @@ fn recover_output(output: &mut DrmOutput, now: Instant) -> bool {
         }
         Err(err) => {
             let backoff = recovery_backoff(attempt);
-            output.next_recovery_at = Some(now + backoff);
+            output.next_recovery_at = Some(next_recovery_deadline(now, attempt));
             diag!(
                 "FRAME WATCHDOG output={} recovery attempt={attempt} failed ({err}); retry in {}ms, still not rendering over the flip",
                 output.output.name(),
@@ -5539,6 +5560,20 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
         data.state.drain_client_events();
         data.state.reconcile_surfaces();
         data.state.prune_lock_surfaces();
+        // Refresh the space every round, before any render or
+        // flush: this populates each mapped window's output map
+        // (what `outputs_for_element` reads) and sends output
+        // enter/leave. The DRM backend never called it — only the
+        // nested backend did, on resize — so when frame callbacks
+        // moved to per-output VBlank release, every mapped window
+        // reported no outputs, no VBlank released it, and apps
+        // froze after their first frame while the shell (layer
+        // surfaces, released unconditionally) stayed alive.
+        // Smithay's own guidance: refresh periodically, at best
+        // before every Wayland socket flush. The primary-output
+        // fallback in `window_released_on` (render.rs) is the
+        // belt to this braces.
+        data.state.space.refresh();
         if let Some(logind) = data.logind.as_mut() {
             logind.poll(&mut data.state);
         }
@@ -6256,6 +6291,19 @@ mod tests {
         assert_eq!(recovery_backoff(3), Duration::from_secs(4));
         assert_eq!(recovery_backoff(4), Duration::from_secs(8));
         assert_eq!(recovery_backoff(100), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn recovery_backoff_deadline_bounds_successful_recoveries_too() {
+        // The deadline `recover_output` now sets on the success
+        // path as well as the failure path: repeated resets of an
+        // output whose VBlank stays lost space out 1 s, 2 s, 4 s,
+        // then 8 s, instead of blacking once per recovery budget.
+        let now = Instant::now();
+        assert_eq!(next_recovery_deadline(now, 1), now + Duration::from_secs(1));
+        assert_eq!(next_recovery_deadline(now, 2), now + Duration::from_secs(2));
+        assert_eq!(next_recovery_deadline(now, 3), now + Duration::from_secs(4));
+        assert_eq!(next_recovery_deadline(now, 9), now + Duration::from_secs(8));
     }
 
     #[test]

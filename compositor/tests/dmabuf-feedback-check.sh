@@ -8,8 +8,11 @@
 # clients allocate buffers every renderer can import), the frame
 # pacing decisions (never render over an outstanding flip;
 # watchdog wait vs recovery), the renderer policy (nouveau never
-# gets GLES), and the rounded-shader format fallback. The nested
-# checks run unchanged as the regression gate — these paths live
+# gets GLES), the rounded-shader format fallback, and the
+# frame-callback release decision (a mapped window in an
+# unrefreshed space must still release on the primary - the
+# frozen-apps regression). The nested checks
+# run unchanged as the regression gate — these paths live
 # in the DRM standalone backend, so nested mode cannot observe
 # them; the MacBook/GF65 re-test is the on-device proof.
 #
@@ -25,4 +28,5 @@ cargo test --locked renderer_policy
 cargo test --locked rounded_shader
 cargo test --locked shader_fades
 cargo test --locked rounded_color_frag
+cargo test --locked frame_callback
 echo "DMABUF FEEDBACK CHECK: PASS"
