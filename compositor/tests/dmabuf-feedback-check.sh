@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# dmabuf-feedback-check.sh — the dmabuf-feedback check (HDMI defect 1).
+# dmabuf-feedback-check.sh — the HDMI/MacBook unit-test check.
 #
-# Runs the dmabuf-feedback unit tests in the compositor: the
-# intersection of all claimed devices' dmabuf formats (the feedback
-# clients allocate against), the Linear-only fallback for an empty
-# intersection, and the single-device identity. CI never runs `cargo
-# test` otherwise, so this script is the CI gate for the intersection
-# logic. The nested checks run unchanged as the regression gate — the
-# feedback is built only in the DRM standalone path, so nested mode
-# cannot observe it; the GF65 re-test (apps visible on the TV in
-# mirror and extend) is the on-device proof.
+# Runs the unit tests CI otherwise never runs (`cargo test` is not
+# a CI step): the dmabuf-feedback intersection (HDMI defect 1 —
+# clients allocate buffers every renderer can import), the frame
+# pacing decisions (never render over an outstanding flip;
+# watchdog wait vs recovery), the renderer policy (nouveau never
+# gets GLES), and the rounded-shader format fallback. The nested
+# checks run unchanged as the regression gate — these paths live
+# in the DRM standalone backend, so nested mode cannot observe
+# them; the MacBook/GF65 re-test is the on-device proof.
 #
 # Usage (from the repo root):
 #   compositor/tests/dmabuf-feedback-check.sh
@@ -19,4 +19,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --locked dmabuf_feedback
+cargo test --locked frame_pacing
+cargo test --locked recovery_backoff
+cargo test --locked renderer_policy
+cargo test --locked rounded_shader
+cargo test --locked shader_fades
+cargo test --locked rounded_color_frag
 echo "DMABUF FEEDBACK CHECK: PASS"

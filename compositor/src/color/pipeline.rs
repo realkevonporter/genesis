@@ -806,15 +806,16 @@ pub fn color_frag() -> String {
 
 /// The rounded-corner shader with the color conversion injected: the snippet
 /// after `varying vec2 v_coords;` and the `color_convert` call before the
-/// corner fade (the fade multiplies alpha, and the conversion un-premultiplies
-/// by it — converting after the fade would over-brighten the corners).
+/// corner fade (the fade multiplies the whole premultiplied colour, and the
+/// conversion un-premultiplies by alpha — converting after the fade would
+/// over-brighten the corners).
 /// Returns `None` when the rounded shader's markers have drifted, so the
 /// caller can fall back to the plain rounded program instead of compiling a
 /// shader that silently skips the conversion.
 pub fn rounded_color_frag() -> Option<String> {
     let rounded = crate::rounded::ROUNDED_FRAG;
     if !rounded.contains("varying vec2 v_coords;")
-        || !rounded.contains("    color.a *= 1.0 - smoothstep(0.0, 1.0, d);")
+        || !rounded.contains("    color *= 1.0 - smoothstep(0.0, 1.0, d);")
     {
         return None;
     }
@@ -824,8 +825,8 @@ pub fn rounded_color_frag() -> Option<String> {
         1,
     );
     Some(with_snippet.replacen(
-        "    color.a *= 1.0 - smoothstep(0.0, 1.0, d);",
-        "    color = color_convert(color);\n    color.a *= 1.0 - smoothstep(0.0, 1.0, d);",
+        "    color *= 1.0 - smoothstep(0.0, 1.0, d);",
+        "    color = color_convert(color);\n    color *= 1.0 - smoothstep(0.0, 1.0, d);",
         1,
     ))
 }
@@ -1500,10 +1501,10 @@ mod tests {
         assert!(frag.contains("uniform mat3 u_matrix;"));
         assert!(frag.contains("color = color_convert(color);"));
         // The conversion runs before the corner fade (the fade multiplies
-        // alpha, and the conversion un-premultiplies by it).
+        // the premultiplied colour, and the conversion un-premultiplies).
         let convert = frag.find("color = color_convert(color);").unwrap();
         let fade = frag
-            .find("color.a *= 1.0 - smoothstep(0.0, 1.0, d);")
+            .find("color *= 1.0 - smoothstep(0.0, 1.0, d);")
             .unwrap();
         assert!(convert < fade);
         // The rounded fade is still there.
