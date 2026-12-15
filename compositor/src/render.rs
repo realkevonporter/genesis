@@ -1599,6 +1599,64 @@ pub fn send_frames(state: &GenesisState, time: u32) {
     }
 }
 
+/// Whether a window mapped in the space is visible on `output`:
+/// Smithay's own overlap answer (`outputs_for_element`), so mirror
+/// (every output at the origin) reports every output and extend
+/// reports only the outputs the window actually overlaps. Pure
+/// decision over the reported set — unit-tested below.
+fn window_visible_on(
+    reported: &[smithay::output::Output],
+    output: &smithay::output::Output,
+) -> bool {
+    reported.iter().any(|candidate| candidate == output)
+}
+
+/// Send `wl_surface.frame` callbacks for the surfaces presented on
+/// ONE output (the DRM backend's VBlank path). The old round-based
+/// rule — every surface, when ANY output queued a frame — fired
+/// callbacks for frames that had not scanned out, and at the fastest
+/// output's rate: on the 2012 MacBook (LVDS + gmux/nouveau HDMI) a
+/// client could be told to draw again before either flip landed,
+/// feeding the render-over-outstanding-flip cycle that overwrote
+/// queued frames. Now each output's VBlank releases exactly the
+/// surfaces visible on it; draining the callback list makes the
+/// first presenting output win for a mirrored surface, so no surface
+/// is released twice for one frame. A toplevel not mapped in the
+/// space (minimised / unmapped) is released by the primary output
+/// only, so it can never stall waiting for an output it is not on.
+/// While locked, only the lock surface rendered on this output is
+/// released.
+pub fn send_frames_for_output(state: &GenesisState, output: &smithay::output::Output, time: u32) {
+    if state.is_locked() {
+        if let Some((surface, _)) = state.lock_surface_for_output(output) {
+            send_frames_surface_tree(&surface, time);
+        }
+        return;
+    }
+    let is_primary = state.outputs.first() == Some(output);
+    let mut mapped: HashSet<smithay::reexports::wayland_server::backend::ObjectId> = HashSet::new();
+    for window in state.space.elements() {
+        let Some(surface) = window.wl_surface() else {
+            continue;
+        };
+        mapped.insert(surface.id());
+        if window_visible_on(&state.space.outputs_for_element(window), output) {
+            send_frames_surface_tree(&surface, time);
+        }
+    }
+    if is_primary {
+        for toplevel in state.xdg_shell_state.toplevel_surfaces() {
+            if !mapped.contains(&toplevel.wl_surface().id()) {
+                send_frames_surface_tree(toplevel.wl_surface(), time);
+            }
+        }
+    }
+    let layer_map = layer_map_for_output(output);
+    for layer in layer_map.layers() {
+        send_frames_surface_tree(layer.wl_surface(), time);
+    }
+}
+
 /// Collect the render elements for the popups of every mapped window
 /// and every mapped layer surface, positioned above their parent
 /// toplevel / layer. Popups render above their parent; the scene
@@ -1933,7 +1991,11 @@ fn default_cursor_needed(cursor_hidden: bool, client_cursor_rendered: bool) -> b
 
 /// The output's refresh period, for presentation-time feedback.
 fn output_refresh(state: &GenesisState) -> Refresh {
-    match state.output.current_mode().map(|mode| mode.refresh) {
+    output_refresh_for(&state.output)
+}
+
+fn output_refresh_for(output: &smithay::output::Output) -> Refresh {
+    match output.current_mode().map(|mode| mode.refresh) {
         Some(refresh_mhz) if refresh_mhz > 0 => Refresh::Fixed(std::time::Duration::from_nanos(
             1_000_000_000_000 / refresh_mhz as u64,
         )),
@@ -2023,6 +2085,61 @@ pub fn send_presentation_feedback(state: &GenesisState) {
 
     for surface in surfaces {
         send_presentation_for_surface(&surface, true, output, time, refresh, seq);
+    }
+}
+
+/// Presentation-time feedback for ONE output's presented frame (the
+/// DRM VBlank path, beside `send_frames_for_output`): surfaces
+/// visible on this output are `presented` on it, at its refresh;
+/// while locked the lock surface rendered here is presented and the
+/// hidden toplevels/layers are discarded (draining makes the first
+/// presenting output resolve them). Unmapped toplevels resolve on
+/// the primary output, mirroring the frame-callback rule, so no
+/// feedback callback can wait forever on an output it is not on.
+pub fn send_presentation_feedback_for_output(
+    state: &GenesisState,
+    output: &smithay::output::Output,
+) {
+    let time = monotonic_now();
+    let refresh = output_refresh_for(output);
+    let seq = state.frames_presented;
+    if state.is_locked() {
+        if let Some((surface, _)) = state.lock_surface_for_output(output) {
+            send_presentation_for_surface(&surface, true, output, time, refresh, seq);
+        }
+        for surface in feedback_surfaces(state) {
+            send_presentation_for_surface(&surface, false, output, time, refresh, seq);
+        }
+        return;
+    }
+    let is_primary = state.outputs.first() == Some(output);
+    let mut mapped: HashSet<smithay::reexports::wayland_server::backend::ObjectId> = HashSet::new();
+    for window in state.space.elements() {
+        let Some(surface) = window.wl_surface() else {
+            continue;
+        };
+        mapped.insert(surface.id());
+        if window_visible_on(&state.space.outputs_for_element(window), output) {
+            send_presentation_for_surface(&surface, true, output, time, refresh, seq);
+        }
+    }
+    if is_primary {
+        for toplevel in state.xdg_shell_state.toplevel_surfaces() {
+            if !mapped.contains(&toplevel.wl_surface().id()) {
+                send_presentation_for_surface(
+                    toplevel.wl_surface(),
+                    true,
+                    output,
+                    time,
+                    refresh,
+                    seq,
+                );
+            }
+        }
+    }
+    let layer_map = layer_map_for_output(output);
+    for layer in layer_map.layers() {
+        send_presentation_for_surface(layer.wl_surface(), true, output, time, refresh, seq);
     }
 }
 

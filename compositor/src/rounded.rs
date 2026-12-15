@@ -37,19 +37,26 @@
 //! placement is exactly the space's, and the buffer import is cached,
 //! so the second creation per frame is cheap.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use smithay::{
-    backend::renderer::{
-        element::{
-            surface::{WaylandSurfaceRenderElement, WaylandSurfaceTexture},
-            Element, Id, Kind, RenderElement,
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            element::{
+                surface::{WaylandSurfaceRenderElement, WaylandSurfaceTexture},
+                Element, Id, Kind, RenderElement,
+            },
+            gles::{
+                GlesError, GlesFrame, GlesRenderer, GlesTexProgram, Uniform, UniformName,
+                UniformType,
+            },
+            utils::{CommitCounter, DamageSet, OpaqueRegions},
+            Texture,
         },
-        gles::{
-            GlesError, GlesFrame, GlesRenderer, GlesTexProgram, Uniform, UniformName, UniformType,
-        },
-        utils::{CommitCounter, DamageSet, OpaqueRegions},
-        Texture,
     },
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel::State as ToplevelState,
@@ -73,6 +80,20 @@ pub const CORNER_RADIUS_LOGICAL: f32 = 10.0;
 /// the drawn src rect), so `v_coords * u_size` is the fragment's
 /// position in buffer pixels. The edge fades over one buffer pixel
 /// (anti-aliased) instead of a hard discard.
+///
+/// Two hardware-hardening details (2012 MacBook Pro, HD 4000/crocus:
+/// the Installer alternated blank-blue / content between buffers):
+/// the SDF runs at `highp` where the fragment stage offers it —
+/// `mediump` on that generation quantises buffer-pixel coordinates
+/// coarsely enough to corrupt the distance field — and the corner
+/// fade multiplies the WHOLE premultiplied colour, not alpha alone.
+/// Fading alpha alone leaves premultiplied RGB at full strength, so
+/// under the renderer's `ONE, ONE_MINUS_SRC_ALPHA` blending the
+/// faded region still adds its RGB; the `NO_ALPHA` variant (Xrgb
+/// buffers, which alternate with Argb in a client's swapchain) hit
+/// exactly that. Formats the shader cannot prove it samples
+/// correctly never reach it at all — see
+/// [`rounded_shader_supports_format`].
 pub const ROUNDED_FRAG: &str = r#"#version 100
 
 //_DEFINES_
@@ -81,7 +102,11 @@ pub const ROUNDED_FRAG: &str = r#"#version 100
 #extension GL_OES_EGL_image_external : require
 #endif
 
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 #if defined(EXTERNAL)
 uniform samplerExternalOES tex;
 #else
@@ -98,9 +123,10 @@ uniform float tint;
 #endif
 
 void main() {
+    float radius = min(u_radius, min(u_size.x, u_size.y) * 0.5);
     vec2 p = v_coords * u_size;
-    vec2 q = abs(p - u_size * 0.5) - (u_size * 0.5 - u_radius);
-    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;
+    vec2 q = abs(p - u_size * 0.5) - (u_size * 0.5 - radius);
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
 
     vec4 color = texture2D(tex, v_coords);
 
@@ -115,7 +141,7 @@ void main() {
         color = vec4(0.0, 0.2, 0.0, 0.2) + color * 0.8;
 #endif
 
-    color.a *= 1.0 - smoothstep(0.0, 1.0, d);
+    color *= 1.0 - smoothstep(0.0, 1.0, d);
 
     gl_FragColor = color;
 }
@@ -136,6 +162,40 @@ pub fn corner_radius_buffer_px(buffer_scale: f32) -> f32 {
 /// windows fill the output and are not rounded.
 pub fn is_roundable(_maximized: bool, fullscreen: bool) -> bool {
     !fullscreen
+}
+
+/// Whether the rounded shader may sample a texture of this format.
+///
+/// Only the 8-bit alpha formats whose Smithay program variant is the
+/// plain alpha variant are rounded. Everything else — the opaque
+/// X-formats (the `NO_ALPHA` variant), 10-bit / float formats, and
+/// `None` (a texture whose format Smithay does not report) — falls
+/// back to the plain square
+/// draw. A square window is a cosmetic loss; a rounded variant that
+/// samples transparent on one alternating buffer format is a blank
+/// window over the frame's backing plate (the MacBook Installer
+/// alternating blank blue / content), so the fallback is the safe
+/// side. Pure — the unit tests pin the set.
+pub fn rounded_shader_supports_format(format: Option<Fourcc>) -> bool {
+    matches!(
+        format,
+        Some(Fourcc::Argb8888)
+            | Some(Fourcc::Abgr8888)
+            | Some(Fourcc::Rgba8888)
+            | Some(Fourcc::Bgra8888)
+    )
+}
+
+/// One-shot guard for the format-fallback diagnostic: the element is
+/// rebuilt every frame, so an unguarded log would spam at frame rate.
+static ROUNDED_FORMAT_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn log_rounded_format_fallback(format: Option<Fourcc>) {
+    if !ROUNDED_FORMAT_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+        diag!(
+            "ROUNDED FALLBACK format={format:?} not rounded-shader safe; windows with this buffer format render square"
+        );
+    }
 }
 
 /// Compile the rounded-corner program on this renderer, or `None`
@@ -322,6 +382,10 @@ impl RoundedCornersElement {
         let WaylandSurfaceTexture::Texture(texture) = inner.texture() else {
             return None;
         };
+        if !rounded_shader_supports_format(texture.format()) {
+            log_rounded_format_fallback(texture.format());
+            return None;
+        }
         let tex_size = texture.size();
         let logical = inner.buffer_size();
         // The buffer scale is the texture size over the logical buffer
@@ -462,6 +526,42 @@ mod tests {
         assert!(is_roundable(true, false));
         assert!(!is_roundable(false, true));
         assert!(!is_roundable(true, true));
+    }
+
+    #[test]
+    fn rounded_shader_only_samples_proven_alpha_formats() {
+        for format in [
+            Fourcc::Argb8888,
+            Fourcc::Abgr8888,
+            Fourcc::Rgba8888,
+            Fourcc::Bgra8888,
+        ] {
+            assert!(rounded_shader_supports_format(Some(format)), "{format:?}");
+        }
+        // The alternating-buffer suspects: opaque X-formats (the
+        // NO_ALPHA variant), unknown/external textures, and wider
+        // formats all render square instead of risking a blank root.
+        for format in [
+            Some(Fourcc::Xrgb8888),
+            Some(Fourcc::Xbgr8888),
+            Some(Fourcc::Rgbx8888),
+            Some(Fourcc::Bgrx8888),
+            Some(Fourcc::Argb2101010),
+            None,
+        ] {
+            assert!(!rounded_shader_supports_format(format), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn shader_fades_premultiplied_colour_at_high_precision() {
+        // Fading alpha alone leaves premultiplied RGB at full
+        // strength under ONE / ONE_MINUS_SRC_ALPHA blending.
+        assert!(ROUNDED_FRAG.contains("color *= 1.0 - smoothstep(0.0, 1.0, d);"));
+        assert!(!ROUNDED_FRAG.contains("color.a *="));
+        // The SDF is in buffer pixels; mediump quantises it on the
+        // HD 4000 generation.
+        assert!(ROUNDED_FRAG.contains("precision highp float;"));
     }
 
     #[test]
