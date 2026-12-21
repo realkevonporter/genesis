@@ -815,7 +815,7 @@ pub fn color_frag() -> String {
 pub fn rounded_color_frag() -> Option<String> {
     let rounded = crate::rounded::ROUNDED_FRAG;
     if !rounded.contains("varying vec2 v_coords;")
-        || !rounded.contains("    color *= 1.0 - smoothstep(0.0, 1.0, d);")
+        || !rounded.contains("    color *= 1.0 - smoothstep(-0.5, 0.5, d);")
     {
         return None;
     }
@@ -825,8 +825,8 @@ pub fn rounded_color_frag() -> Option<String> {
         1,
     );
     Some(with_snippet.replacen(
-        "    color *= 1.0 - smoothstep(0.0, 1.0, d);",
-        "    color = color_convert(color);\n    color *= 1.0 - smoothstep(0.0, 1.0, d);",
+        "    color *= 1.0 - smoothstep(-0.5, 0.5, d);",
+        "    color = color_convert(color);\n    color *= 1.0 - smoothstep(-0.5, 0.5, d);",
         1,
     ))
 }
@@ -1504,7 +1504,7 @@ mod tests {
         // the premultiplied colour, and the conversion un-premultiplies).
         let convert = frag.find("color = color_convert(color);").unwrap();
         let fade = frag
-            .find("color *= 1.0 - smoothstep(0.0, 1.0, d);")
+            .find("color *= 1.0 - smoothstep(-0.5, 0.5, d);")
             .unwrap();
         assert!(convert < fade);
         // The rounded fade is still there.
