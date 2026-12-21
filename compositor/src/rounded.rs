@@ -141,7 +141,7 @@ void main() {
         color = vec4(0.0, 0.2, 0.0, 0.2) + color * 0.8;
 #endif
 
-    color *= 1.0 - smoothstep(0.0, 1.0, d);
+    color *= 1.0 - smoothstep(-0.5, 0.5, d);
 
     gl_FragColor = color;
 }
@@ -557,7 +557,7 @@ mod tests {
     fn shader_fades_premultiplied_colour_at_high_precision() {
         // Fading alpha alone leaves premultiplied RGB at full
         // strength under ONE / ONE_MINUS_SRC_ALPHA blending.
-        assert!(ROUNDED_FRAG.contains("color *= 1.0 - smoothstep(0.0, 1.0, d);"));
+        assert!(ROUNDED_FRAG.contains("color *= 1.0 - smoothstep(-0.5, 0.5, d);"));
         assert!(!ROUNDED_FRAG.contains("color.a *="));
         // The SDF is in buffer pixels; mediump quantises it on the
         // HD 4000 generation.
