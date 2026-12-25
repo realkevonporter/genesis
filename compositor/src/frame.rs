@@ -175,7 +175,7 @@ fn circle_cov(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
     let dx = px - cx;
     let dy = py - cy;
     let d = (dx * dx + dy * dy).sqrt() - r;
-    1.0 - smoothstep(0.0, 1.0, d)
+    1.0 - smoothstep(-0.5, 0.5, d)
 }
 
 /// The traffic-light fill for a button: macOS red/yellow/green on
@@ -218,10 +218,13 @@ pub const TITLE_X: i32 = FRAME_BORDER_WIDTH + TITLE_LEFT_PAD + ICON_SIZE + TITLE
 /// The macOS-style drop shadow (item 5): the shadow rect is the
 /// frame rect expanded by these margins — wider at the bottom than
 /// the top, so the shadow sits low, as on macOS. The blur (see
-/// `rasterize_shadow`) spreads the mask a further ~24 logical px,
-/// so the visible halo fades out well inside the buffer.
-pub const SHADOW_PAD_X: i32 = 28;
-pub const SHADOW_PAD_TOP: i32 = 16;
+/// `rasterize_shadow`) spreads the mask a further 24 logical px
+/// (three passes of radius 8), so every pad must exceed 24 or the
+/// halo is clipped at the buffer edge instead of fading to zero
+/// inside it — the old 16px top pad cut the shadow off in a hard
+/// straight band above the window. 32 leaves an 8px zero margin.
+pub const SHADOW_PAD_X: i32 = 32;
+pub const SHADOW_PAD_TOP: i32 = 32;
 pub const SHADOW_PAD_BOTTOM: i32 = 40;
 /// One box-blur pass radius, in logical pixels. Three separable
 /// passes of this radius approximate a Gaussian with sigma ~8px —
@@ -416,7 +419,8 @@ fn blur_pass(
             for (x, slot) in out.iter_mut().enumerate() {
                 let x0 = x.saturating_sub(radius);
                 let x1 = (x + radius + 1).min(w);
-                *slot = ((scratch[x1] - scratch[x0]) / (x1 - x0) as u32) as u8;
+                let n = (x1 - x0) as u32;
+                *slot = ((scratch[x1] - scratch[x0] + n / 2) / n) as u8;
             }
         }
     } else {
@@ -429,7 +433,8 @@ fn blur_pass(
             for y in 0..h {
                 let y0 = y.saturating_sub(radius);
                 let y1 = (y + radius + 1).min(h);
-                dst[y * w + x] = ((scratch[y1] - scratch[y0]) / (y1 - y0) as u32) as u8;
+                let n = (y1 - y0) as u32;
+                dst[y * w + x] = ((scratch[y1] - scratch[y0] + n / 2) / n) as u8;
             }
         }
     }
@@ -487,7 +492,7 @@ fn rasterize_shadow(frame_size: Size<i32, Logical>, scale: i32, active: bool) ->
                 continue;
             }
             let d = rounded_rect_sdf(px - mask_x0, py - mask_y0, mask_w, mask_h, radius);
-            let cov = 1.0 - smoothstep(0.0, 1.0, d);
+            let cov = 1.0 - smoothstep(-0.5, 0.5, d);
             if cov > 0.0 {
                 alpha[y * w + x] = (cov * 255.0).round() as u8;
             }
@@ -858,9 +863,13 @@ fn rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
-/// AA coverage of a point in a rounded rect (1px edge fade).
-/// Shared with the menu rasterizer (`menu.rs`), which paints the
-/// same rounded-rect surface and hover fills.
+/// AA coverage of a point in a rounded rect (1px edge fade,
+/// centred on the geometric edge — a pixel centred on the arc is
+/// ~50% covered, matching the client shader in `rounded.rs`;
+/// the old [0, 1] band displaced every CPU edge ~0.5px outward
+/// from the client's). Shared with the menu rasterizer
+/// (`menu.rs`), which paints the same rounded-rect surface and
+/// hover fills.
 pub(crate) fn rounded_rect_cov(px: f32, py: f32, rect: Rectangle<f32, Buffer>, r: f32) -> f32 {
     let d = rounded_rect_sdf(
         px - rect.loc.x,
@@ -869,7 +878,7 @@ pub(crate) fn rounded_rect_cov(px: f32, py: f32, rect: Rectangle<f32, Buffer>, r
         rect.size.h,
         r,
     );
-    1.0 - smoothstep(0.0, 1.0, d)
+    1.0 - smoothstep(-0.5, 0.5, d)
 }
 
 /// AA coverage of a point in an axis-aligned rect (1px edge fade).
@@ -1001,7 +1010,7 @@ fn rasterize_frame(spec: &FrameSpec, scale: i32, text: &FrameText, icon: &Icon) 
             let (mut rgb, alpha) =
                 if px < band || px >= w as f32 - band || py < band || py >= h as f32 - band {
                     let d = rounded_rect_sdf(px, py, w as f32, h as f32, radius);
-                    let cov = 1.0 - smoothstep(0.0, 1.0, d);
+                    let cov = 1.0 - smoothstep(-0.5, 0.5, d);
                     if cov <= 0.0 {
                         continue;
                     }
@@ -1017,9 +1026,21 @@ fn rasterize_frame(spec: &FrameSpec, scale: i32, text: &FrameText, icon: &Icon) 
                     } else {
                         (RING_RGB, RING_ALPHA)
                     };
-                    if d >= -ring_w {
-                        rgb = blend(ring_rgb, ring_alpha, rgb);
+                    // The ring's inner boundary fades over 1px
+                    // instead of stair-stepping along the arc.
+                    let ring_cov = smoothstep(-ring_w - 0.5, -ring_w + 0.5, d);
+                    if ring_cov > 0.0 {
+                        rgb = blend(ring_rgb, ring_alpha * ring_cov, rgb);
                     }
+                    // Premultiply by coverage: the buffer is
+                    // Argb8888 (premultiplied), so full-strength
+                    // RGB at low alpha would add a bright stepped
+                    // fringe under ONE/ONE_MINUS_SRC_ALPHA.
+                    let rgb = [
+                        (rgb[0] as f32 * cov).round() as u8,
+                        (rgb[1] as f32 * cov).round() as u8,
+                        (rgb[2] as f32 * cov).round() as u8,
+                    ];
                     (rgb, (cov * 255.0).round() as u8)
                 } else {
                     (spec.color, 255)
@@ -1571,9 +1592,8 @@ mod tests {
         // surface draws over it).
         assert_eq!(pixel(&pixels, 802, 400, 200), [0x27, 0x18, 0x11, 255]);
         // Outside the radius-10 outer corners: transparent. (The
-        // 1px AA fade means the corner-most pixel still carries
-        // coverage — (2,2) is ~34% — so the fully-transparent
-        // assertions sit one pixel further out.)
+        // 1px AA fade is centred on the arc, so coverage reaches
+        // zero 0.5px outside it.)
         assert_eq!(pixel(&pixels, 802, 1, 1), [0, 0, 0, 0]);
         assert_eq!(pixel(&pixels, 802, 1, 340), [0, 0, 0, 0]);
         assert_eq!(pixel(&pixels, 802, 800, 1), [0, 0, 0, 0]);
@@ -1839,7 +1859,7 @@ mod tests {
         let frame = Rectangle::new(Point::from((0, 0)), Size::from((802, 342)));
         assert_eq!(
             shadow_rect(frame),
-            Rectangle::new(Point::from((-28, -16)), Size::from((858, 398)))
+            Rectangle::new(Point::from((-32, -32)), Size::from((866, 414)))
         );
         // The shadow sits lower than it sits high (macOS bias).
         assert!(SHADOW_PAD_BOTTOM > SHADOW_PAD_TOP);
@@ -1886,26 +1906,85 @@ mod tests {
 
     #[test]
     fn shadow_raster_alpha_profile() {
-        // Frame 802x342 at scale 1: the shadow buffer is 858x398.
+        // Frame 802x342 at scale 1: the shadow buffer is 866x414
+        // (32px pads left/right/top, 40 bottom).
         let pixels = rasterize_shadow(Size::from((802, 342)), 1, true);
-        assert_eq!(pixels.len(), 858 * 398 * 4);
+        assert_eq!(pixels.len(), 866 * 414 * 4);
         // Deep under the window: the active peak alpha.
-        assert_eq!(shadow_alpha(&pixels, 858, 429, 187), SHADOW_ALPHA_ACTIVE);
+        assert_eq!(shadow_alpha(&pixels, 866, 433, 203), SHADOW_ALPHA_ACTIVE);
         // Far outside the blur's reach: fully transparent.
-        assert_eq!(shadow_alpha(&pixels, 858, 0, 0), 0);
-        assert_eq!(shadow_alpha(&pixels, 858, 857, 197), 0);
+        assert_eq!(shadow_alpha(&pixels, 866, 0, 0), 0);
+        assert_eq!(shadow_alpha(&pixels, 866, 865, 203), 0);
         // Just outside the frame's right edge: faded, not full and
         // not zero — the soft falloff, not a hard copy.
-        let edge = shadow_alpha(&pixels, 858, 836, 187);
+        let edge = shadow_alpha(&pixels, 866, 840, 203);
         assert!(edge > 0 && edge < SHADOW_ALPHA_ACTIVE, "edge alpha: {edge}");
         // The falloff is symmetric left/right (the downward bias is
         // vertical only).
-        assert_eq!(shadow_alpha(&pixels, 858, 21, 187), edge);
+        assert_eq!(shadow_alpha(&pixels, 866, 25, 203), edge);
         // The shadow is black everywhere (RGB 0); only alpha varies.
-        let centre = pixel(&pixels, 858, 429, 187);
+        let centre = pixel(&pixels, 866, 433, 203);
         assert_eq!([centre[0], centre[1], centre[2]], [0, 0, 0]);
         // Inactive windows cast the lighter shadow.
         let pixels = rasterize_shadow(Size::from((802, 342)), 1, false);
-        assert_eq!(shadow_alpha(&pixels, 858, 429, 187), SHADOW_ALPHA_INACTIVE);
+        assert_eq!(shadow_alpha(&pixels, 866, 433, 203), SHADOW_ALPHA_INACTIVE);
+    }
+
+    #[test]
+    fn shadow_fades_to_zero_inside_every_border() {
+        // Regression: the 16px top pad was inside the blur's 24px
+        // support, so the halo clipped at the buffer's top edge in
+        // a hard straight band. Every border must now be zero, and
+        // the top profile must fade monotonically to it.
+        let pixels = rasterize_shadow(Size::from((802, 342)), 1, true);
+        let (w, h) = (866, 414);
+        for x in 0..w {
+            assert_eq!(shadow_alpha(&pixels, w, x, 0), 0, "top border x={x}");
+            assert_eq!(shadow_alpha(&pixels, w, x, h - 1), 0, "bottom x={x}");
+        }
+        for y in 0..h {
+            assert_eq!(shadow_alpha(&pixels, w, 0, y), 0, "left border y={y}");
+            assert_eq!(shadow_alpha(&pixels, w, w - 1, y), 0, "right y={y}");
+        }
+        let mut prev = 0;
+        for y in 0..=32 {
+            let a = shadow_alpha(&pixels, w, 433, y);
+            assert!(a >= prev, "top fade not monotonic at y={y}: {a} < {prev}");
+            prev = a;
+        }
+        assert!(prev > 0 && prev < SHADOW_ALPHA_ACTIVE);
+    }
+
+    #[test]
+    fn corner_coverage_is_centred_and_premultiplied() {
+        // A pixel centred exactly on the arc is ~50% covered (the
+        // client shader's band), not 100% (the old [0, 1] band).
+        let rect = Rectangle::new(
+            Point::from((0.0f32, 0.0f32)),
+            Size::from((100.0f32, 100.0f32)),
+        );
+        let cov = rounded_rect_cov(50.0, 0.0, rect, 10.0);
+        assert!((cov - 0.5).abs() < 0.01, "arc-centre cov: {cov}");
+        assert!(rounded_rect_cov(50.0, -0.6, rect, 10.0) < 0.01);
+        assert!(rounded_rect_cov(50.0, 0.6, rect, 10.0) > 0.99);
+        // Frame corner pixels are premultiplied: no channel may
+        // exceed alpha (full RGB at low alpha fringed bright).
+        let spec = terminal_spec();
+        let pixels = frame_pixels(&spec, 1);
+        for y in 0..12 {
+            for x in 0..12 {
+                let px = pixel(&pixels, 802, x, y);
+                assert!(
+                    px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3],
+                    "not premultiplied at ({x},{y}): {px:?}"
+                );
+            }
+        }
+        let mut prev = 255u8;
+        for i in (0..10).rev() {
+            let a = pixel(&pixels, 802, i, i)[3];
+            assert!(a <= prev, "corner alpha not monotonic at {i}");
+            prev = a;
+        }
     }
 }
