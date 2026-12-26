@@ -546,12 +546,12 @@ impl GenesisState {
         self.set_keyboard_focus(Some(&browser_window));
         self.needs_redraw = true;
         marker!(
-            "ADOPTION ADOPTED session={session} kind={} browser={browser_id} chromium={chromium_id} pid={chromium_pid} rect={},{},{},{}",
-            kind.as_str(),
+            "ADOPTION ADOPTED session={session} browser={browser_id} chromium={chromium_id} pid={chromium_pid} rect={},{},{},{} kind={}",
             rect.x,
             rect.y,
             rect.w,
-            rect.h
+            rect.h,
+            kind.as_str()
         );
         Ok(())
     }
@@ -584,12 +584,12 @@ impl GenesisState {
         adoption.rect = rect;
         self.needs_redraw = true;
         marker!(
-            "ADOPTION MOVED session={session} kind={} rect={},{},{},{}",
-            kind.as_str(),
+            "ADOPTION MOVED session={session} rect={},{},{},{} kind={}",
             rect.x,
             rect.y,
             rect.w,
-            rect.h
+            rect.h,
+            kind.as_str()
         );
         Ok(())
     }
@@ -636,14 +636,14 @@ impl GenesisState {
         toplevel.send_configure();
         self.needs_redraw = true;
         marker!(
-            "ADOPTION RESIZED session={session} kind={} size={}x{} rect={},{},{},{}",
-            kind.as_str(),
+            "ADOPTION RESIZED session={session} size={}x{} rect={},{},{},{} kind={}",
             rect.w,
             rect.h,
             rect.x,
             rect.y,
             rect.w,
-            rect.h
+            rect.h,
+            kind.as_str()
         );
         Ok(())
     }
@@ -730,9 +730,9 @@ impl GenesisState {
         }
         self.needs_redraw = true;
         marker!(
-            "ADOPTION RELEASED session={session} kind={} chromium={}",
-            kind.as_str(),
-            adoption.chromium_surface_id
+            "ADOPTION RELEASED session={session} chromium={} kind={}",
+            adoption.chromium_surface_id,
+            kind.as_str()
         );
         Ok(())
     }
