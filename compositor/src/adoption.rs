@@ -160,9 +160,51 @@ impl ContentRect {
     }
 }
 
-/// One adopted Chromium surface inside one Browser window.
+/// What kind of surface is adopted into a host window's rect.
+///
+/// * `Browser` — Chromium into a Browser window (Stage 4): the
+///   adopted surface takes pointer/keyboard input inside the rect.
+/// * `Game` — the sevyn-gamed direct-swapchain surface into an
+///   app window's game-view rect (engine completion): pixels
+///   only. Input inside the rect stays with the host app window
+///   (the RN app owns keys/pointer; the daemon never takes
+///   focus), and the adoption is keyed separately so a window
+///   could host both kinds without collision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdoptionKind {
+    #[default]
+    Browser,
+    Game,
+}
+
+impl AdoptionKind {
+    pub fn from_bridge(value: Option<&str>) -> Option<Self> {
+        match value {
+            None | Some("browser") => Some(AdoptionKind::Browser),
+            Some("game") => Some(AdoptionKind::Game),
+            Some(_) => None,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AdoptionKind::Browser => "browser",
+            AdoptionKind::Game => "game",
+        }
+    }
+    /// Expected app_id of the adopted client (sanity check only;
+    /// the pid match is authoritative).
+    pub fn expected_app_id(&self) -> &'static str {
+        match self {
+            AdoptionKind::Browser => "chromium",
+            AdoptionKind::Game => "sevyn-game",
+        }
+    }
+}
+
+/// One adopted surface inside one host window.
 #[derive(Debug, Clone)]
 pub struct Adoption {
+    pub kind: AdoptionKind,
     /// The Browser session id, as passed by the Runtime in `adopt`.
     pub browser_session: String,
     /// The Browser toplevel's compositor surface id.
@@ -252,11 +294,22 @@ impl GenesisState {
             .map(|record| record.window.clone())
     }
 
-    /// The adoption for a Browser session, if any.
-    pub fn adoption_for_session(&self, session: &str) -> Option<&Adoption> {
+    /// The adoption for a session + kind, if any. Browser and
+    /// game adoptions key separately on the same session.
+    pub fn adoption_for_session_kind(
+        &self,
+        session: &str,
+        kind: AdoptionKind,
+    ) -> Option<&Adoption> {
         self.adoptions
             .iter()
-            .find(|adoption| adoption.browser_session == session)
+            .find(|adoption| adoption.browser_session == session && adoption.kind == kind)
+    }
+
+    /// The Browser-kind adoption for a session, if any.
+    #[allow(dead_code)]
+    pub fn adoption_for_session(&self, session: &str) -> Option<&Adoption> {
+        self.adoption_for_session_kind(session, AdoptionKind::Browser)
     }
 
     /// The adoption whose Chromium window is `window`, if any.
@@ -287,7 +340,9 @@ impl GenesisState {
             .map(|record| record.id)?;
         self.adoptions
             .iter()
-            .find(|adoption| adoption.browser_surface_id == id)
+            .find(|adoption| {
+                adoption.browser_surface_id == id && adoption.kind == AdoptionKind::Browser
+            })
             .cloned()
     }
 
@@ -415,11 +470,12 @@ impl GenesisState {
         session: &str,
         chromium_pid: u32,
         rect: ContentRect,
+        kind: AdoptionKind,
     ) -> Result<(), AdoptionError> {
         if self.runtime_degraded {
             return Err("runtime disconnected");
         }
-        if self.adoption_for_session(session).is_some() {
+        if self.adoption_for_session_kind(session, kind).is_some() {
             return Err("already adopted");
         }
         let Some(browser) = self
@@ -467,12 +523,14 @@ impl GenesisState {
         // The pid match above is authoritative; a client claiming
         // app_id `chromium` with the wrong pid never reaches this
         // point, because no toplevel matches the declared pid.
-        if !chromium_app_id.is_empty() && chromium_app_id != "chromium" {
+        if !chromium_app_id.is_empty() && chromium_app_id != kind.expected_app_id() {
             crate::diag!(
-                "adopt: chromium surface={chromium_id} app_id={chromium_app_id:?} is not \"chromium\" (pid match is authoritative; adopting anyway)"
+                "adopt: surface={chromium_id} app_id={chromium_app_id:?} is not {:?} (pid match is authoritative; adopting anyway)",
+                kind.expected_app_id()
             );
         }
         self.adoptions.push(Adoption {
+            kind,
             browser_session: session.to_string(),
             browser_surface_id: browser_id,
             chromium_surface_id: chromium_id,
@@ -488,7 +546,8 @@ impl GenesisState {
         self.set_keyboard_focus(Some(&browser_window));
         self.needs_redraw = true;
         marker!(
-            "ADOPTION ADOPTED session={session} browser={browser_id} chromium={chromium_id} pid={chromium_pid} rect={},{},{},{}",
+            "ADOPTION ADOPTED session={session} kind={} browser={browser_id} chromium={chromium_id} pid={chromium_pid} rect={},{},{},{}",
+            kind.as_str(),
             rect.x,
             rect.y,
             rect.w,
@@ -501,9 +560,14 @@ impl GenesisState {
     /// the rect. The new position takes effect in the next render,
     /// which is the same frame the Browser window's own move renders
     /// in — there is no configure and no second step to drift.
-    pub fn move_adoption(&mut self, session: &str, rect: ContentRect) -> Result<(), AdoptionError> {
+    pub fn move_adoption(
+        &mut self,
+        session: &str,
+        rect: ContentRect,
+        kind: AdoptionKind,
+    ) -> Result<(), AdoptionError> {
         let Some(browser_size) = self
-            .adoption_for_session(session)
+            .adoption_for_session_kind(session, kind)
             .and_then(|adoption| self.registry.get(adoption.browser_surface_id))
             .map(effective_browser_size)
         else {
@@ -515,12 +579,13 @@ impl GenesisState {
         let adoption = self
             .adoptions
             .iter_mut()
-            .find(|adoption| adoption.browser_session == session)
+            .find(|adoption| adoption.browser_session == session && adoption.kind == kind)
             .expect("adoption checked above");
         adoption.rect = rect;
         self.needs_redraw = true;
         marker!(
-            "ADOPTION MOVED session={session} rect={},{},{},{}",
+            "ADOPTION MOVED session={session} kind={} rect={},{},{},{}",
+            kind.as_str(),
             rect.x,
             rect.y,
             rect.w,
@@ -536,9 +601,10 @@ impl GenesisState {
         &mut self,
         session: &str,
         rect: ContentRect,
+        kind: AdoptionKind,
     ) -> Result<(), AdoptionError> {
         let Some((browser_size, chromium_id)) = self
-            .adoption_for_session(session)
+            .adoption_for_session_kind(session, kind)
             .map(|adoption| (adoption.browser_surface_id, adoption.chromium_surface_id))
             .and_then(|(browser_id, chromium_id)| {
                 self.registry
@@ -554,7 +620,7 @@ impl GenesisState {
         let adoption = self
             .adoptions
             .iter_mut()
-            .find(|adoption| adoption.browser_session == session)
+            .find(|adoption| adoption.browser_session == session && adoption.kind == kind)
             .expect("adoption checked above");
         adoption.rect = rect;
         let Some(toplevel) = self
@@ -570,7 +636,8 @@ impl GenesisState {
         toplevel.send_configure();
         self.needs_redraw = true;
         marker!(
-            "ADOPTION RESIZED session={session} size={}x{} rect={},{},{},{}",
+            "ADOPTION RESIZED session={session} kind={} size={}x{} rect={},{},{},{}",
+            kind.as_str(),
             rect.w,
             rect.h,
             rect.x,
@@ -644,11 +711,15 @@ impl GenesisState {
     /// Drop an adoption record. The Chromium window returns to
     /// ordinary compositor placement (cascade) as a standalone window
     /// again — releasing an adoption never destroys a surface.
-    pub fn release_adoption(&mut self, session: &str) -> Result<(), AdoptionError> {
+    pub fn release_adoption(
+        &mut self,
+        session: &str,
+        kind: AdoptionKind,
+    ) -> Result<(), AdoptionError> {
         let Some(index) = self
             .adoptions
             .iter()
-            .position(|adoption| adoption.browser_session == session)
+            .position(|adoption| adoption.browser_session == session && adoption.kind == kind)
         else {
             return Err("unknown session");
         };
@@ -659,7 +730,8 @@ impl GenesisState {
         }
         self.needs_redraw = true;
         marker!(
-            "ADOPTION RELEASED session={session} chromium={}",
+            "ADOPTION RELEASED session={session} kind={} chromium={}",
+            kind.as_str(),
             adoption.chromium_surface_id
         );
         Ok(())
@@ -678,7 +750,7 @@ impl GenesisState {
         if self.adoptions.is_empty() || gone.is_empty() {
             return;
         }
-        let mut dropped: Vec<String> = Vec::new();
+        let mut dropped: Vec<(String, AdoptionKind)> = Vec::new();
         for adoption in self.adoptions.clone() {
             if gone.contains(&adoption.chromium_surface_id) {
                 marker!(
@@ -691,9 +763,10 @@ impl GenesisState {
                     "v": 1,
                     "event": "chromium_died",
                     "session": adoption.browser_session,
+                    "kind": adoption.kind.as_str(),
                 });
                 self.pending_bridge_events.push(event.to_string());
-                dropped.push(adoption.browser_session.clone());
+                dropped.push((adoption.browser_session.clone(), adoption.kind));
             } else if gone.contains(&adoption.browser_surface_id) {
                 marker!(
                     "ADOPTION DROPPED session={} reason=browser-closed",
@@ -703,11 +776,12 @@ impl GenesisState {
                 // to close with its Browser (the same request the
                 // bridge `close` op makes).
                 self.close_surface(adoption.chromium_surface_id);
-                dropped.push(adoption.browser_session.clone());
+                dropped.push((adoption.browser_session.clone(), adoption.kind));
             }
         }
-        self.adoptions
-            .retain(|adoption| !dropped.contains(&adoption.browser_session));
+        self.adoptions.retain(|adoption| {
+            !dropped.contains(&(adoption.browser_session.clone(), adoption.kind))
+        });
         if !dropped.is_empty() {
             self.needs_redraw = true;
         }
@@ -936,5 +1010,22 @@ mod tests {
         };
         assert!(rect.fits_in((800, 500)));
         assert!(!rect.fits_in((798, 458)));
+    }
+
+    #[test]
+    fn game_kind_parses_and_keys_separately() {
+        use super::AdoptionKind;
+        assert_eq!(AdoptionKind::from_bridge(None), Some(AdoptionKind::Browser));
+        assert_eq!(
+            AdoptionKind::from_bridge(Some("browser")),
+            Some(AdoptionKind::Browser)
+        );
+        assert_eq!(
+            AdoptionKind::from_bridge(Some("game")),
+            Some(AdoptionKind::Game)
+        );
+        assert_eq!(AdoptionKind::from_bridge(Some("bogus")), None);
+        assert_eq!(AdoptionKind::Game.expected_app_id(), "sevyn-game");
+        assert_eq!(AdoptionKind::Browser.expected_app_id(), "chromium");
     }
 }

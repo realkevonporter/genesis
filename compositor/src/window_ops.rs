@@ -625,7 +625,8 @@ impl GenesisState {
         // a disconnect does (see `reconcile_surfaces`), and a killed
         // Browser session releases its adoption outright.
         self.reconcile_adoptions(&ids);
-        let _ = self.release_adoption(&session.to_string());
+        let _ = self.release_adoption(&session.to_string(), crate::adoption::AdoptionKind::Browser);
+        let _ = self.release_adoption(&session.to_string(), crate::adoption::AdoptionKind::Game);
         self.clear_session_menus(session);
         if focus_lost {
             self.keyboard_focus_id = None;
