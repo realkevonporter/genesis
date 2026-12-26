@@ -1692,6 +1692,7 @@ mod tests {
     /// record `browser` owns the adopted Chromium record `chromium`.
     fn adoption(browser: u64, chromium: u64) -> Adoption {
         Adoption {
+            kind: crate::adoption::AdoptionKind::Browser,
             browser_session: "test".to_string(),
             browser_surface_id: browser,
             chromium_surface_id: chromium,

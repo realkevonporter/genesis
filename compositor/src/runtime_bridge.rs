@@ -218,6 +218,10 @@ struct BridgeRequest {
     session: Option<String>,
     /// The Chromium pid, for `adopt` only.
     chromium_pid: Option<u32>,
+    /// Adoption kind for `adopt`/`move`/`resize`/`release`:
+    /// absent or "browser" = Chromium into Browser; "game" =
+    /// sevyn-gamed swapchain surface into the app window rect.
+    kind: Option<String>,
     /// The content rect, for `adopt` / `move` / `resize` only.
     rect: Option<RectJson>,
     /// The output path, for `capture` only (absolute; the default is
@@ -2857,6 +2861,10 @@ fn handle_bridge_request(
             if rect.w <= 0 || rect.h <= 0 {
                 return Some(BridgeResponse::err("adopt", "malformed request"));
             }
+            let Some(kind) = crate::adoption::AdoptionKind::from_bridge(request.kind.as_deref())
+            else {
+                return Some(BridgeResponse::err("adopt", "malformed request"));
+            };
             match state.adopt(
                 &session,
                 chromium_pid,
@@ -2866,6 +2874,7 @@ fn handle_bridge_request(
                     w: rect.w,
                     h: rect.h,
                 },
+                kind,
             ) {
                 Ok(()) => Some(BridgeResponse::ok("adopt", Some(session))),
                 Err(error) => Some(BridgeResponse::err("adopt", error)),
@@ -2878,6 +2887,10 @@ fn handle_bridge_request(
             if rect.w <= 0 || rect.h <= 0 {
                 return Some(BridgeResponse::err("move", "malformed request"));
             }
+            let Some(kind) = crate::adoption::AdoptionKind::from_bridge(request.kind.as_deref())
+            else {
+                return Some(BridgeResponse::err("move", "malformed request"));
+            };
             match state.move_adoption(
                 &session,
                 crate::adoption::ContentRect {
@@ -2886,6 +2899,7 @@ fn handle_bridge_request(
                     w: rect.w,
                     h: rect.h,
                 },
+                kind,
             ) {
                 Ok(()) => Some(BridgeResponse::ok("move", Some(session))),
                 Err(error) => Some(BridgeResponse::err("move", error)),
@@ -2898,6 +2912,10 @@ fn handle_bridge_request(
             if rect.w <= 0 || rect.h <= 0 {
                 return Some(BridgeResponse::err("resize", "malformed request"));
             }
+            let Some(kind) = crate::adoption::AdoptionKind::from_bridge(request.kind.as_deref())
+            else {
+                return Some(BridgeResponse::err("resize", "malformed request"));
+            };
             match state.resize_adoption(
                 &session,
                 crate::adoption::ContentRect {
@@ -2906,6 +2924,7 @@ fn handle_bridge_request(
                     w: rect.w,
                     h: rect.h,
                 },
+                kind,
             ) {
                 Ok(()) => Some(BridgeResponse::ok("resize", Some(session))),
                 Err(error) => Some(BridgeResponse::err("resize", error)),
@@ -2915,7 +2934,11 @@ fn handle_bridge_request(
             let Some(session) = request.session else {
                 return Some(BridgeResponse::err("release", "malformed request"));
             };
-            match state.release_adoption(&session) {
+            let Some(kind) = crate::adoption::AdoptionKind::from_bridge(request.kind.as_deref())
+            else {
+                return Some(BridgeResponse::err("release", "malformed request"));
+            };
+            match state.release_adoption(&session, kind) {
                 Ok(()) => Some(BridgeResponse::ok("release", Some(session))),
                 Err(error) => Some(BridgeResponse::err("release", error)),
             }

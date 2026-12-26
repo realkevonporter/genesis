@@ -407,6 +407,12 @@ fn hit_test(state: &GenesisState, location: Point<f64, Logical>) -> Option<Hit> 
         }
     }
     for adoption in state.adoptions.clone() {
+        // Game adoptions are pixels-only: input inside the rect
+        // stays with the host app window (fall through to the
+        // Space hit below), never the sevyn-gamed surface.
+        if adoption.kind == crate::adoption::AdoptionKind::Game {
+            continue;
+        }
         let Some(rect) = state.adopted_global_rect(&adoption) else {
             continue;
         };
