@@ -67,7 +67,13 @@
 //!   "extend", "side": "right"}` arms extend (side defaults to
 //!   right; `"mirror"` arms mirror), replying the mode in effect;
 //!   `display-status` replies the mode plus every output's name,
-//!   space geometry, and which is primary.
+//!   space geometry, and which is primary. Each output also carries
+//!   the game-present truth the engine's adaptive layer keys on:
+//!   exact refresh (`refresh_mhz`, 59940 ≠ 60000), kernel driver
+//!   name/version, HDR capability/signalling/peak/EOTFs, VRR
+//!   supported/enabled/range (absent range = unknown, never
+//!   guessed), and the last kernel page-flip sequence + monotonic
+//!   timestamp. All additive within protocol v1.
 //!
 //! What does NOT exist yet (documented next steps, not silent gaps):
 //!
@@ -381,8 +387,13 @@ struct DisplayStatusOutput {
     mode_w: u16,
     /// The mode height in effect (physical pixels).
     mode_h: u16,
-    /// The mode refresh rate in effect (Hz).
+    /// The mode refresh rate in effect (Hz, rounded down from
+    /// millihertz for existing readers).
     refresh: u32,
+    /// The exact mode refresh rate in millihertz (59940 for a
+    /// 59.94 Hz mode). This is the value benchmark profiles key
+    /// on; `refresh` alone would collide 59.94 with 60.
+    refresh_mhz: u32,
     /// The fractional output scale in effect (read-only in P5;
     /// fractional since C3 — a JSON number, 1.5 for a 1.5x scale).
     scale: f64,
@@ -402,10 +413,62 @@ struct DisplayStatusOutput {
     modes: Vec<DisplayStatusMode>,
     /// Whether the connector advertises adaptive sync.
     vrr_capable: bool,
+    /// Whether VRR can actually be enabled here: connector
+    /// `vrr_capable` AND a CRTC `VRR_ENABLED` property. A capable
+    /// connector without the CRTC switch reports `false` —
+    /// honestly unsupported, not promised.
+    vrr_supported: bool,
+    /// The VRR state last applied to the CRTC, absent until the
+    /// first apply (the fixed-refresh desktop baseline).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vrr_enabled: Option<bool>,
+    /// Adaptive-sync window in hertz from the EDID range limits,
+    /// present only when VRR is supported and the sink reported a
+    /// range. Absent means unknown, never guessed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vrr_min_hz: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vrr_max_hz: Option<u16>,
     /// The VRR override in effect: `true`/`false` when forced via
-    /// `display-vrr`, absent when auto (fullscreen-driven).
+    /// `display-vrr`, absent when auto (fullscreen/game-driven).
     #[serde(skip_serializing_if = "Option::is_none")]
     vrr_forced: Option<bool>,
+    /// Whether the sink can take an HDR signal (EDID PQ/HLG +
+    /// Type-1 metadata) — the tonemap target decision input.
+    hdr_capable: bool,
+    /// Whether HDR is currently signalled on this output.
+    hdr_signalled: bool,
+    /// Sink-desired peak luminance in cd/m² when HDR-capable and
+    /// the EDID states a preference; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hdr_peak_luminance: Option<u16>,
+    /// HDR EOTFs the sink accepts (`"pq"` / `"hlg"`), empty when
+    /// not HDR-capable.
+    hdr_eotfs: Vec<String>,
+    /// Kernel graphics driver behind this output, absent when the
+    /// version query failed (nested mode has no DRM device).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    driver: Option<DisplayStatusDriver>,
+    /// Frames the kernel has presented on this output since claim.
+    present_frames: u64,
+    /// Kernel page-flip sequence of the last presented frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    present_sequence: Option<u32>,
+    /// `CLOCK_MONOTONIC` nanoseconds of the last presented frame,
+    /// when the kernel timestamped it in that domain. The DRS
+    /// pacing ground truth for bridge readers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    present_monotonic_ns: Option<u64>,
+}
+
+/// The kernel driver in a `display-status` reply: the
+/// benchmark-profile identity component a driver update changes.
+#[derive(Debug, Serialize)]
+struct DisplayStatusDriver {
+    name: String,
+    /// `major.minor.patchlevel`.
+    version: String,
+    date: String,
 }
 
 /// One reported mode in a `display-status` reply.
@@ -414,6 +477,8 @@ struct DisplayStatusMode {
     w: u16,
     h: u16,
     refresh: u32,
+    /// Exact refresh in millihertz (see `DisplayStatusOutput`).
+    refresh_mhz: u32,
     preferred: bool,
 }
 
@@ -1746,7 +1811,7 @@ fn color_states_json(state: &GenesisState) -> Vec<ColorStateJson> {
             ColorStateJson {
                 name,
                 hdr,
-                hdr_capable: color.map(|c| c.hdr_caps.is_some()).unwrap_or(false),
+                hdr_capable: color.map(|c| c.hdr_capable()).unwrap_or(false),
                 primaries: primaries.to_string(),
                 eotf: eotf.to_string(),
                 peak_luminance: peak,
@@ -2079,7 +2144,7 @@ fn handle_bridge_request(
                         .get(output.name().as_str())
                         .map(|e| (e.make.clone(), e.model.clone(), e.serial.clone()))
                         .unwrap_or((None, None, None));
-                    let (mode_w, mode_h, refresh, modes) = match state
+                    let (mode_w, mode_h, refresh, refresh_mhz, modes) = match state
                         .output_display
                         .get(output.name().as_str())
                     {
@@ -2089,6 +2154,7 @@ fn handle_bridge_request(
                             // The bridge reports hertz;
                             // `ModeInfo.refresh` is millihertz.
                             entry.mode.refresh / 1000,
+                            entry.mode.refresh,
                             entry
                                 .modes
                                 .iter()
@@ -2096,6 +2162,7 @@ fn handle_bridge_request(
                                     w: mode.w,
                                     h: mode.h,
                                     refresh: mode.refresh / 1000,
+                                    refresh_mhz: mode.refresh,
                                     preferred: mode.preferred,
                                 })
                                 .collect(),
@@ -2113,19 +2180,60 @@ fn handle_bridge_request(
                                         // The bridge reports hertz;
                                         // the record is millihertz.
                                         runtime.refresh / 1000,
+                                        runtime.refresh,
                                         Vec::new(),
                                     )
                                 })
-                                .unwrap_or((geo.size.w as u16, geo.size.h as u16, 0, Vec::new()))
+                                .unwrap_or((geo.size.w as u16, geo.size.h as u16, 0, 0, Vec::new()))
                         }
                     };
-                    let vrr_capable = state
-                        .output_display
-                        .get(output.name().as_str())
-                        .map(|e| e.vrr_capable)
-                        .unwrap_or(false);
+                    let display_entry = state.output_display.get(output.name().as_str());
+                    let vrr_capable = display_entry.map(|e| e.vrr_capable).unwrap_or(false);
+                    let vrr_supported = display_entry.map(|e| e.vrr_supported()).unwrap_or(false);
+                    let color = state.color_states.get(output.name().as_str());
+                    let hdr_caps = color
+                        .and_then(|c| c.hdr_caps)
+                        .filter(|caps| caps.hdr_capable());
                     DisplayStatusOutput {
                         vrr_capable,
+                        vrr_supported,
+                        vrr_enabled: display_entry.and_then(|e| e.vrr_enabled),
+                        vrr_min_hz: if vrr_supported {
+                            display_entry.and_then(|e| e.vrr_range_hz).map(|r| r.0)
+                        } else {
+                            None
+                        },
+                        vrr_max_hz: if vrr_supported {
+                            display_entry.and_then(|e| e.vrr_range_hz).map(|r| r.1)
+                        } else {
+                            None
+                        },
+                        hdr_capable: color.map(|c| c.hdr_capable()).unwrap_or(false),
+                        hdr_signalled: color.map(|c| c.hdr_signalled).unwrap_or(false),
+                        hdr_peak_luminance: hdr_caps.and_then(|caps| caps.peak_luminance_cd_m2()),
+                        hdr_eotfs: hdr_caps
+                            .map(|caps| {
+                                let mut eotfs = Vec::new();
+                                if caps.supports_pq {
+                                    eotfs.push("pq".to_string());
+                                }
+                                if caps.supports_hlg {
+                                    eotfs.push("hlg".to_string());
+                                }
+                                eotfs
+                            })
+                            .unwrap_or_default(),
+                        driver: display_entry.and_then(|e| e.driver.as_ref()).map(|d| {
+                            DisplayStatusDriver {
+                                name: d.name.clone(),
+                                version: d.version_string(),
+                                date: d.date.clone(),
+                            }
+                        }),
+                        present_frames: display_entry.map(|e| e.present.frames).unwrap_or(0),
+                        present_sequence: display_entry.and_then(|e| e.present.last_sequence),
+                        present_monotonic_ns: display_entry
+                            .and_then(|e| e.present.last_monotonic_ns),
                         vrr_forced: state.vrr_forced.get(&output.name()).copied(),
                         name: output.name(),
                         x: geo.loc.x,
@@ -2136,6 +2244,7 @@ fn handle_bridge_request(
                         mode_w,
                         mode_h,
                         refresh,
+                        refresh_mhz,
                         // Phase C2: the per-output scale, not the
                         // global startup scale.
                         scale: runtime
@@ -2180,7 +2289,7 @@ fn handle_bridge_request(
             let Some(color) = state.color_states.get_mut(output_name) else {
                 return Some(BridgeResponse::err("color-set", "unknown output"));
             };
-            if hdr && color.hdr_caps.is_none() {
+            if hdr && !color.hdr_capable() {
                 return Some(BridgeResponse::err(
                     "color-set",
                     "output is not HDR-capable",
@@ -2210,15 +2319,19 @@ fn handle_bridge_request(
             if request.auto == Some(true) {
                 state.vrr_forced.remove(output_name);
             } else if let Some(enabled) = request.enabled {
-                let capable = state
-                    .output_display
-                    .get(output_name)
-                    .map(|e| e.vrr_capable)
-                    .unwrap_or(false);
+                let entry = state.output_display.get(output_name);
+                let capable = entry.map(|e| e.vrr_capable).unwrap_or(false);
+                let supported = entry.map(|e| e.vrr_supported()).unwrap_or(false);
                 if enabled && !capable {
                     return Some(BridgeResponse::err(
                         "display-vrr",
                         "output is not VRR-capable",
+                    ));
+                }
+                if enabled && !supported {
+                    return Some(BridgeResponse::err(
+                        "display-vrr",
+                        "output VRR is not supported by its CRTC",
                     ));
                 }
                 state.vrr_forced.insert(output_name.to_string(), enabled);
@@ -3542,6 +3655,19 @@ mod tests {
                 model: Some("Odyssey G9".to_string()),
                 serial: Some("H4ZN300123".to_string()),
                 vrr_capable: true,
+                vrr_crtc: true,
+                vrr_enabled: Some(true),
+                vrr_range_hz: Some((48, 144)),
+                driver: Some(crate::display::DriverInfo {
+                    name: "i915".to_string(),
+                    version: (1, 6, 0),
+                    date: "20240101".to_string(),
+                }),
+                present: crate::display::PresentStats {
+                    frames: 120,
+                    last_sequence: Some(4096),
+                    last_monotonic_ns: Some(123_456_789),
+                },
             },
         );
         state.output_display.insert(
@@ -3558,6 +3684,11 @@ mod tests {
                 model: None,
                 serial: None,
                 vrr_capable: false,
+                vrr_crtc: false,
+                vrr_enabled: None,
+                vrr_range_hz: None,
+                driver: None,
+                present: crate::display::PresentStats::default(),
             },
         );
         (display, state)
@@ -4136,6 +4267,67 @@ mod tests {
         let response = bridge(&mut state, r#"{"v":1,"op":"display-status"}"#);
         assert_eq!(response.mode.as_deref(), Some("extend"));
         assert_eq!(response.side.as_deref(), Some("left"));
+    }
+
+    #[test]
+    fn display_status_exposes_driver_hdr_vrr_and_present_truth() {
+        let (_display, mut state) = two_output_state();
+        // SEVYN-1 fixture: VRR supported 48-144, i915 1.6.0,
+        // 120 presented frames. Give it HDR caps (PQ, code 138).
+        let color = crate::color::pipeline::OutputColorState {
+            hdr_caps: Some(crate::color::edid::HdrSinkCaps {
+                supports_pq: true,
+                supports_hlg: true,
+                static_metadata_type1: true,
+                desired_max_luminance: 138,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.color_states.insert("SEVYN-1".to_string(), color);
+        // SEVYN-2: caps parse but advertise only SDR — not HDR.
+        let sdr = crate::color::pipeline::OutputColorState {
+            hdr_caps: Some(crate::color::edid::HdrSinkCaps {
+                supports_sdr: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.color_states.insert("SEVYN-2".to_string(), sdr);
+
+        let response = bridge(&mut state, r#"{"v":1,"op":"display-status"}"#);
+        let outputs = response.outputs.as_ref().unwrap();
+        assert_eq!(outputs[0].refresh_mhz, 60_000);
+        assert_eq!(outputs[0].modes[0].refresh_mhz, 60_000);
+        assert!(outputs[0].vrr_supported);
+        assert_eq!(outputs[0].vrr_enabled, Some(true));
+        assert_eq!(outputs[0].vrr_min_hz, Some(48));
+        assert_eq!(outputs[0].vrr_max_hz, Some(144));
+        assert!(outputs[0].hdr_capable);
+        assert!(!outputs[0].hdr_signalled);
+        assert_eq!(outputs[0].hdr_peak_luminance, Some(993));
+        assert_eq!(outputs[0].hdr_eotfs, vec!["pq", "hlg"]);
+        let driver = outputs[0].driver.as_ref().unwrap();
+        assert_eq!(driver.name, "i915");
+        assert_eq!(driver.version, "1.6.0");
+        assert_eq!(outputs[0].present_frames, 120);
+        assert_eq!(outputs[0].present_sequence, Some(4096));
+        assert_eq!(outputs[0].present_monotonic_ns, Some(123_456_789));
+        // Honest unsupported reporting on the second output.
+        assert!(!outputs[1].vrr_supported);
+        assert_eq!(outputs[1].vrr_min_hz, None);
+        assert!(!outputs[1].hdr_capable);
+        assert!(outputs[1].hdr_eotfs.is_empty());
+        assert!(outputs[1].driver.is_none());
+        assert_eq!(outputs[1].present_frames, 0);
+        assert_eq!(outputs[1].present_sequence, None);
+        // The wire form carries the new fields (additive JSON).
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(json.contains(r#""refresh_mhz":60000"#), "{json}");
+        assert!(
+            json.contains(r#""driver":{"name":"i915","version":"1.6.0""#),
+            "{json}"
+        );
     }
 
     #[test]

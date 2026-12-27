@@ -128,17 +128,94 @@ pub struct RememberedDisplay {
 /// One mode an output reports (P5): the size, the refresh rate
 /// in millihertz, and whether the display marks it preferred (its
 /// native mode). The refresh is millihertz — the protocol's unit
-/// and Smithay's `Mode` unit — converted from the DRM mode's
-/// whole-hertz `vrefresh` at creation (see `mode_info`, `drm.rs`);
-/// the bridge `display-status` reply converts back to hertz (see
-/// `runtime_bridge.rs`). The bridge reply lists these per output,
-/// and `display-output` validates a requested size against them.
+/// and Smithay's `Mode` unit — computed from the DRM mode's pixel
+/// clock and totals at creation (see `refresh_mhz` / `mode_info`,
+/// `drm.rs`), so a 59.94 Hz mode reports 59940, not a rounded 60:
+/// the exact refresh is part of the engine's benchmark-profile
+/// identity, and rounding it would key two different displays to
+/// one profile. The bridge `display-status` reply lists these per
+/// output (hertz for compatibility, millihertz alongside), and
+/// `display-output` validates a requested size against them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeInfo {
     pub w: u16,
     pub h: u16,
     pub refresh: u32,
     pub preferred: bool,
+}
+
+/// Exact refresh rate in millihertz from a DRM mode's timing:
+/// `clock_khz * 1_000_000 / (htotal * vtotal * vscan)`, rounded to
+/// the nearest millihertz. `vscan` is 0 or 1 for ordinary modes
+/// (the kernel reports 0 when unset) and >1 only for modes that
+/// scan each frame multiple times. Returns `None` when any input
+/// is missing (a synthetic mode with no timing), so the caller can
+/// fall back to the whole-hertz `vrefresh` instead of inventing a
+/// rate. Interlaced modes are the caller's concern: their field
+/// rate is double the frame rate this computes from `vtotal`.
+pub fn refresh_mhz(clock_khz: u32, htotal: u16, vtotal: u16, vscan: u16) -> Option<u32> {
+    if clock_khz == 0 || htotal == 0 || vtotal == 0 {
+        return None;
+    }
+    let denom = u64::from(htotal) * u64::from(vtotal) * u64::from(vscan.max(1));
+    let numer = u64::from(clock_khz) * 1_000_000;
+    // Round to nearest: add half the denominator before dividing.
+    u32::try_from((numer + denom / 2) / denom).ok()
+}
+
+/// The kernel graphics driver behind one output's DRM device, from
+/// `DRM_IOCTL_VERSION` (`drm::Device::get_driver`) at claim time.
+/// Exposed over the bridge `display-status` reply so the engine's
+/// adaptive layer can key benchmark profiles by driver version —
+/// a driver update changes frame costs, so it must change the
+/// profile identity instead of reusing stale measurements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverInfo {
+    /// Driver name (`i915`, `amdgpu`, `nouveau`, …).
+    pub name: String,
+    /// `(major, minor, patchlevel)` as the kernel reports it.
+    pub version: (i32, i32, i32),
+    /// Driver date string as the kernel reports it (may be empty).
+    pub date: String,
+}
+
+impl DriverInfo {
+    /// `major.minor.patchlevel`, the bridge/profile spelling.
+    pub fn version_string(&self) -> String {
+        format!("{}.{}.{}", self.version.0, self.version.1, self.version.2)
+    }
+}
+
+/// The last frame the kernel reported presented on one output:
+/// the page-flip sequence and its `CLOCK_MONOTONIC` timestamp,
+/// recorded at VBlank (see `drm.rs`). This is the frame-pacing
+/// ground truth the engine's dynamic-resolution controller reads
+/// over the bridge when it is not itself the Wayland client
+/// receiving `wp_presentation` feedback. `None` until the first
+/// flip lands — never a fabricated zero timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PresentStats {
+    /// Frames presented on this output since claim.
+    pub frames: u64,
+    /// Kernel page-flip sequence of the last presented frame.
+    pub last_sequence: Option<u32>,
+    /// `CLOCK_MONOTONIC` nanoseconds of the last presented frame,
+    /// when the kernel timestamped the flip in that clock domain.
+    pub last_monotonic_ns: Option<u64>,
+}
+
+impl PresentStats {
+    /// Record one presented frame. A flip the kernel timestamped
+    /// in the realtime domain still counts and sequences; only the
+    /// monotonic timestamp stays absent (mixing clock domains
+    /// would corrupt every interval derived from it).
+    pub fn record(&mut self, sequence: u32, monotonic_ns: Option<u64>) {
+        self.frames += 1;
+        self.last_sequence = Some(sequence);
+        if monotonic_ns.is_some() {
+            self.last_monotonic_ns = monotonic_ns;
+        }
+    }
 }
 
 /// Per-output display info (P5): the connector name, the mode in
@@ -165,6 +242,36 @@ pub struct OutputDisplay {
     /// (`vrr_capable`); the bridge `display-status` reply reports it
     /// and `display-vrr` refuses to force VRR on without it.
     pub vrr_capable: bool,
+    /// Whether the CRTC exposes `VRR_ENABLED` at all. Capability is
+    /// the conjunction: a `vrr_capable` connector on a CRTC without
+    /// the property can never enable VRR, and the bridge reports
+    /// that honestly instead of promising adaptive sync.
+    pub vrr_crtc: bool,
+    /// The VRR state last applied to the CRTC (`None` = never
+    /// written; the desktop baseline). Updated by
+    /// `drm.rs::apply_pending_vrr` so `display-status` reports the
+    /// state in effect, not only the override that was requested.
+    pub vrr_enabled: Option<bool>,
+    /// The sink's vertical-refresh range in hertz from its EDID
+    /// Display Range Limits descriptor, when reported. This is
+    /// the adaptive-sync window on panels that encode it there
+    /// (the kernel derives the DP VRR range from the same
+    /// descriptor); absent means unknown, never guessed.
+    pub vrr_range_hz: Option<(u16, u16)>,
+    /// The kernel driver behind this output's device (see
+    /// `DriverInfo`); `None` when the version query failed.
+    pub driver: Option<DriverInfo>,
+    /// Last-presented-frame pacing ground truth (see
+    /// `PresentStats`), updated at VBlank.
+    pub present: PresentStats,
+}
+
+impl OutputDisplay {
+    /// Whether VRR can actually be enabled on this output: the
+    /// connector advertises it AND the CRTC exposes the switch.
+    pub fn vrr_supported(&self) -> bool {
+        self.vrr_capable && self.vrr_crtc
+    }
 }
 
 /// Per-output runtime configuration (C2): what the
@@ -1078,6 +1185,46 @@ mod tests {
             clamp_point_to_rect(Point::from((9000.0, 500.0)), union),
             Point::from(((1920 + 3840) as f64, 500.0))
         );
+    }
+
+    #[test]
+    fn refresh_mhz_is_exact_not_rounded_to_hertz() {
+        // 1080p60 CEA timing: 148.5 MHz over 2200x1125.
+        assert_eq!(refresh_mhz(148_500, 2200, 1125, 0), Some(60_000));
+        // The 59.94 Hz variant of the same mode (148.352 MHz):
+        // whole-hertz vrefresh would call both 60 and collide
+        // their benchmark profiles.
+        assert_eq!(refresh_mhz(148_352, 2200, 1125, 0), Some(59_940));
+        // 144 Hz gaming panel timing stays 144000, not 144.
+        assert_eq!(refresh_mhz(325_080, 2000, 1129, 1), Some(143_968));
+        // Missing timing is unknown, never invented.
+        assert_eq!(refresh_mhz(0, 2200, 1125, 0), None);
+        assert_eq!(refresh_mhz(148_500, 0, 1125, 0), None);
+        assert_eq!(refresh_mhz(148_500, 2200, 0, 0), None);
+    }
+
+    #[test]
+    fn present_stats_never_mixes_clock_domains() {
+        let mut stats = PresentStats::default();
+        assert_eq!(stats.frames, 0);
+        assert_eq!(stats.last_monotonic_ns, None);
+        stats.record(41, Some(1_000_000));
+        stats.record(42, None);
+        assert_eq!(stats.frames, 2);
+        assert_eq!(stats.last_sequence, Some(42));
+        // The realtime-domain flip did not overwrite the last
+        // monotonic timestamp with a foreign-domain value.
+        assert_eq!(stats.last_monotonic_ns, Some(1_000_000));
+    }
+
+    #[test]
+    fn driver_version_string_is_the_profile_spelling() {
+        let driver = DriverInfo {
+            name: "i915".to_string(),
+            version: (1, 6, 0),
+            date: "20240101".to_string(),
+        };
+        assert_eq!(driver.version_string(), "1.6.0");
     }
 
     #[test]

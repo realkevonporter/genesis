@@ -12,10 +12,11 @@
 //!
 //! Units follow CTA-861-G §7.5.13 (HDR static metadata data block): the EOTF byte's
 //! bit 2 is PQ (ST 2084) and bit 3 is HLG; the desired max / max-frame-average
-//! luminances are in cd/m² (0 = the sink states no preference); the desired minimum
-//! luminance is in 0.0001 cd/m² units (0 = no preference). The `HdrSinkCaps` ->
-//! `HdrOutputMetadata` mapping applies those units to the kernel's
-//! `struct hdr_output_metadata` (see `drm_color.rs`).
+//! luminance bytes are exponential codes (`50 * 2^(code/32)` cd/m², 0 = no
+//! preference) and the desired minimum is relative to the peak
+//! (`peak * (code/255)^2 / 100`). The `HdrSinkCaps` -> `HdrOutputMetadata`
+//! mapping decodes them into the kernel's `struct hdr_output_metadata`
+//! units (see `drm_color.rs`).
 
 use crate::color::drm_color::{Eotf, HdrOutputMetadata};
 
@@ -60,17 +61,32 @@ pub struct HdrSinkCaps {
     pub supports_hlg: bool,
     /// The sink accepts Static Metadata Type 1 (metadata descriptor bit 0).
     pub static_metadata_type1: bool,
-    /// Desired content max luminance, cd/m² (0 = no preference).
+    /// Desired content max luminance CTA code (0 = no preference);
+    /// decode with `peak_luminance_cd_m2` — the byte is NOT cd/m².
     pub desired_max_luminance: u8,
-    /// Desired content max frame-average luminance, cd/m² (0 = no preference).
+    /// Desired content max frame-average luminance CTA code
+    /// (0 = no preference); same encoding as the max.
     pub desired_max_frame_avg_luminance: u8,
-    /// Desired content min luminance, 0.0001 cd/m² units (0 = no preference).
+    /// Desired content min luminance CTA code (0 = no preference);
+    /// decode with `min_luminance_1e4_cd_m2`.
     pub desired_min_luminance: u8,
+}
+
+/// Decode a CTA-861 desired-max-luminance code to cd/m²
+/// (`50 * 2^(code/32)`, rounded; 0 = no preference).
+fn decode_max_luminance(code: u8) -> Option<u16> {
+    if code == 0 {
+        return None;
+    }
+    Some((50.0f32 * 2.0f32.powf(f32::from(code) / 32.0)).round() as u16)
 }
 
 impl HdrSinkCaps {
     /// Whether the sink can take an HDR signal at all (PQ or HLG, with Type-1 metadata).
-    #[allow(dead_code)]
+    /// A CTA block that advertises only SDR/traditional-gamma EOTFs
+    /// parses into caps but is NOT HDR-capable — callers must use
+    /// this, never `hdr_caps.is_some()`, before signalling HDR or
+    /// reporting the output as HDR-capable to clients.
     pub fn hdr_capable(&self) -> bool {
         (self.supports_pq || self.supports_hlg) && self.static_metadata_type1
     }
@@ -81,14 +97,36 @@ impl HdrSinkCaps {
     /// A desired max of 0 (no preference) falls back to 1000 cd/m², the HDR10 mastering
     /// convention; a desired min / max-frame-average of 0 stays 0 (unknown). The
     /// mastering primaries are BT.2020 / D65 — the standard HDR10 signal.
+    /// Decoded desired peak luminance in cd/m², when the sink
+    /// stated one. CTA-861 encodes it exponentially:
+    /// `50 * 2^(code/32)` (code 96 = 400, code 138 ≈ 993) — the
+    /// raw byte is a code, and treating it as cd/m² understated
+    /// every HDR sink's peak by ~7x.
+    pub fn peak_luminance_cd_m2(&self) -> Option<u16> {
+        decode_max_luminance(self.desired_max_luminance)
+    }
+
+    /// Decoded desired min luminance in 0.0001 cd/m² units (the
+    /// `HDR_OUTPUT_METADATA` unit), when stated: CTA-861 defines
+    /// it relative to the peak, `peak * (code/255)^2 / 100`.
+    pub fn min_luminance_1e4_cd_m2(&self) -> Option<u16> {
+        let peak = f32::from(self.peak_luminance_cd_m2()?);
+        if self.desired_min_luminance == 0 {
+            return None;
+        }
+        let ratio = f32::from(self.desired_min_luminance) / 255.0;
+        Some((peak * ratio * ratio / 100.0 * 10_000.0).round() as u16)
+    }
+
     pub fn default_metadata(&self) -> HdrOutputMetadata {
-        let max = if self.desired_max_luminance == 0 {
-            1000
-        } else {
-            u16::from(self.desired_max_luminance)
-        };
-        let max_fall = u16::from(self.desired_max_frame_avg_luminance);
-        HdrOutputMetadata::pq_bt2020(max, u16::from(self.desired_min_luminance), max, max_fall)
+        let max = self.peak_luminance_cd_m2().unwrap_or(1000);
+        let max_fall = decode_max_luminance(self.desired_max_frame_avg_luminance).unwrap_or(0);
+        HdrOutputMetadata::pq_bt2020(
+            max,
+            self.min_luminance_1e4_cd_m2().unwrap_or(0),
+            max,
+            max_fall,
+        )
     }
 
     /// The EOTF to signal for HDR content: PQ if the sink takes it, else HLG.
@@ -133,6 +171,14 @@ pub struct Edid {
     pub native_resolution: Option<(u16, u16)>,
     /// HDR capability from the CTA-861 extension, if the sink advertises one.
     pub hdr: Option<HdrSinkCaps>,
+    /// Vertical refresh range in hertz `(min, max)` from the base
+    /// block's Display Range Limits descriptor (tag 0xFD), when
+    /// present and sane. On adaptive-sync panels this is the VRR
+    /// window (the kernel derives the DisplayPort VRR range from
+    /// the same descriptor); on a fixed panel it is just the
+    /// accepted range, so callers only present it as a VRR range
+    /// when the connector advertises `vrr_capable`.
+    pub vertical_range_hz: Option<(u16, u16)>,
     /// Number of extension blocks present.
     pub extensions: u8,
     /// Monitor name from the 0xFC descriptor, when present.
@@ -250,6 +296,7 @@ pub fn parse_edid(bytes: &[u8]) -> Result<Edid, EdidError> {
     };
     let mut monitor_name = None;
     let mut serial_string = None;
+    let mut vertical_range_hz = None;
     for desc in base[54..126].as_chunks::<18>().0 {
         if desc[0] != 0 || desc[1] != 0 || desc[2] != 0 {
             continue;
@@ -257,6 +304,18 @@ pub fn parse_edid(bytes: &[u8]) -> Result<Edid, EdidError> {
         match desc[3] {
             0xFC => monitor_name = descriptor_text(desc),
             0xFF => serial_string = descriptor_text(desc),
+            // Display Range Limits: byte 4 carries the EDID 1.4
+            // rate offsets (bits 1-0 vertical: 0b10 = min +255 Hz,
+            // 0b11 = min and max +255 Hz), byte 5/6 are the min/max
+            // vertical rates in hertz.
+            0xFD => {
+                let offset = desc[4] & 0x03;
+                let min = u16::from(desc[5]) + if offset >= 2 { 255 } else { 0 };
+                let max = u16::from(desc[6]) + if offset == 3 { 255 } else { 0 };
+                if min > 0 && max >= min {
+                    vertical_range_hz = Some((min, max));
+                }
+            }
             _ => {}
         }
     }
@@ -320,6 +379,7 @@ pub fn parse_edid(bytes: &[u8]) -> Result<Edid, EdidError> {
         white_point,
         native_resolution,
         hdr,
+        vertical_range_hz,
         extensions,
         monitor_name,
         serial_string,
@@ -412,9 +472,9 @@ mod tests {
         e[6] = 0xC6;
         e[7] = 0x0C; // EOTF: PQ (bit 2) + HLG (bit 3)
         e[8] = 0x01; // static metadata Type 1 supported
-        e[9] = 200; // desired max luminance 200 cd/m2
-        e[10] = 100; // desired max frame-average 100 cd/m2
-        e[11] = 5; // desired min luminance 5 (0.0001 cd/m2 units)
+        e[9] = 138; // desired max luminance code 138 (~993 cd/m2)
+        e[10] = 96; // desired max frame-average code 96 (400 cd/m2)
+        e[11] = 17; // desired min luminance code 17 (~0.044 cd/m2)
         e
     }
 
@@ -474,16 +534,19 @@ mod tests {
         assert!(hdr.supports_hlg);
         assert!(hdr.static_metadata_type1);
         assert!(hdr.hdr_capable());
-        assert_eq!(hdr.desired_max_luminance, 200);
-        assert_eq!(hdr.desired_max_frame_avg_luminance, 100);
-        assert_eq!(hdr.desired_min_luminance, 5);
+        assert_eq!(hdr.desired_max_luminance, 138);
+        assert_eq!(hdr.desired_max_frame_avg_luminance, 96);
+        assert_eq!(hdr.desired_min_luminance, 17);
+        // Codes decode exponentially, never as raw cd/m².
+        assert_eq!(hdr.peak_luminance_cd_m2(), Some(993));
+        assert_eq!(hdr.min_luminance_1e4_cd_m2(), Some(441));
         assert_eq!(hdr.preferred_eotf(), Some(Eotf::SmpteSt2084));
         let meta = hdr.default_metadata();
         assert_eq!(meta.eotf, Eotf::SmpteSt2084);
-        assert_eq!(meta.max_display_mastering_luminance, 200);
-        assert_eq!(meta.min_display_mastering_luminance, 5);
-        assert_eq!(meta.max_cll, 200);
-        assert_eq!(meta.max_fall, 100);
+        assert_eq!(meta.max_display_mastering_luminance, 993);
+        assert_eq!(meta.min_display_mastering_luminance, 441);
+        assert_eq!(meta.max_cll, 993);
+        assert_eq!(meta.max_fall, 400);
     }
 
     #[test]
@@ -503,6 +566,30 @@ mod tests {
         caps.supports_hlg = false;
         assert_eq!(caps.preferred_eotf(), None);
         assert!(!caps.hdr_capable());
+    }
+
+    #[test]
+    fn parses_display_range_limits_as_vertical_range() {
+        // Second descriptor slot (72..90): tag 0xFD, 48-144 Hz —
+        // the adaptive-sync window a FreeSync/G-Sync panel encodes.
+        let mut b = base_block();
+        b[72 + 3] = 0xFD;
+        b[72 + 5] = 48;
+        b[72 + 6] = 144;
+        let edid = parse_edid(&synthetic_edid(&mut b, None)).unwrap();
+        assert_eq!(edid.vertical_range_hz, Some((48, 144)));
+        // No descriptor: unknown, not a guessed 60 Hz window.
+        let edid = parse_edid(&synthetic_edid(&mut base_block(), None)).unwrap();
+        assert_eq!(edid.vertical_range_hz, None);
+        // EDID 1.4 offset: min carries +255 Hz (0b10).
+        let mut b = base_block();
+        b[72 + 3] = 0xFD;
+        b[72 + 4] = 0b10;
+        b[72 + 5] = 5;
+        b[72 + 6] = 0;
+        // max (0) < min (260) is insane and must be dropped.
+        let edid = parse_edid(&synthetic_edid(&mut b, None)).unwrap();
+        assert_eq!(edid.vertical_range_hz, None);
     }
 
     #[test]
