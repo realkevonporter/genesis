@@ -194,7 +194,8 @@ use smithay::{
         drm::{
             compositor::{DrmCompositor, FrameFlags},
             exporter::gbm::GbmFramebufferExporter,
-            DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, DrmNode,
+            DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, DrmEventMetadata, DrmEventTime,
+            DrmNode,
         },
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
@@ -235,16 +236,19 @@ use crate::{
         },
     },
     diag,
-    display::{dedup_modes, DisplayMode, DisplaySide, ModeInfo, OutputDisplay},
+    display::{
+        dedup_modes, DisplayMode, DisplaySide, DriverInfo, ModeInfo, OutputDisplay, PresentStats,
+    },
     input as input_mod,
     logind::LogindClient,
     marker, output as output_mod,
     power::{execute_suspend, suspend_target, PowerAction},
     render::{
         adopted_elements, cursor_element, default_cursor_element, lock_surface_elements,
-        popup_elements, re_render_animated_windows, relocate_layer_elements,
+        monotonic_now, popup_elements, re_render_animated_windows, relocate_layer_elements,
         send_frames_for_output, send_presentation_feedback_for_output, splice_adopted,
-        wrap_animated_elements, DrmGlesRenderElements, DrmRenderElements, RelocateLayer,
+        wrap_animated_elements, DrmGlesRenderElements, DrmRenderElements, PresentTiming,
+        RelocateLayer,
     },
     rounded::{
         ensure_rounded_program, roundable_windows, rounded_color_element_for, rounded_element_for,
@@ -810,7 +814,7 @@ fn render_retry_delay(failures: u32) -> Duration {
 impl DrmOutput {
     /// This output's refresh rate in millihertz, from its mode.
     fn refresh_mhz(&self) -> u32 {
-        self.mode.vrefresh() * 1000
+        mode_refresh_mhz(&self.mode)
     }
 
     /// Gate one render of this output on its pacing state. On a
@@ -1172,7 +1176,7 @@ impl PickedConnector {
             scale,
             transform: rotate,
             physical_mm: self.physical_mm,
-            refresh: (self.mode.vrefresh() * 1000) as i32,
+            refresh: mode_refresh_mhz(&self.mode) as i32,
             model: "Genesis DRM output",
             name,
             location,
@@ -2124,11 +2128,22 @@ fn vrr_wanted(state: &GenesisState, output: &DrmOutput) -> bool {
     if let Some(forced) = state.vrr_forced.get(&output.output.name()) {
         return *forced;
     }
-    state
+    if state
         .registry
         .records()
         .iter()
         .any(|record| state.manager_is_fullscreen(record.id))
+    {
+        return true;
+    }
+    // A direct-swapchain game adoption is the other adaptive-sync
+    // case: the game presents at its own rate into a windowed
+    // rect, so waiting for a fullscreen window would leave it at
+    // fixed refresh with tearing/judder the panel could absorb.
+    state
+        .adoptions
+        .iter()
+        .any(|adoption| adoption.kind == crate::adoption::AdoptionKind::Game)
 }
 
 /// Whether `apply_pending_vrr` must write `VRR_ENABLED` for one
@@ -2172,7 +2187,7 @@ fn vrr_write_needed(
 /// Best-effort legacy property set (the DPMS pattern); a failure is
 /// logged once per transition attempt and never fatal — the frame
 /// still presents at fixed refresh.
-fn apply_pending_vrr(state: &GenesisState, device: &DrmDevice, outputs: &mut [DrmOutput]) {
+fn apply_pending_vrr(state: &mut GenesisState, device: &DrmDevice, outputs: &mut [DrmOutput]) {
     for output in outputs.iter_mut() {
         let want = vrr_wanted(state, output);
         if !vrr_write_needed(
@@ -2213,6 +2228,15 @@ fn apply_pending_vrr(state: &GenesisState, device: &DrmDevice, outputs: &mut [Dr
                     output.output.name()
                 );
             }
+        }
+    }
+    // Mirror the applied state into the bridge-facing record so
+    // `display-status` reports VRR as it is, not only as requested.
+    for output in outputs.iter() {
+        if let Some(entry) = state.output_display.get_mut(output.output.name().as_str()) {
+            entry.vrr_enabled = output.vrr_applied;
+            entry.vrr_capable = output.vrr_capable;
+            entry.vrr_crtc = output.vrr_prop.is_some();
         }
     }
 }
@@ -3807,6 +3831,14 @@ impl DrmDeviceState {
                 model,
                 serial,
                 vrr_capable: color_caps.vrr_capable,
+                vrr_crtc: query_vrr_prop(&self.device, pick.crtc).is_some(),
+                vrr_enabled: None,
+                vrr_range_hz: color_caps
+                    .edid
+                    .as_ref()
+                    .and_then(|edid| edid.vertical_range_hz),
+                driver: query_driver_info(&self.device),
+                present: PresentStats::default(),
             },
         );
         // Phase C2: advertise the head to every bound output
@@ -3821,7 +3853,7 @@ impl DrmDeviceState {
             let output_state = OutputColorState::from_edid(edid);
             // The output starts SDR; HDR is signalled later, once HDR
             // content is present (see `reevaluate_hdr_signalling`).
-            if output_state.hdr_caps.is_some() {
+            if output_state.hdr_capable() {
                 marker!(
                     "COLOR HDR-capable output {}: EDID reports HDR ({}), starts SDR",
                     name,
@@ -3891,11 +3923,39 @@ fn mode_info(mode: &DrmMode) -> ModeInfo {
     ModeInfo {
         w,
         h,
-        // `ModeInfo.refresh` is millihertz (the protocol's unit);
-        // the DRM mode's `vrefresh` is whole hertz.
-        refresh: mode.vrefresh() * 1000,
+        // `ModeInfo.refresh` is millihertz (the protocol's unit),
+        // computed exactly from the pixel clock + totals so a
+        // 59.94 Hz mode is 59940, not the whole-hertz `vrefresh`
+        // rounded to 60. `vrefresh` is only the fallback for a
+        // synthetic mode with no timing to compute from.
+        refresh: mode_refresh_mhz(mode),
         preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
     }
+}
+
+/// A DRM mode's exact refresh in millihertz (see
+/// `display::refresh_mhz`); whole-hertz `vrefresh` only when the
+/// mode carries no timing to compute from. Every consumer — the
+/// wl_output mode, the runtime record, presentation feedback's
+/// refresh period, the bridge reply — reads this one value, so
+/// they can never disagree about the rate a game is pacing to.
+fn mode_refresh_mhz(mode: &DrmMode) -> u32 {
+    crate::display::refresh_mhz(mode.clock(), mode.hsync().2, mode.vsync().2, mode.vscan())
+        .unwrap_or_else(|| mode.vrefresh() * 1000)
+}
+
+/// The kernel driver behind a DRM device (`DRM_IOCTL_VERSION`),
+/// for the bridge `display-status` reply / benchmark-profile
+/// identity. `None` when the query fails — the reply then omits
+/// the driver instead of guessing one from the node name.
+fn query_driver_info(device: &DrmDevice) -> Option<DriverInfo> {
+    use smithay::reexports::drm::Device as _;
+    let driver = device.get_driver().ok()?;
+    Some(DriverInfo {
+        name: driver.name().to_string_lossy().into_owned(),
+        version: driver.version,
+        date: driver.date().to_string_lossy().into_owned(),
+    })
 }
 
 /// The space location for a newly claimed output (P3): mirror maps
@@ -3968,7 +4028,8 @@ fn insert_drm_notifier_source(
 ) -> Result<RegistrationToken, calloop::InsertError<DrmDeviceNotifier>> {
     handle.insert_source(
         notifier,
-        move |event, _, data: &mut StandaloneLoop| match event {
+        move |event, metadata: &mut Option<DrmEventMetadata>, data: &mut StandaloneLoop| match event
+        {
             DrmEvent::VBlank(crtc) => {
                 if let Some(device) = data.drm.device_mut(dev_id) {
                     if let Some(output) = device.outputs.iter_mut().find(|o| o.crtc == crtc) {
@@ -3999,10 +4060,47 @@ fn insert_drm_notifier_source(
                             // frame (the old any-output round rule
                             // released clients before any flip
                             // landed, feeding render-over-flip).
+                            // The feedback carries the kernel's
+                            // own flip timestamp + sequence when
+                            // the event has them (frame-pacing
+                            // ground truth for DRS), never a
+                            // userspace clock reading dressed up
+                            // as hardware timing.
                             let wl = output.output.clone();
                             let time = data.state.start_time.elapsed().as_millis() as u32;
+                            let timing = match metadata.as_ref() {
+                                Some(meta) => match meta.time {
+                                    DrmEventTime::Monotonic(flip_time) => {
+                                        PresentTiming::kernel(flip_time, meta.sequence)
+                                    }
+                                    DrmEventTime::Realtime(_) => {
+                                        PresentTiming::kernel_sequence_only(
+                                            monotonic_now(),
+                                            meta.sequence,
+                                        )
+                                    }
+                                },
+                                None => PresentTiming::submitted(
+                                    monotonic_now(),
+                                    data.state.frames_presented,
+                                ),
+                            };
+                            // Record the pacing ground truth for
+                            // bridge readers (the engine daemon
+                            // is not the Wayland client, so it
+                            // cannot read wp_presentation itself).
+                            if let Some(entry) =
+                                data.state.output_display.get_mut(wl.name().as_str())
+                            {
+                                entry.present.record(
+                                    timing.seq as u32,
+                                    timing.hw_clock.then(|| {
+                                        u64::try_from(timing.time.as_nanos()).unwrap_or(u64::MAX)
+                                    }),
+                                );
+                            }
                             send_frames_for_output(&data.state, &wl, time);
-                            send_presentation_feedback_for_output(&data.state, &wl);
+                            send_presentation_feedback_for_output(&data.state, &wl, timing);
                         }
                         // Frame pacing: the flip landed (or errored —
                         // either way it is no longer outstanding), so
@@ -4673,7 +4771,7 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
             wl.change_current_state(
                 Some(Mode {
                     size: Size::from((w as i32, h as i32)),
-                    refresh: (effective_mode.vrefresh() * 1000) as i32,
+                    refresh: mode_refresh_mhz(&effective_mode) as i32,
                 }),
                 // Phase C2: the runtime scale/transform are applied
                 // to the wl output here, with the mode + location.
@@ -4688,11 +4786,8 @@ fn apply_display_mode_change(state: &mut GenesisState, drm: &mut DrmBackend) {
             // record must say so (and the corrected state is
             // broadcast below).
             if let Some(record) = state.output_runtime.get_mut(&name) {
-                // `DrmMode::size` is already `(u16, u16)` and
-                // `vrefresh` is whole hertz — millihertz for the
-                // record, matching `mode_info` above.
                 record.mode = effective_mode.size();
-                record.refresh = effective_mode.vrefresh() * 1000;
+                record.refresh = mode_refresh_mhz(&effective_mode);
                 record.location = target_loc;
             }
             moved.push((old_geo, new_geo, wl));
@@ -5056,6 +5151,14 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                         model: model.clone(),
                         serial: serial.clone(),
                         vrr_capable: primary_color_caps.vrr_capable,
+                        vrr_crtc: query_vrr_prop(&device_state.device, primary_crtc).is_some(),
+                        vrr_enabled: None,
+                        vrr_range_hz: primary_color_caps
+                            .edid
+                            .as_ref()
+                            .and_then(|edid| edid.vertical_range_hz),
+                        driver: query_driver_info(&device_state.device),
+                        present: PresentStats::default(),
                     });
                 if let Some(entry) = state.output_display.get_mut(&primary_name) {
                     if entry.make.is_none() {
@@ -5064,13 +5167,23 @@ pub fn run_standalone(config: StandaloneConfig) -> Result<(), Box<dyn std::error
                         entry.serial = serial;
                     }
                     entry.vrr_capable = primary_color_caps.vrr_capable;
+                    entry.vrr_crtc = query_vrr_prop(&device_state.device, primary_crtc).is_some();
+                    if entry.vrr_range_hz.is_none() {
+                        entry.vrr_range_hz = primary_color_caps
+                            .edid
+                            .as_ref()
+                            .and_then(|edid| edid.vertical_range_hz);
+                    }
+                    if entry.driver.is_none() {
+                        entry.driver = query_driver_info(&device_state.device);
+                    }
                 }
             }
             if let Some(edid) = &primary_color_caps.edid {
                 let output_state = OutputColorState::from_edid(edid);
                 // The output starts SDR; HDR is signalled later, once
                 // HDR content is present (see `reevaluate_hdr_signalling`).
-                if output_state.hdr_caps.is_some() {
+                if output_state.hdr_capable() {
                     marker!(
                         "COLOR HDR-capable output {}: EDID reports HDR ({}), starts SDR",
                         primary_name,

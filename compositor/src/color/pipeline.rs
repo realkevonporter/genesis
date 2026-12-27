@@ -381,7 +381,7 @@ pub fn reevaluate_hdr_signalling(state: &mut GenesisState) {
         let Some(color) = state.color_states.get_mut(&output.name()) else {
             continue;
         };
-        let want = any_hdr && color.hdr_caps.is_some();
+        let want = any_hdr && color.hdr_capable();
         if color.hdr_signalled != want {
             color.set_hdr_signalled(want);
             flipped.push(output.clone());
@@ -440,6 +440,17 @@ impl Default for OutputColorState {
 }
 
 impl OutputColorState {
+    /// Whether this output can actually take an HDR signal: its
+    /// EDID advertised PQ or HLG with Type-1 static metadata.
+    /// Caps that parse but advertise only SDR EOTFs do not count —
+    /// signalling HDR at such a sink, or reporting it HDR-capable
+    /// to a game deciding its tonemap target, would be a lie.
+    pub fn hdr_capable(&self) -> bool {
+        self.hdr_caps
+            .map(|caps| caps.hdr_capable())
+            .unwrap_or(false)
+    }
+
     /// Build from a parsed EDID: primaries from the base block, the HDR caps
     /// from the CTA-861 extension. The output starts in SDR mode; HDR is
     /// signalled later (see `signal_hdr_for`) once HDR content is present.
@@ -1590,9 +1601,10 @@ mod tests {
             hdr: Some(HdrSinkCaps {
                 supports_pq: true,
                 static_metadata_type1: true,
-                desired_max_luminance: 200,
+                desired_max_luminance: 138,
                 ..HdrSinkCaps::default()
             }),
+            vertical_range_hz: Some((48, 144)),
             extensions: 1,
             monitor_name: None,
             serial_string: None,
@@ -1606,13 +1618,13 @@ mod tests {
         let mut hdr_state = state.clone();
         hdr_state.hdr_signalled = true;
         hdr_state.eotf = EotfCode::Pq;
-        hdr_state.peak_luminance = 200;
+        hdr_state.peak_luminance = 993;
         let conn = hdr_state.connector_state();
         assert_eq!(conn.colorspace, Colorspace::Bt2020Rgb);
         assert_eq!(conn.max_bpc, Some(10));
         let meta = conn.hdr_metadata.expect("HDR metadata");
         assert_eq!(meta.eotf, Eotf::SmpteSt2084);
-        assert_eq!(meta.max_display_mastering_luminance, 200);
+        assert_eq!(meta.max_display_mastering_luminance, 993);
         // Clearing the signal returns to the default.
         edid.hdr = None;
         let sdr = OutputColorState::from_edid(&edid);
