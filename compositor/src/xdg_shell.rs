@@ -206,6 +206,28 @@ impl XdgShellHandler for GenesisState {
         self.manager_set_maximized(id, false);
     }
 
+    // Client-initiated minimize: the client asks via
+    // `xdg_toplevel.set_minimized` — a headerless window's own
+    // traffic lights (Falcon, window header opt-out) drive this,
+    // since it has no compositor frame button. Smithay's default
+    // for this request is an empty handler, so without this the
+    // request is silently dropped and the yellow light does
+    // nothing (Kevon GF65 2027-01-01). Delegate to the same
+    // manager path the frame button and the foreign-toplevel
+    // manager use — one code path for every trigger. While
+    // locked, no minimize may start: it would move keyboard
+    // focus behind the lock surface (see `move_request`).
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if self.is_locked() {
+            marker!("MINIMIZE IGNORED locked");
+            return;
+        }
+        let Some(id) = self.registry.for_toplevel(&surface).map(|record| record.id) else {
+            return;
+        };
+        self.manager_set_minimized(id, true);
+    }
+
     fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
         let Some(id) = self.registry.for_toplevel(&surface).map(|record| record.id) else {
             surface.send_configure();
