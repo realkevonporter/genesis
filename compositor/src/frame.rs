@@ -18,6 +18,18 @@
 //! but keep their rounded corners (macOS keeps a zoomed window's
 //! corners rounded; see `rounded.rs::is_roundable`).
 //!
+//! Client-side decoration (the developer header opt-out,
+//! `window.header: false`, see `decoration.rs`): the client draws
+//! its own header (toolbar + traffic lights) inside its content, so
+//! Genesis draws NO title bar, buttons, icon, or title for that
+//! window. The frame rect shrinks to the content plus the 1px ring
+//! on every side (top inset 1, not 41), and the frame raster is the
+//! ring only — transparent inside, so a transparent client pixel
+//! shows what is under the window, never the app-color fill. The
+//! shadow and rounded corners stay: the window still separates from
+//! the desktop and keeps the same outline, and the 8px resize hit
+//! zones are unchanged (see `server::frame_zone_for_rect`).
+//!
 //! How it is drawn. The frame is a [`MemoryRenderBuffer`] rasterized
 //! on the CPU once per frame state and cached on the state (see
 //! [`CachedFrameBuffer`]): the raster is a full rounded-rect fill of
@@ -348,6 +360,9 @@ pub fn button_at(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FrameKey {
     size: (i32, i32),
+    /// Client-side decoration: ring-only raster, no title bar. A
+    /// mode flip re-rasters even at the same size.
+    header: bool,
     scale: i32,
     color: [u8; 3],
     active: bool,
@@ -673,6 +688,9 @@ struct FrameSpec {
     /// The registry id — the cache key.
     record_id: u64,
     rect: Rectangle<i32, Logical>,
+    /// Whether Genesis draws the title bar (server-side). False for
+    /// a client-side (headerless) window: ring-only frame.
+    header: bool,
     color: [u8; 3],
     active: bool,
     /// Phase C14: high contrast — the fill is black, the ring
@@ -741,7 +759,8 @@ fn frame_specs(state: &GenesisState) -> Vec<FrameSpec> {
         let Some(rect) = state.frame_rect(window) else {
             continue;
         };
-        let Some(zone) = frame_zone_for_rect(rect, pointer) else {
+        let Some(zone) = frame_zone_for_rect(rect, pointer, state.decoration_for_window(window))
+        else {
             continue;
         };
         if zone == FrameZone::Button {
@@ -810,17 +829,25 @@ fn frame_specs(state: &GenesisState) -> Vec<FrameSpec> {
         } else {
             app_frame_color(&record.app_id)
         };
+        let header = record.decoration.has_header();
         specs.push(FrameSpec {
             id: Id::from_wayland_resource(record.wl_surface()),
             record_id: record.id,
             rect,
+            header,
             color,
             active,
             high_contrast,
             maximized,
             hover: button_hover,
             pressed: button_pressed,
-            title: FrameText::display_title(&record.title, &record.app_id),
+            // Headerless: no title is drawn, so none is carried —
+            // a title change must not re-raster the ring.
+            title: if header {
+                FrameText::display_title(&record.title, &record.app_id)
+            } else {
+                String::new()
+            },
             app_id: record.app_id.clone(),
             alpha: state.frame_alpha_for(record.id),
         });
@@ -1014,38 +1041,67 @@ fn rasterize_frame(spec: &FrameSpec, scale: i32, text: &FrameText, icon: &Icon) 
                     if cov <= 0.0 {
                         continue;
                     }
-                    let mut rgb = spec.color;
-                    // Phase C14: high contrast — the ring is a full
-                    // white hairline, not the default 20% black
-                    // blend (invisible on the black fill).
-                    let (ring_rgb, ring_alpha) = if spec.high_contrast {
-                        (
-                            crate::accessibility::AccessibilityState::hc_title_ring(),
-                            1.0,
-                        )
+                    if !spec.header {
+                        // Headerless: the ring only. The interior
+                        // (including the corner gaps the client's
+                        // own rounding leaves) stays transparent —
+                        // the client owns its header and corners.
+                        let (ring_rgb, ring_alpha) = if spec.high_contrast {
+                            (
+                                crate::accessibility::AccessibilityState::hc_title_ring(),
+                                1.0,
+                            )
+                        } else {
+                            (RING_RGB, RING_ALPHA)
+                        };
+                        let ring_cov = smoothstep(-ring_w - 0.5, -ring_w + 0.5, d);
+                        let a = cov * ring_alpha * ring_cov;
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let rgb = [
+                            (ring_rgb[0] as f32 * a).round() as u8,
+                            (ring_rgb[1] as f32 * a).round() as u8,
+                            (ring_rgb[2] as f32 * a).round() as u8,
+                        ];
+                        (rgb, (a * 255.0).round() as u8)
                     } else {
-                        (RING_RGB, RING_ALPHA)
-                    };
-                    // The ring's inner boundary fades over 1px
-                    // instead of stair-stepping along the arc.
-                    let ring_cov = smoothstep(-ring_w - 0.5, -ring_w + 0.5, d);
-                    if ring_cov > 0.0 {
-                        rgb = blend(ring_rgb, ring_alpha * ring_cov, rgb);
+                        let mut rgb = spec.color;
+                        // Phase C14: high contrast — the ring is a full
+                        // white hairline, not the default 20% black
+                        // blend (invisible on the black fill).
+                        let (ring_rgb, ring_alpha) = if spec.high_contrast {
+                            (
+                                crate::accessibility::AccessibilityState::hc_title_ring(),
+                                1.0,
+                            )
+                        } else {
+                            (RING_RGB, RING_ALPHA)
+                        };
+                        // The ring's inner boundary fades over 1px
+                        // instead of stair-stepping along the arc.
+                        let ring_cov = smoothstep(-ring_w - 0.5, -ring_w + 0.5, d);
+                        if ring_cov > 0.0 {
+                            rgb = blend(ring_rgb, ring_alpha * ring_cov, rgb);
+                        }
+                        // Premultiply by coverage: the buffer is
+                        // Argb8888 (premultiplied), so full-strength
+                        // RGB at low alpha would add a bright stepped
+                        // fringe under ONE/ONE_MINUS_SRC_ALPHA.
+                        let rgb = [
+                            (rgb[0] as f32 * cov).round() as u8,
+                            (rgb[1] as f32 * cov).round() as u8,
+                            (rgb[2] as f32 * cov).round() as u8,
+                        ];
+                        (rgb, (cov * 255.0).round() as u8)
                     }
-                    // Premultiply by coverage: the buffer is
-                    // Argb8888 (premultiplied), so full-strength
-                    // RGB at low alpha would add a bright stepped
-                    // fringe under ONE/ONE_MINUS_SRC_ALPHA.
-                    let rgb = [
-                        (rgb[0] as f32 * cov).round() as u8,
-                        (rgb[1] as f32 * cov).round() as u8,
-                        (rgb[2] as f32 * cov).round() as u8,
-                    ];
-                    (rgb, (cov * 255.0).round() as u8)
-                } else {
+                } else if spec.header {
                     (spec.color, 255)
+                } else {
+                    // Headerless interior: transparent (see above).
+                    continue;
                 };
-            if px >= btn_x0 && px < btn_x1 && py >= btn_y0 && py < btn_y1 {
+            if spec.header && px >= btn_x0 && px < btn_x1 && py >= btn_y0 && py < btn_y1 {
                 for (rect, button) in buttons.iter().zip(button_kinds) {
                     // The traffic-light circle (item 6): a 12px
                     // circle centered in the 28px hit rect. The
@@ -1106,6 +1162,9 @@ fn rasterize_frame(spec: &FrameSpec, scale: i32, text: &FrameText, icon: &Icon) 
     // native 20x20 to the scaled slot); the title draws in the glyph
     // color — active textPrimary, inactive textSecondary (manifest
     // §3) — truncated with "…" before the control zone.
+    if !spec.header {
+        return pixels;
+    }
     blit_icon(&mut pixels, w, h, icon, scale);
     if let Some(baseline) = text.baseline(scale) {
         let max_title_w =
@@ -1270,6 +1329,7 @@ where
     let raster = crate::display::raster_scale(scale);
     let key = FrameKey {
         size: (spec.rect.size.w, spec.rect.size.h),
+        header: spec.header,
         scale: raster,
         color: spec.color,
         active: spec.active,
@@ -1287,12 +1347,13 @@ where
             // It fires on the first raster and whenever the title or
             // the icon source changes — hover/pressed rebuilds, whose
             // keys differ only there, stay silent.
-            let changed = match state.frame_buffers.get(&spec.record_id) {
-                Some(cached) => {
-                    cached.key.title != key.title || cached.key.icon_hash != key.icon_hash
-                }
-                None => true,
-            };
+            let changed = spec.header
+                && match state.frame_buffers.get(&spec.record_id) {
+                    Some(cached) => {
+                        cached.key.title != key.title || cached.key.icon_hash != key.icon_hash
+                    }
+                    None => true,
+                };
             if changed {
                 let source = match icon.source {
                     IconSource::File => "file",
@@ -1312,7 +1373,10 @@ where
                 Size::from((spec.rect.size.w * raster, spec.rect.size.h * raster)),
                 raster,
                 Transform::Normal,
-                Some(opaque_regions(spec.rect.size, raster)),
+                // Headerless frames are transparent inside: claim
+                // no opaque regions, or the damage tracker would
+                // skip repainting what shows through the client.
+                spec.header.then(|| opaque_regions(spec.rect.size, raster)),
             );
             state.frame_buffers.insert(
                 spec.record_id,
@@ -1434,6 +1498,7 @@ mod tests {
             id: Id::new(),
             record_id: 1,
             rect: Rectangle::new(Point::from((0, 0)), Size::from((802, 342))),
+            header: true,
             color: app_frame_color("terminal"),
             active: true,
             high_contrast: false,
@@ -1600,6 +1665,52 @@ mod tests {
         assert_eq!(pixel(&pixels, 802, 800, 340), [0, 0, 0, 0]);
         // Just inside the top-left arc: opaque fill.
         assert_eq!(pixel(&pixels, 802, 20, 20), [0x27, 0x18, 0x11, 255]);
+    }
+
+    #[test]
+    fn headerless_frame_is_ring_only() {
+        // Client-side decoration: an 800x300 client frames to
+        // 802x302 (ring on every side, no title bar). The raster is
+        // the 1px ring only — interior, toolbar band, and button
+        // row all transparent, so the client's own header shows
+        // with nothing of Genesis's over or under it.
+        let mut spec = terminal_spec();
+        spec.header = false;
+        spec.rect = Rectangle::new(Point::from((0, 0)), Size::from((802, 302)));
+        spec.title = String::new();
+        let pixels = frame_pixels(&spec, 1);
+        assert_eq!(pixels.len(), 802 * 302 * 4);
+        // Interior + the band where the title bar / traffic lights
+        // would be: fully transparent (no fill, no buttons, no
+        // icon, no title).
+        assert_eq!(pixel(&pixels, 802, 400, 150), [0, 0, 0, 0]);
+        assert_eq!(pixel(&pixels, 802, 200, 20), [0, 0, 0, 0]);
+        assert_eq!(pixel(&pixels, 802, 775, 21), [0, 0, 0, 0]);
+        assert_eq!(pixel(&pixels, 802, 23, 20), [0, 0, 0, 0]);
+        // The ring: black at 20% (alpha 51) on every edge, exactly
+        // the hairline the server-side frame blends over its fill.
+        assert_eq!(pixel(&pixels, 802, 400, 0), [0, 0, 0, 51]);
+        assert_eq!(pixel(&pixels, 802, 0, 150), [0, 0, 0, 51]);
+        assert_eq!(pixel(&pixels, 802, 801, 150), [0, 0, 0, 51]);
+        assert_eq!(pixel(&pixels, 802, 400, 301), [0, 0, 0, 51]);
+        // Outside the rounded corners: transparent, as server-side.
+        assert_eq!(pixel(&pixels, 802, 1, 1), [0, 0, 0, 0]);
+        assert_eq!(pixel(&pixels, 802, 800, 300), [0, 0, 0, 0]);
+        // No traffic-light colors anywhere in the raster.
+        for color in [TRAFFIC_CLOSE, TRAFFIC_MINIMIZE, TRAFFIC_MAXIMIZE] {
+            assert_eq!(
+                count_color(
+                    &pixels,
+                    802,
+                    0,
+                    0,
+                    802,
+                    302,
+                    [color[2], color[1], color[0], 255]
+                ),
+                0
+            );
+        }
     }
 
     #[test]

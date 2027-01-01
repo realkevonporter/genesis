@@ -926,8 +926,14 @@ impl GenesisState {
         target: &smithay::output::Output,
     ) -> ExpandedGeometry {
         let work_area = self.work_area_for(target);
-        let max_size = maximized_content_size(work_area.size);
-        let max_rect = Rectangle::new(surface_location_for_frame_origin(work_area.loc), max_size);
+        // A client-side (headerless) window's maximized content is
+        // the title bar taller — no Genesis header to reserve.
+        let mode = self.decoration_for_id(surface_id);
+        let max_size = maximized_content_size(work_area.size, mode);
+        let max_rect = Rectangle::new(
+            surface_location_for_frame_origin(work_area.loc, mode),
+            max_size,
+        );
         let output_size = self.output_logical_size(target);
         let output_origin = self
             .space

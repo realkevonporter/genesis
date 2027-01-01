@@ -24,6 +24,38 @@ use smithay::{
 
 use crate::runtime_bridge::SessionId;
 
+/// Who draws a toplevel's window header (the `xdg-decoration`
+/// negotiation, see `decoration.rs`): Genesis draws the 40px title
+/// bar with traffic lights ([`ServerSide`](Self::ServerSide), the
+/// default for every toplevel), or the client draws its own header
+/// inside its content and Genesis draws no title bar at all
+/// ([`ClientSide`](Self::ClientSide) — the developer opt-out,
+/// manifest `window.header: false`). The mode decides the frame's
+/// top inset (see `server::frame_top_inset`): server-side reserves
+/// title bar + border above the content, client-side only the 1px
+/// border ring remains and the content fills the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DecorationMode {
+    #[default]
+    ServerSide,
+    ClientSide,
+}
+
+impl DecorationMode {
+    /// Whether Genesis draws the title bar for this mode.
+    pub fn has_header(self) -> bool {
+        matches!(self, DecorationMode::ServerSide)
+    }
+
+    /// The marker/bridge spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DecorationMode::ServerSide => "server-side",
+            DecorationMode::ClientSide => "client-side",
+        }
+    }
+}
+
 /// One toplevel surface the compositor knows about.
 #[derive(Debug)]
 pub struct SurfaceRecord {
@@ -55,6 +87,12 @@ pub struct SurfaceRecord {
     /// text field) instead of snapping the window. Record removal
     /// clears it automatically — no stale flag on disconnect.
     pub text_input_active: bool,
+    /// The negotiated decoration mode (see [`DecorationMode`]).
+    /// Server-side until the client binds `zxdg_decoration_manager_v1`
+    /// and requests client-side; `unset_mode` restores server-side.
+    /// Record removal clears it automatically — a recreated surface
+    /// renegotiates from the default.
+    pub decoration: DecorationMode,
 }
 
 impl SurfaceRecord {
@@ -102,6 +140,7 @@ impl SurfaceRegistry {
             has_buffer: false,
             close_requested: false,
             text_input_active: false,
+            decoration: DecorationMode::ServerSide,
         });
         id
     }
