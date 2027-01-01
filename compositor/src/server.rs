@@ -34,7 +34,7 @@ use smithay::{
     delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_session_lock,
     delegate_shm, delegate_single_pixel_buffer, delegate_tablet_manager,
     delegate_text_input_manager, delegate_viewporter, delegate_virtual_keyboard_manager,
-    delegate_xdg_activation, delegate_xdg_shell,
+    delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface, PopupManager, Space, Window, WindowSurfaceType},
     input::{
         pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
@@ -75,7 +75,7 @@ use smithay::{
                 Layer as WlrLayer, LayerSurface as WlrLayerSurface, WlrLayerShellHandler,
                 WlrLayerShellState,
             },
-            xdg::XdgShellState,
+            xdg::{decoration::XdgDecorationState, XdgShellState},
         },
         shm::{ShmHandler, ShmState},
         single_pixel_buffer::SinglePixelBufferState,
@@ -149,7 +149,7 @@ use crate::{
     runtime_bridge::{self, SessionId},
     screencopy::ScreencopyState,
     session_lock::SessionLock,
-    surface_registry::SurfaceRegistry,
+    surface_registry::{DecorationMode, SurfaceRegistry},
     tablet::TabletState,
     text::{FrameText, MenuText, FONT_NAME, MENU_FONT_NAME},
 };
@@ -202,6 +202,12 @@ pub struct GenesisState {
     pub dh: DisplayHandle,
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
+    /// The `zxdg_decoration_manager_v1` global (developer window-header
+    /// opt-out, see `decoration.rs`): clients that draw their own
+    /// header request client-side decoration; everyone else keeps the
+    /// Genesis title bar. Retained so the global stays advertised.
+    #[allow(dead_code)]
+    pub xdg_decoration_state: XdgDecorationState,
     pub shm_state: ShmState,
     pub seat_state: SeatState<Self>,
     /// Retained even though nothing reads it: the xdg-output-manager
@@ -1235,6 +1241,7 @@ impl GenesisState {
     ) -> Self {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "sevyn");
@@ -1484,6 +1491,7 @@ impl GenesisState {
             dh: dh.clone(),
             compositor_state,
             xdg_shell_state,
+            xdg_decoration_state,
             shm_state,
             seat_state,
             output_manager_state,
@@ -1680,11 +1688,17 @@ impl GenesisState {
         const CASCADE_STEP: i32 = 48;
         let count = self.space.elements().count() as i32;
         let geometry = window.geometry();
-        let frame_size = frame_size_for_client(geometry.size);
+        // A new toplevel is not registered yet (and has not negotiated
+        // decoration), so this reads the server-side default; the
+        // mode-change path repositions the window if the client then
+        // requests client-side (see `decoration.rs`).
+        let mode = self.decoration_for_window(window);
+        let top_inset = frame_top_inset(mode);
+        let frame_size = frame_size_for_client(geometry.size, mode);
         let min_x = FRAME_BORDER_WIDTH;
-        let min_y = FRAME_TOP_INSET;
+        let min_y = top_inset;
         let max_x = (self.output_size.w - frame_size.w + FRAME_BORDER_WIDTH).max(min_x);
-        let max_y = (self.output_size.h - frame_size.h + FRAME_TOP_INSET).max(min_y);
+        let max_y = (self.output_size.h - frame_size.h + top_inset).max(min_y);
         let (x, y) = match self.placement_policy {
             PlacementPolicy::Cascade => (
                 (count * CASCADE_STEP).clamp(min_x, max_x),
@@ -1692,7 +1706,7 @@ impl GenesisState {
             ),
             PlacementPolicy::Center => {
                 let work = self.work_area_for(&self.output.clone());
-                let centered = centered_location(work, frame_size);
+                let centered = centered_location(work, frame_size, mode);
                 (
                     (centered.x + count * CASCADE_STEP).clamp(min_x, max_x),
                     (centered.y + count * CASCADE_STEP).clamp(min_y, max_y),
@@ -1707,17 +1721,43 @@ impl GenesisState {
     /// when the window is not in the space.
     pub fn frame_rect(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
         let location = self.space.element_location(window)?;
-        Some(frame_rect_for_client(Rectangle::new(
-            location,
-            window.geometry().size,
-        )))
+        Some(frame_rect_for_client(
+            Rectangle::new(location, window.geometry().size),
+            self.decoration_for_window(window),
+        ))
+    }
+
+    /// The negotiated decoration mode for a window (see
+    /// `decoration.rs`): the registry record's mode, or the
+    /// server-side default for a window with no record yet (a new
+    /// toplevel being placed, an adopted surface before its record).
+    pub fn decoration_for_window(&self, window: &Window) -> DecorationMode {
+        self.registry
+            .records()
+            .iter()
+            .find(|record| record.window == *window)
+            .map(|record| record.decoration)
+            .unwrap_or_default()
+    }
+
+    /// The negotiated decoration mode for a registry id (the
+    /// server-side default for an unknown id).
+    pub fn decoration_for_id(&self, surface_id: u64) -> DecorationMode {
+        self.registry
+            .get(surface_id)
+            .map(|record| record.decoration)
+            .unwrap_or_default()
     }
 
     /// The frame zone at a point for a mapped window (see
     /// [`frame_zone_for_rect`]). `None` when the window is not in
     /// the space or the point is outside its frame rect.
     pub fn frame_zone(&self, window: &Window, location: Point<f64, Logical>) -> Option<FrameZone> {
-        frame_zone_for_rect(self.frame_rect(window)?, location)
+        frame_zone_for_rect(
+            self.frame_rect(window)?,
+            location,
+            self.decoration_for_window(window),
+        )
     }
 
     /// Give keyboard focus to a window (or clear it), updating the
@@ -2205,10 +2245,14 @@ impl PlacementPolicy {
 pub fn centered_location(
     work_area: Rectangle<i32, Logical>,
     frame_size: Size<i32, Logical>,
+    mode: DecorationMode,
 ) -> Point<i32, Logical> {
     let frame_x = work_area.loc.x + ((work_area.size.w - frame_size.w) / 2).max(0);
     let frame_y = work_area.loc.y + ((work_area.size.h - frame_size.h) / 2).max(0);
-    Point::from((frame_x + FRAME_BORDER_WIDTH, frame_y + FRAME_TOP_INSET))
+    Point::from((
+        frame_x + FRAME_BORDER_WIDTH,
+        frame_y + frame_top_inset(mode),
+    ))
 }
 
 /// Frame geometry (SCOPE.md §0): the frame is a per-window frame
@@ -2241,6 +2285,21 @@ pub(crate) const FRAME_CONTROL_ZONE_WIDTH: i32 = 100;
 /// Top inset: title bar + top border.
 pub(crate) const FRAME_TOP_INSET: i32 = FRAME_TITLE_BAR_HEIGHT + FRAME_BORDER_WIDTH;
 
+/// The frame's top inset for a decoration mode: server-side reserves
+/// the title bar + top border above the content; client-side (the
+/// developer header opt-out) reserves only the 1px border ring — the
+/// client draws its own header inside its content, so the content
+/// fills the window and no Genesis title bar exists. The border ring,
+/// shadow, and rounded corners stay in both modes (see `frame.rs`:
+/// the headerless frame raster is the ring only, transparent inside),
+/// and the 8px resize hit zones are unchanged on every edge.
+pub(crate) fn frame_top_inset(mode: DecorationMode) -> i32 {
+    match mode {
+        DecorationMode::ServerSide => FRAME_TOP_INSET,
+        DecorationMode::ClientSide => FRAME_BORDER_WIDTH,
+    }
+}
+
 /// Which part of a window frame a point is in, computed from the
 /// frame rect (see [`frame_zone_for_rect`]). `Content` is the client
 /// area itself — the surface hit-test resolves it, not the frame.
@@ -2262,22 +2321,28 @@ pub(crate) enum FrameZone {
 /// The frame size for a client size: the client size expanded by the
 /// frame insets (top = title bar + top border, sides/bottom =
 /// border width).
-pub(crate) fn frame_size_for_client(client: Size<i32, Logical>) -> Size<i32, Logical> {
+pub(crate) fn frame_size_for_client(
+    client: Size<i32, Logical>,
+    mode: DecorationMode,
+) -> Size<i32, Logical> {
     Size::from((
         client.w + 2 * FRAME_BORDER_WIDTH,
-        client.h + FRAME_TOP_INSET + FRAME_BORDER_WIDTH,
+        client.h + frame_top_inset(mode) + FRAME_BORDER_WIDTH,
     ))
 }
 
 /// The frame rect for a client rect: the client rect expanded by the
 /// frame insets.
-pub(crate) fn frame_rect_for_client(client: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+pub(crate) fn frame_rect_for_client(
+    client: Rectangle<i32, Logical>,
+    mode: DecorationMode,
+) -> Rectangle<i32, Logical> {
     Rectangle::new(
         Point::from((
             client.loc.x - FRAME_BORDER_WIDTH,
-            client.loc.y - FRAME_TOP_INSET,
+            client.loc.y - frame_top_inset(mode),
         )),
-        frame_size_for_client(client.size),
+        frame_size_for_client(client.size, mode),
     )
 }
 
@@ -2288,10 +2353,13 @@ pub(crate) fn frame_rect_for_client(client: Rectangle<i32, Logical>) -> Rectangl
 /// before (see `manager_set_maximized`). Clamped to at least 1px per
 /// axis: a work area smaller than the insets must never produce a
 /// zero or negative configure size. Pure function, unit-tested below.
-pub(crate) fn maximized_content_size(work_area: Size<i32, Logical>) -> Size<i32, Logical> {
+pub(crate) fn maximized_content_size(
+    work_area: Size<i32, Logical>,
+    mode: DecorationMode,
+) -> Size<i32, Logical> {
     Size::from((
         (work_area.w - 2 * FRAME_BORDER_WIDTH).max(1),
-        (work_area.h - FRAME_TOP_INSET - FRAME_BORDER_WIDTH).max(1),
+        (work_area.h - frame_top_inset(mode) - FRAME_BORDER_WIDTH).max(1),
     ))
 }
 
@@ -2305,8 +2373,12 @@ pub(crate) fn maximized_content_size(work_area: Size<i32, Logical>) -> Size<i32,
 /// function, unit-tested below.
 pub(crate) fn surface_location_for_frame_origin(
     origin: Point<i32, Logical>,
+    mode: DecorationMode,
 ) -> Point<i32, Logical> {
-    Point::from((origin.x + FRAME_BORDER_WIDTH, origin.y + FRAME_TOP_INSET))
+    Point::from((
+        origin.x + FRAME_BORDER_WIDTH,
+        origin.y + frame_top_inset(mode),
+    ))
 }
 
 /// The frame zone at a point, or `None` when the point is outside
@@ -2318,6 +2390,7 @@ pub(crate) fn surface_location_for_frame_origin(
 pub(crate) fn frame_zone_for_rect(
     frame: Rectangle<i32, Logical>,
     location: Point<f64, Logical>,
+    mode: DecorationMode,
 ) -> Option<FrameZone> {
     let x = location.x - frame.loc.x as f64;
     let y = location.y - frame.loc.y as f64;
@@ -2341,7 +2414,13 @@ pub(crate) fn frame_zone_for_rect(
         (_, _, true, _) => FrameZone::Left,
         (_, _, _, true) => FrameZone::Right,
         _ => {
-            if y < FRAME_TOP_INSET as f64 {
+            // Client-side has no title-bar band: everything below the
+            // top resize edge is client content, so the client's own
+            // toolbar (and its traffic lights) takes the clicks —
+            // no TitleBar/Button zone ever intercepts them. The 8px
+            // resize edges/corners above still win, on the top edge
+            // exactly as on the sides and bottom.
+            if mode.has_header() && y < FRAME_TOP_INSET as f64 {
                 if x >= w - FRAME_CONTROL_ZONE_WIDTH as f64 {
                     FrameZone::Button
                 } else {
@@ -2908,6 +2987,7 @@ delegate_seat!(GenesisState);
 delegate_pointer_gestures!(GenesisState);
 delegate_output!(GenesisState);
 delegate_xdg_shell!(GenesisState);
+delegate_xdg_decoration!(GenesisState);
 delegate_layer_shell!(GenesisState);
 delegate_session_lock!(GenesisState);
 delegate_presentation!(GenesisState);
@@ -2933,7 +3013,10 @@ mod tests {
     fn frame() -> Rectangle<i32, Logical> {
         // An 800x300 client at (1, 41): the first cascaded window's
         // frame is (0, 0, 802, 342).
-        frame_rect_for_client(Rectangle::new(Point::from((1, 41)), Size::from((800, 300))))
+        frame_rect_for_client(
+            Rectangle::new(Point::from((1, 41)), Size::from((800, 300))),
+            DecorationMode::ServerSide,
+        )
     }
 
     #[test]
@@ -2942,7 +3025,7 @@ mod tests {
         assert_eq!(rect.loc, Point::from((0, 0)));
         assert_eq!(rect.size, Size::from((802, 342)));
         assert_eq!(
-            frame_size_for_client(Size::from((800, 300))),
+            frame_size_for_client(Size::from((800, 300)), DecorationMode::ServerSide),
             Size::from((802, 342))
         );
     }
@@ -2950,7 +3033,9 @@ mod tests {
     #[test]
     fn frame_zone_title_bar_edges_corners() {
         let rect = frame();
-        let zone = |x: f64, y: f64| frame_zone_for_rect(rect, Point::from((x, y)));
+        let zone = |x: f64, y: f64| {
+            frame_zone_for_rect(rect, Point::from((x, y)), DecorationMode::ServerSide)
+        };
         // Title bar: the band below the top edge zone.
         assert_eq!(zone(401.0, 20.0), Some(FrameZone::TitleBar));
         assert_eq!(zone(401.0, 8.0), Some(FrameZone::TitleBar));
@@ -2970,7 +3055,9 @@ mod tests {
     #[test]
     fn frame_zone_button_zone_is_right_end_of_title_bar() {
         let rect = frame();
-        let zone = |x: f64, y: f64| frame_zone_for_rect(rect, Point::from((x, y)));
+        let zone = |x: f64, y: f64| {
+            frame_zone_for_rect(rect, Point::from((x, y)), DecorationMode::ServerSide)
+        };
         // The rightmost 100px of the title-bar band (below the top
         // edge zone, left of the right edge zone).
         assert_eq!(zone(750.0, 20.0), Some(FrameZone::Button));
@@ -2985,7 +3072,9 @@ mod tests {
     #[test]
     fn frame_zone_content_and_client_edge_band() {
         let rect = frame();
-        let zone = |x: f64, y: f64| frame_zone_for_rect(rect, Point::from((x, y)));
+        let zone = |x: f64, y: f64| {
+            frame_zone_for_rect(rect, Point::from((x, y)), DecorationMode::ServerSide)
+        };
         // Content: the client area below the title bar.
         assert_eq!(zone(401.0, 200.0), Some(FrameZone::Content));
         assert_eq!(zone(401.0, 41.0), Some(FrameZone::Content));
@@ -3000,7 +3089,9 @@ mod tests {
     #[test]
     fn frame_zone_outside_rect_is_none() {
         let rect = frame();
-        let zone = |x: f64, y: f64| frame_zone_for_rect(rect, Point::from((x, y)));
+        let zone = |x: f64, y: f64| {
+            frame_zone_for_rect(rect, Point::from((x, y)), DecorationMode::ServerSide)
+        };
         assert_eq!(zone(-1.0, 20.0), None);
         assert_eq!(zone(802.0, 20.0), None);
         assert_eq!(zone(401.0, -1.0), None);
@@ -3013,14 +3104,15 @@ mod tests {
         // client) centers: frame x = (1280-802)/2 = 239, frame
         // y = 32 + (768-542)/2 = 145; client sits at +1/+41.
         let work = Rectangle::new(Point::from((0, 32)), Size::from((1280, 768)));
-        let location = centered_location(work, Size::from((802, 542)));
+        let location = centered_location(work, Size::from((802, 542)), DecorationMode::ServerSide);
         assert_eq!(location, Point::from((240, 186)));
     }
 
     #[test]
     fn centered_location_pins_an_oversized_frame_to_the_origin() {
         let work = Rectangle::new(Point::from((0, 32)), Size::from((1280, 768)));
-        let location = centered_location(work, Size::from((2000, 1000)));
+        let location =
+            centered_location(work, Size::from((2000, 1000)), DecorationMode::ServerSide);
         assert_eq!(location, Point::from((1, 73)));
     }
 
@@ -3043,29 +3135,32 @@ mod tests {
         // area IS the output): 1280x800 -> 1278x758 content, the
         // frame visible around it.
         assert_eq!(
-            maximized_content_size(Size::from((1280, 800))),
+            maximized_content_size(Size::from((1280, 800)), DecorationMode::ServerSide),
             Size::from((1278, 758))
         );
         // With the shell's 48px exclusive zone the work area is
         // 1280x752 -> 1278x710.
         assert_eq!(
-            maximized_content_size(Size::from((1280, 752))),
+            maximized_content_size(Size::from((1280, 752)), DecorationMode::ServerSide),
             Size::from((1278, 710))
         );
         // The maximized content size is the inverse of the frame
         // size: expanding it by the insets recovers the work area.
-        let content = maximized_content_size(Size::from((1280, 800)));
-        assert_eq!(frame_size_for_client(content), Size::from((1280, 800)));
+        let content = maximized_content_size(Size::from((1280, 800)), DecorationMode::ServerSide);
+        assert_eq!(
+            frame_size_for_client(content, DecorationMode::ServerSide),
+            Size::from((1280, 800))
+        );
     }
 
     #[test]
     fn maximized_content_size_never_goes_below_one() {
         assert_eq!(
-            maximized_content_size(Size::from((1, 1))),
+            maximized_content_size(Size::from((1, 1)), DecorationMode::ServerSide),
             Size::from((1, 1))
         );
         assert_eq!(
-            maximized_content_size(Size::from((0, 0))),
+            maximized_content_size(Size::from((0, 0)), DecorationMode::ServerSide),
             Size::from((1, 1))
         );
     }
@@ -3075,22 +3170,111 @@ mod tests {
         // Work-area origin (0, 0): the surface sits at (1, 41) so
         // the frame lands at (0, 0).
         assert_eq!(
-            surface_location_for_frame_origin(Point::from((0, 0))),
+            surface_location_for_frame_origin(Point::from((0, 0)), DecorationMode::ServerSide),
             Point::from((1, 41))
         );
         // A 48px exclusive zone: work-area origin (0, 48), surface
         // at (1, 89), frame top at the work-area origin.
         assert_eq!(
-            surface_location_for_frame_origin(Point::from((0, 48))),
+            surface_location_for_frame_origin(Point::from((0, 48)), DecorationMode::ServerSide),
             Point::from((1, 89))
         );
         // Round-trip: the frame rect of a client at the computed
         // location starts at the origin.
         let origin = Point::from((0, 0));
-        let client_loc = surface_location_for_frame_origin(origin);
-        let rect = frame_rect_for_client(Rectangle::new(client_loc, Size::from((1278, 758))));
+        let client_loc = surface_location_for_frame_origin(origin, DecorationMode::ServerSide);
+        let rect = frame_rect_for_client(
+            Rectangle::new(client_loc, Size::from((1278, 758))),
+            DecorationMode::ServerSide,
+        );
         assert_eq!(rect.loc, origin);
         assert_eq!(rect.size, Size::from((1280, 800)));
+    }
+
+    #[test]
+    fn client_side_frame_is_border_only() {
+        // The header opt-out: the frame is the client rect expanded
+        // by the 1px ring on every side — no 40px title bar. An
+        // 800x300 client at (1, 1) frames to (0, 0, 802, 302).
+        let rect = frame_rect_for_client(
+            Rectangle::new(Point::from((1, 1)), Size::from((800, 300))),
+            DecorationMode::ClientSide,
+        );
+        assert_eq!(rect.loc, Point::from((0, 0)));
+        assert_eq!(rect.size, Size::from((802, 302)));
+        assert_eq!(
+            frame_size_for_client(Size::from((800, 300)), DecorationMode::ClientSide),
+            Size::from((802, 302))
+        );
+        assert_eq!(frame_top_inset(DecorationMode::ClientSide), 1);
+        assert_eq!(frame_top_inset(DecorationMode::ServerSide), 41);
+    }
+
+    #[test]
+    fn client_side_maximized_content_grows_by_the_title_bar() {
+        // Maximized client-side content is the work area minus the
+        // ring only: exactly the 40px title bar taller than
+        // server-side, and the inverse of the client-side frame size.
+        let content = maximized_content_size(Size::from((1280, 800)), DecorationMode::ClientSide);
+        assert_eq!(content, Size::from((1278, 798)));
+        assert_eq!(
+            frame_size_for_client(content, DecorationMode::ClientSide),
+            Size::from((1280, 800))
+        );
+        let server = maximized_content_size(Size::from((1280, 800)), DecorationMode::ServerSide);
+        assert_eq!(content.h - server.h, FRAME_TITLE_BAR_HEIGHT);
+        // The surface sits 1px inside the frame origin, and the
+        // round-trip recovers the work area exactly.
+        let loc =
+            surface_location_for_frame_origin(Point::from((0, 48)), DecorationMode::ClientSide);
+        assert_eq!(loc, Point::from((1, 49)));
+        let rect = frame_rect_for_client(
+            Rectangle::new(loc, Size::from((1278, 798))),
+            DecorationMode::ClientSide,
+        );
+        assert_eq!(rect.loc, Point::from((0, 48)));
+        assert_eq!(rect.size, Size::from((1280, 800)));
+    }
+
+    #[test]
+    fn client_side_zone_has_no_title_bar_or_buttons() {
+        // The client's own toolbar takes the clicks: where the
+        // server-side title bar / button zone would claim the point
+        // (y 8..41, including the rightmost 100px), client-side
+        // reports Content. The 8px resize edges/corners still win
+        // on every side, top included.
+        let rect = frame_rect_for_client(
+            Rectangle::new(Point::from((1, 1)), Size::from((800, 300))),
+            DecorationMode::ClientSide,
+        );
+        let zone = |x: f64, y: f64| {
+            frame_zone_for_rect(rect, Point::from((x, y)), DecorationMode::ClientSide)
+        };
+        assert_eq!(zone(401.0, 20.0), Some(FrameZone::Content));
+        assert_eq!(zone(401.0, 8.0), Some(FrameZone::Content));
+        assert_eq!(zone(750.0, 20.0), Some(FrameZone::Content));
+        assert_eq!(zone(750.0, 40.0), Some(FrameZone::Content));
+        // Resize zones unchanged.
+        assert_eq!(zone(401.0, 4.0), Some(FrameZone::Top));
+        assert_eq!(zone(401.0, 298.0), Some(FrameZone::Bottom));
+        assert_eq!(zone(4.0, 150.0), Some(FrameZone::Left));
+        assert_eq!(zone(798.0, 150.0), Some(FrameZone::Right));
+        assert_eq!(zone(4.0, 4.0), Some(FrameZone::TopLeft));
+        assert_eq!(zone(798.0, 4.0), Some(FrameZone::TopRight));
+        assert_eq!(zone(4.0, 298.0), Some(FrameZone::BottomLeft));
+        assert_eq!(zone(798.0, 298.0), Some(FrameZone::BottomRight));
+        assert_eq!(zone(-1.0, 20.0), None);
+        assert_eq!(zone(401.0, 302.0), None);
+    }
+
+    #[test]
+    fn client_side_centered_location_uses_border_inset() {
+        // An 802x502 client-side frame (800x500 client) centered in
+        // the work area below a 32px top bar: frame y =
+        // 32 + (768-502)/2 = 165; the client sits at +1/+1.
+        let work = Rectangle::new(Point::from((0, 32)), Size::from((1280, 768)));
+        let location = centered_location(work, Size::from((802, 502)), DecorationMode::ClientSide);
+        assert_eq!(location, Point::from((240, 166)));
     }
 
     /// A live `GenesisState` for the display state-machine tests:

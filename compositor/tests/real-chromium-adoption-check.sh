@@ -28,7 +28,10 @@
 #       Chrome's shadow offset (16,10)). The Browser chrome strip is
 #       intact above the rect, and Chromium opened exactly one
 #       toplevel. The page is a SUB-RECTANGLE of the Chromium window —
-#       titlebar + infobar + shadow margins sit around it — so the
+#       infobar + shadow margins sit around it (no Chromium titlebar:
+#       Genesis negotiates server-side decoration by default, so
+#       Chromium drops its CSD titlebar and R1 asserts zero
+#       inactive-titlebar band) — so the
 #       check never asserts the page "fills" the rect. One exception
 #       to the full-image scan, the white (infobar) scan only: rows
 #       above the client origin are the Genesis frame title-bar band,
@@ -123,15 +126,18 @@
 #       arrives, but a silent geometry is an observation, never a
 #       verdict.
 #
-# The Chromium window's own frame: with --no-sandbox Chromium shows
-# an infobar (white, ~35 px tall) between its titlebar and the page,
-# and its geometry is inset within its buffer by shadow margins
+# The Chromium window's own frame: Genesis advertises
+# zxdg_decoration_manager_v1 with a server-side default, so Chromium
+# draws NO titlebar of its own (standalone it wears the Genesis
+# frame; adopted, no header inside the rect). With --no-sandbox it
+# still shows an infobar (white, ~35 px tall) above the page, and
+# its geometry is inset within its buffer by shadow margins
 # (16,10) — the page's red rectangle is offset inside the window by
 # that inset, and the window's visible size (768x306 for an 800x348
 # window-size) is the geometry, not the buffer. The check measures
-# all three parts (page, titlebar, infobar) and pins the window by
-# their union-min, so it proves the whole window's placement, not
-# just the page's.
+# the page and infobar (and asserts the titlebar colour is absent)
+# and pins the window by their union-min, so it proves the whole
+# window's placement, not just the page's.
 #
 # The rect geometry is derived from the captured pixels, not assumed:
 # the Browser chrome strip's solid grey bounds the Browser window's
@@ -227,12 +233,13 @@ CHROME_GRAY_R=64; CHROME_GRAY_G=64; CHROME_GRAY_B=64
 CONTENT_R=24; CONTENT_G=40; CONTENT_B=24
 CLEAR_R=13; CLEAR_G=13; CLEAR_B=20
 # Real Chromium's own window frame (pinned snapshot 159): the
-# INACTIVE titlebar (221,227,233) — adoption leaves `Activated` on
-# the Browser window, so the adopted Chromium renders its inactive
-# titlebar — and the --no-sandbox infobar (white). Both are Chrome
-# UI, not the page: they sit inside the adopted window above the
-# page, and the check scans them to prove the WHOLE window (not just
-# the page) renders inside the rect.
+# INACTIVE titlebar colour (221,227,233) it used to draw before
+# Genesis advertised zxdg_decoration_manager_v1 — with the
+# server-side default negotiated, Chromium draws no titlebar, so
+# the check scans for this colour to prove its ABSENCE (and that
+# none leaks outside the rect) — and the --no-sandbox infobar
+# (white), Chrome UI above the page, scanned to prove the WHOLE
+# window (not just the page) renders inside the rect.
 TITLEBAR_R=221; TITLEBAR_G=227; TITLEBAR_B=233
 TITLEBAR_TOL=4
 INFOBAR_R=255; INFOBAR_G=255; INFOBAR_B=255
@@ -916,8 +923,9 @@ fi
 # --- R1: adopt + pixel proof ---------------------------------------------------
 # What proves the adopted window: the SAME buffer, relocated — the
 # page's red count is unchanged (the page is a sub-rectangle of the
-# Chromium window: titlebar + infobar + shadow margins sit around
-# it), no red/titlebar/infobar pixel falls outside the rect, and the
+# Chromium window: infobar + shadow margins sit around it, and no
+# Chromium titlebar — server-side decoration is negotiated), no
+# red/titlebar/infobar pixel falls outside the rect, and the
 # union of the three bboxes starts at the rect origin — the geometry
 # lands at the rect origin, not the buffer (see
 # `GenesisState::adopted_buffer_origin`; before the Stage 5 fix the
@@ -966,8 +974,19 @@ if capture_png; then
         # Nothing outside the rect: no second window, clip holds.
         [ "${R1_OUTSIDE:-1}" = "0" ] 2>/dev/null \
             || { R1_OK=0; echo "real-chromium-adoption-check: R1: $R1_OUTSIDE red pixels outside the rect (second window or unclipped)" >&2; }
-        [ "${R1_GRAY_COUNT:-0}" -gt 0 ] 2>/dev/null \
-            || { R1_OK=0; echo "real-chromium-adoption-check: R1: no inactive-titlebar pixels inside the rect" >&2; }
+        # No Chromium titlebar band: Genesis advertises
+        # zxdg_decoration_manager_v1 and defaults every toplevel to
+        # server-side decoration, so Chromium drops its own CSD
+        # titlebar (standalone it gets the Genesis frame; adopted,
+        # no frame is drawn inside the rect — no double header).
+        # Before the decoration manager existed this asserted the
+        # opposite (inactive-titlebar pixels inside the rect). The
+        # bound is not zero: a handful of infobar-text antialiasing
+        # pixels land within tolerance of the titlebar colour (4
+        # locally, 0 in CI), while a real titlebar band across the
+        # 800px rect is tens of thousands.
+        [ "${R1_GRAY_COUNT:-99999}" -lt 100 ] 2>/dev/null \
+            || { R1_OK=0; echo "real-chromium-adoption-check: R1: $R1_GRAY_COUNT inactive-titlebar pixels inside the rect (server-side decoration should have removed Chromium's own titlebar)" >&2; }
         [ "${R1_GRAY_OUTSIDE:-1}" = "0" ] 2>/dev/null \
             || { R1_OK=0; echo "real-chromium-adoption-check: R1: $R1_GRAY_OUTSIDE titlebar pixels outside the rect" >&2; }
         [ "${R1_WHITE_COUNT:-0}" -gt 0 ] 2>/dev/null \

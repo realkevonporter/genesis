@@ -415,8 +415,9 @@ impl GenesisState {
             .window_committed_rect(surface_id)
             .map(|rect| rect.size)
             .unwrap_or_else(|| window.geometry().size);
-        let frame_size = crate::server::frame_size_for_client(size);
-        let location = crate::server::centered_location(work, frame_size);
+        let mode = self.decoration_for_id(surface_id);
+        let frame_size = crate::server::frame_size_for_client(size, mode);
+        let location = crate::server::centered_location(work, frame_size, mode);
         if !self.try_start_geometry_animation(
             AnimationKind::Move,
             surface_id,

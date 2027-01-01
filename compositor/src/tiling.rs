@@ -349,16 +349,17 @@ impl GenesisState {
     /// (the frame rect minus the insets) and map the surface to the
     /// frame origin + insets, easing through the geometry
     /// animation `kind` when animations are on.
-    fn apply_window_rect(
+    pub(crate) fn apply_window_rect(
         &mut self,
         surface_id: u64,
         frame_rect: Rectangle<i32, Logical>,
         kind: Option<AnimationKind>,
     ) {
+        let mode = self.decoration_for_id(surface_id);
         self.apply_surface_rect(
             surface_id,
-            surface_location_for_frame_origin(frame_rect.loc),
-            maximized_content_size(frame_rect.size),
+            surface_location_for_frame_origin(frame_rect.loc, mode),
+            maximized_content_size(frame_rect.size, mode),
             kind,
         );
     }
@@ -729,9 +730,10 @@ impl GenesisState {
                     // where it floated, for toggle-off.
                     self.capture_pre_tile(id);
                 }
+                let mode = self.decoration_for_id(id);
                 let target = Rectangle::new(
-                    surface_location_for_frame_origin(cell.loc),
-                    maximized_content_size(cell.size),
+                    surface_location_for_frame_origin(cell.loc, mode),
+                    maximized_content_size(cell.size, mode),
                 );
                 if self.window_committed_rect(id) != Some(target) {
                     self.apply_window_rect(id, cell, Some(AnimationKind::Tile));

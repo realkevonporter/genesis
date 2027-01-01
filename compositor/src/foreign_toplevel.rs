@@ -783,6 +783,30 @@ impl GenesisState {
         }
     }
 
+    /// Shift every saved restore location for a window by `delta_y`
+    /// (a decoration-mode change, see `decoration.rs`): the saved
+    /// locations are SURFACE locations recorded under the old mode's
+    /// top inset, and the frame origin they restore to must not move
+    /// when the inset changes — so each one moves by the inset
+    /// delta, exactly as the live window does. A window with no
+    /// manager entry has nothing saved.
+    pub(crate) fn manager_shift_saved_locations(&mut self, surface_id: u64, delta_y: i32) {
+        if delta_y == 0 {
+            return;
+        }
+        if let Some(entry) = self.foreign_toplevel_manager_state.entry_mut(surface_id) {
+            for location in [
+                &mut entry.saved_location,
+                &mut entry.minimized_location,
+                &mut entry.workspace_location,
+            ] {
+                if let Some(point) = location.as_mut() {
+                    point.y += delta_y;
+                }
+            }
+        }
+    }
+
     /// Take the location saved by `manager_save_workspace_location`
     /// (Phase C6): the workspace remap consumes it, so a later
     /// unminimize / unmaximize cannot mistake it for its own saved
@@ -1157,7 +1181,10 @@ impl GenesisState {
             pending.size = if fullscreen {
                 Some(self.output_logical_size(&output))
             } else if maximized {
-                Some(maximized_content_size(self.work_area_for(&output).size))
+                Some(maximized_content_size(
+                    self.work_area_for(&output).size,
+                    self.decoration_for_id(surface_id),
+                ))
             } else {
                 None
             };
@@ -1189,7 +1216,10 @@ impl GenesisState {
         } else if maximized {
             // Maximized: the surface sits so the frame lands at the
             // work-area origin.
-            let location = surface_location_for_frame_origin(self.work_area_for(&output).loc);
+            let location = surface_location_for_frame_origin(
+                self.work_area_for(&output).loc,
+                self.decoration_for_id(surface_id),
+            );
             self.space.map_element(window, location, false);
         }
         // A windowed (neither maximized nor fullscreen) restore
@@ -1920,7 +1950,10 @@ impl GenesisState {
                 // the work-area origin (the surface sits (1, 41)
                 // inside the frame); mapping the surface to the
                 // origin would put the frame at (-1, -41).
-                let location = surface_location_for_frame_origin(self.work_area_for(target).loc);
+                let location = surface_location_for_frame_origin(
+                    self.work_area_for(target).loc,
+                    self.decoration_for_id(surface_id),
+                );
                 self.space.map_element(window.clone(), location, false);
             }
         } else {
@@ -1965,7 +1998,10 @@ impl GenesisState {
                 // it lands maximized, its frame at the work-area
                 // origin (below the top bar). The saved location
                 // stays put for the later unmaximize restore.
-                let location = surface_location_for_frame_origin(self.work_area_for(target).loc);
+                let location = surface_location_for_frame_origin(
+                    self.work_area_for(target).loc,
+                    self.decoration_for_id(surface_id),
+                );
                 self.space.map_element(window.clone(), location, false);
             }
         }

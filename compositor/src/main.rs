@@ -61,6 +61,7 @@ mod capture;
 mod clipboard;
 mod color;
 mod cursor;
+mod decoration;
 mod display;
 mod drag;
 mod drm;

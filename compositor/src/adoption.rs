@@ -105,7 +105,7 @@ use smithay::{
 use crate::{
     marker,
     runtime_bridge::SessionId,
-    server::{GenesisState, FRAME_BORDER_WIDTH, FRAME_TOP_INSET},
+    server::{frame_top_inset, GenesisState, FRAME_BORDER_WIDTH},
     surface_registry::SurfaceRecord,
 };
 
@@ -351,9 +351,11 @@ impl GenesisState {
     ///
     /// The space element location IS the client rect: the frame is
     /// drawn by expanding outward from it — `frame_rect` reaches
-    /// the frame origin by subtracting the (1, 41) insets — so the
-    /// client location is the frame origin PLUS the frame insets
-    /// (`FRAME_BORDER_WIDTH`, `FRAME_TOP_INSET`). It is never the
+    /// the frame origin by subtracting the insets — so the client
+    /// location is the frame origin PLUS the frame insets
+    /// (`FRAME_BORDER_WIDTH`, `frame_top_inset(mode)` — (1, 41)
+    /// server-side, (1, 1) for a headerless client-side Browser
+    /// window, whose own toolbar is inside its content). It is never the
     /// frame origin itself, and never the element location plus the
     /// insets again: frame origin + offset + rect == element
     /// location + rect, and adding the offset to the element
@@ -363,7 +365,7 @@ impl GenesisState {
         let frame = self.frame_rect(window)?;
         Some(Point::from((
             frame.loc.x + FRAME_BORDER_WIDTH,
-            frame.loc.y + FRAME_TOP_INSET,
+            frame.loc.y + frame_top_inset(self.decoration_for_window(window)),
         )))
     }
 
@@ -852,6 +854,7 @@ impl GenesisState {
 mod tests {
     use super::*;
     use crate::server::frame_rect_for_client;
+    use crate::surface_registry::DecorationMode;
 
     #[test]
     fn rect_fits_inside_window() {
@@ -966,12 +969,12 @@ mod tests {
         // compute through `browser_client_location`, and it must
         // stay numerically identical to element location + rect.
         let client = Rectangle::new(Point::from((1, 41)), Size::from((800, 500)));
-        let frame = frame_rect_for_client(client);
+        let frame = frame_rect_for_client(client, DecorationMode::ServerSide);
         assert_eq!(frame.loc, Point::from((0, 0)));
         assert_eq!(frame.size, Size::from((802, 542)));
         let recovered = Point::from((
             frame.loc.x + FRAME_BORDER_WIDTH,
-            frame.loc.y + FRAME_TOP_INSET,
+            frame.loc.y + frame_top_inset(DecorationMode::ServerSide),
         ));
         assert_eq!(recovered, client.loc);
         // The adopted rect lands at client origin + rect, not
@@ -992,6 +995,19 @@ mod tests {
             Point::from((client.loc.x + rect.x, client.loc.y + rect.y))
         );
         assert_ne!(rect.global(frame.loc).loc, rect.global(recovered).loc);
+        // Headerless (client-side) Browser: the same identity with
+        // the (1, 1) insets — the adopted rect still lands at the
+        // client origin + rect, with no title bar above it.
+        let client = Rectangle::new(Point::from((1, 1)), Size::from((800, 500)));
+        let frame = frame_rect_for_client(client, DecorationMode::ClientSide);
+        assert_eq!(frame.loc, Point::from((0, 0)));
+        assert_eq!(frame.size, Size::from((802, 502)));
+        let recovered = Point::from((
+            frame.loc.x + FRAME_BORDER_WIDTH,
+            frame.loc.y + frame_top_inset(DecorationMode::ClientSide),
+        ));
+        assert_eq!(recovered, client.loc);
+        assert_eq!(rect.global(recovered).loc, Point::from((1, 153)));
     }
 
     #[test]
